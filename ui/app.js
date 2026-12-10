@@ -2156,10 +2156,20 @@ function showItemContextMenu(x, y, item) {
 
   const curId = expStack[expStack.length - 1]?.id || "";
   const isDrivesView = curId === "__drives__";
+  const selectedItems =
+    expSelectedIds.size > 0
+      ? Array.from(expSelectedIds).map((id) => getItemById(id)).filter(Boolean)
+      : [item];
+  const allPhotoAssets =
+    !isDrivesView &&
+    selectedItems.length > 0 &&
+    selectedItems.every((it) => window.PhotoDriveHooks?.isLightboxInspectable?.(it));
   const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh thu nhỏ" : "📄 Mở";
   const hasReveal = selectedCount === 1 && Boolean(item.parent_id && Array.isArray(item.breadcrumbs));
   menu.innerHTML = `
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
+    ${allPhotoAssets ? `<button class="ctx-item" id="ctxOpenEditor"><span>🎨 Mở trong Editor${countSuffix}</span><span class="ctx-shortcut">${MOD_KEY}E</span></button>` : ""}
+    ${allPhotoAssets && selectedCount === 1 ? `<button class="ctx-item" id="ctxRevealEdit"><span>📂 Hiện trong Explorer/Finder</span></button>` : ""}
     ${hasReveal ? `<button class="ctx-item" id="ctxRevealFolder"><span>📍 Mở thư mục chứa mục này</span></button>` : ""}
     ${selectedCount === 1 && !isDrivesView ? `<button class="ctx-item" id="ctxShare"><span>🔗 Lấy link share</span></button>` : ""}
     <button class="ctx-item" id="ctxDownload"><span>↓ Tải về máy${countSuffix}</span></button>
@@ -2172,6 +2182,8 @@ function showItemContextMenu(x, y, item) {
   positionContextMenu(menu, x, y);
 
   if ($("ctxOpen")) $("ctxOpen").onclick = () => { hideContextMenu(); openItemAction(item); };
+  if ($("ctxOpenEditor")) $("ctxOpenEditor").onclick = () => { hideContextMenu(); window.PhotoDriveHooks?.openInEditor?.(selectedItems, lastAuthEmail); };
+  if ($("ctxRevealEdit")) $("ctxRevealEdit").onclick = () => { hideContextMenu(); window.PhotoDriveHooks?.revealEditFile?.(item, lastAuthEmail); };
   if ($("ctxRevealFolder")) {
     $("ctxRevealFolder").onclick = () => { hideContextMenu(); revealItemInFolder(item); };
   }
@@ -2681,6 +2693,19 @@ window.addEventListener(
           e.preventDefault();
           e.stopPropagation();
           window.shareExpItem(shareTarget.id, shareTarget.name);
+        }
+      }
+    } else if (mod && key.toLowerCase() === "e") {
+      const curId = expStack[expStack.length - 1]?.id || "root";
+      if (!isExpTrashView && curId !== "__trash__" && curId !== "__drives__" && expSelectedIds.size > 0) {
+        const selectedItems = Array.from(expSelectedIds).map((id) => getItemById(id)).filter(Boolean);
+        if (
+          selectedItems.length > 0 &&
+          selectedItems.every((it) => window.PhotoDriveHooks?.isLightboxInspectable?.(it))
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.PhotoDriveHooks?.openInEditor?.(selectedItems, lastAuthEmail);
         }
       }
     } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key) && expSortedCache.length > 0) {
@@ -4814,8 +4839,21 @@ function showDualItemContextMenu(side, x, y, item) {
     <button class="ctx-item" id="ctxDualMoveOther"><span>${transferDirMove}</span></button>
     <div class="exp-menu-sep"></div>`;
 
+  const dualCur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
+  const dualSelected =
+    st.selectedIds.size > 0
+      ? st.items.filter((x) => st.selectedIds.has(x.id))
+      : [item];
+  const dualAllPhotos =
+    dualCur.id !== "__trash__" &&
+    dualCur.id !== "__drives__" &&
+    dualSelected.length > 0 &&
+    dualSelected.every((it) => window.PhotoDriveHooks?.isLightboxInspectable?.(it));
+
   menu.innerHTML = `
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
+    ${dualAllPhotos ? `<button class="ctx-item" id="ctxDualOpenEditor"><span>🎨 Mở trong Editor${suffix}</span><span class="ctx-shortcut">${MOD_KEY}E</span></button>` : ""}
+    ${dualAllPhotos && selectedCount === 1 ? `<button class="ctx-item" id="ctxDualRevealEdit"><span>📂 Hiện trong Explorer/Finder</span></button>` : ""}
     ${transferMenuHtml}
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualShare"><span>🔗 Lấy link share</span></button>` : ""}
     <button class="ctx-item" id="ctxDualDownload"><span>↓ Tải về máy${suffix}</span></button>
@@ -4825,6 +4863,8 @@ function showDualItemContextMenu(side, x, y, item) {
   positionContextMenu(menu, x, y);
 
   if ($("ctxDualOpen")) $("ctxDualOpen").onclick = () => { hideContextMenu(); dualOpenItem(side, item); };
+  if ($("ctxDualOpenEditor")) $("ctxDualOpenEditor").onclick = () => { hideContextMenu(); window.PhotoDriveHooks?.openInEditor?.(dualSelected, st.email); };
+  if ($("ctxDualRevealEdit")) $("ctxDualRevealEdit").onclick = () => { hideContextMenu(); window.PhotoDriveHooks?.revealEditFile?.(item, st.email); };
   if ($("ctxDualCopyOther")) $("ctxDualCopyOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "copy"); };
   if ($("ctxDualMoveOther")) $("ctxDualMoveOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "move"); };
   if ($("ctxDualShare")) $("ctxDualShare").onclick = () => { hideContextMenu(); dualShareItem(side, item); };
@@ -4891,6 +4931,18 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
       e.preventDefault();
       e.stopPropagation();
       dualShareItem(side, shareTarget);
+    }
+  } else if (mod && key.toLowerCase() === "e") {
+    if (st.email && cur.id !== "__trash__" && cur.id !== "__drives__" && st.selectedIds.size > 0) {
+      const selectedItems = st.items.filter((x) => st.selectedIds.has(x.id));
+      if (
+        selectedItems.length > 0 &&
+        selectedItems.every((it) => window.PhotoDriveHooks?.isLightboxInspectable?.(it))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        window.PhotoDriveHooks?.openInEditor?.(selectedItems, st.email);
+      }
     }
   } else if (key === "Delete" || (isMacPlatform() && mod && key === "Backspace")) {
     if (cur.id !== "__trash__" && cur.id !== "__drives__" && (st.selectedIds.size > 0 || firstItem)) {

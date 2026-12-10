@@ -216,3 +216,90 @@ class GalleryBridgeMixin:
         """Cancel queued/waiting Pixel Cache upstream fetches."""
         self._pixel_cache.cancel_pending()
         return {"ok": True}
+
+    def gallery_open_in_editor(
+        self,
+        items: list[dict[str, Any]],
+        account_email: str = "",
+        resolutions: dict[str, str] | None = None,
+        handoff_id: str = "",
+    ) -> dict[str, Any]:
+        """Download (if needed) and open Photo Assets via one-way Local Editor Handoff."""
+        return self._editor_handoff.handoff_batch(
+            list(items or []),
+            account_email=account_email,
+            resolutions=resolutions,
+            handoff_id=handoff_id,
+        )
+
+    def gallery_cancel_editor_handoff(self, handoff_id: str = "") -> dict[str, Any]:
+        """Cancel an in-flight Local Editor Handoff download batch."""
+        return {"ok": True, "cancelled": self._editor_handoff.cancel(handoff_id)}
+
+    def gallery_reveal_edit_file(
+        self,
+        file_id: str = "",
+        local_path: str = "",
+        folder_id: str = "",
+        folder_name: str = "",
+        account_email: str = "",
+    ) -> dict[str, Any]:
+        """Reveal a cached Edit Cache file in Windows Explorer or macOS Finder."""
+        return self._editor_handoff.reveal_file(
+            file_id=file_id,
+            local_path=local_path,
+            account_email=account_email,
+        )
+
+    def gallery_choose_editor(self) -> dict[str, Any]:
+        """Pick a local photo editor executable/app and persist local_editor_path."""
+        system = platform.system()
+        file_types = ("Executable (*.exe)",) if system == "Windows" else ("Application (*.app)",)
+        picked = open_single_file_dialog(
+            getattr(self, "_window", None),
+            "open",
+            allow_multiple=False,
+            file_types=file_types,
+        )
+        if not picked:
+            return {"ok": False, "cancelled": True}
+        settings = getattr(self, "_settings", None)
+        if isinstance(settings, dict):
+            settings["local_editor_path"] = picked
+            settings["local_editor_mode"] = "path"
+            save_settings(settings)
+        return {"ok": True, "path": picked, "mode": "path"}
+
+    def gallery_choose_edit_cache_dir(self) -> dict[str, Any]:
+        """Pick a custom Edit Cache directory and persist edit_cache_dir."""
+        picked = open_single_file_dialog(getattr(self, "_window", None), "folder")
+        if not picked:
+            return {"ok": False, "cancelled": True}
+        settings = getattr(self, "_settings", None)
+        if isinstance(settings, dict):
+            settings["edit_cache_dir"] = picked
+            save_settings(settings)
+        return {"ok": True, **self._editor_handoff.stats()}
+
+    def gallery_open_edit_cache_dir(self) -> dict[str, Any]:
+        """Open the Edit Cache root directory in the OS file manager."""
+        root = self._editor_handoff.resolve_cache_root()
+        try:
+            system = platform.system()
+            if system == "Windows":
+                os.startfile(str(root))  # type: ignore[attr-defined]
+            elif system == "Darwin":
+                subprocess.run(["open", str(root)], shell=False, check=False)
+            else:
+                subprocess.Popen(["xdg-open", str(root)], shell=False, close_fds=True)
+            return {"ok": True, "path": str(root)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def gallery_clear_edit_cache(self) -> dict[str, Any]:
+        """Clear all files and index entries inside Edit Cache."""
+        return {"ok": True, **self._editor_handoff.clear()}
+
+    def gallery_edit_cache_stats(self) -> dict[str, Any]:
+        """Return Edit Cache directory path, file count, and disk usage."""
+        return {"ok": True, **self._editor_handoff.stats()}

@@ -991,6 +991,332 @@
     }
   }
 
+  // --- Local Editor Handoff & Edit Cache ---
+  let _activeHandoffId = "";
+
+  function ensureEditorProgressToast() {
+    let el = document.getElementById("pdEditorProgressToast");
+    if (el) return el;
+    el = document.createElement("div");
+    el.id = "pdEditorProgressToast";
+    el.className = "pd-editor-progress-toast hidden";
+    el.innerHTML = `
+      <span id="pdEditorProgressText">Đang tải ảnh gốc vào Edit Cache...</span>
+      <button type="button" class="btn-secondary btn-sm" id="pdEditorCancelBtn">Huỷ</button>
+    `;
+    document.body.appendChild(el);
+    document.getElementById("pdEditorCancelBtn")?.addEventListener("click", async () => {
+      try {
+        await window.pywebview?.api?.gallery_cancel_editor_handoff?.(_activeHandoffId);
+      } catch (_err) {
+        // Ignore cancel errors
+      }
+      el.classList.add("hidden");
+    });
+    return el;
+  }
+
+  function updateEditorProgressToast(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const state = payload.state || "";
+    const el = ensureEditorProgressToast();
+    if (state === "done" || state === "cancelled" || state === "error") {
+      el.classList.add("hidden");
+      if (state === "error" && payload.error) {
+        showToast(payload.error, "warn");
+      }
+      return;
+    }
+    _activeHandoffId = String(payload.handoff_id || _activeHandoffId || "");
+    const total = Number(payload.total || 0);
+    const completed = Number(payload.completed || 0);
+    const curName = payload.current_name ? `: ${payload.current_name}` : "";
+    const textEl = document.getElementById("pdEditorProgressText");
+    if (textEl) {
+      textEl.textContent =
+        total > 1
+          ? `Đang mở trong Editor (${completed}/${total})${curName}`
+          : `Đang tải vào Edit Cache${curName}`;
+    }
+    el.classList.remove("hidden");
+  }
+
+  function ensureEditConflictModal() {
+    let modal = document.getElementById("pdEditConflictModal");
+    if (modal) return modal;
+    registerModal("pdEditConflictModal");
+    modal = document.createElement("div");
+    modal.id = "pdEditConflictModal";
+    modal.className = "modal-backdrop hidden";
+    modal.innerHTML = `
+      <div class="modal modal-lg">
+        <div class="modal-header">
+          <span class="modal-title" id="pdEditConflictTitle">Phát hiện chỉnh sửa cục bộ trong Edit Cache</span>
+          <button type="button" class="icon-close" id="pdEditConflictCloseBtn">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-desc" id="pdEditConflictDesc"></p>
+          <div class="pd-edit-conflict-list hidden" id="pdEditConflictList"></div>
+        </div>
+        <div class="modal-footer" id="pdEditConflictFooter"></div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    document.getElementById("pdEditConflictCloseBtn")?.addEventListener("click", () => {
+      modal.classList.add("hidden");
+    });
+    return modal;
+  }
+
+  function openEditConflictModal(conflicts, items, accountEmail, handoffId) {
+    const modal = ensureEditConflictModal();
+    const listEl = document.getElementById("pdEditConflictList");
+    const descEl = document.getElementById("pdEditConflictDesc");
+    const footerEl = document.getElementById("pdEditConflictFooter");
+    if (!listEl || !descEl || !footerEl) return;
+
+    const closeModal = () => modal.classList.add("hidden");
+
+    if (conflicts.length === 1) {
+      const c = conflicts[0];
+      descEl.textContent = `Bản cục bộ "${c.name}" trong Edit Cache khác với bản trên Drive (${c.local_path}). Bạn muốn xử lý thế nào?`;
+      listEl.classList.add("hidden");
+      listEl.innerHTML = "";
+      footerEl.innerHTML = `
+        <button type="button" class="btn-secondary" id="pdConflictCancelBtn">Huỷ</button>
+        <button type="button" class="btn-secondary" id="pdConflictRevealBtn">Hiện trong Explorer/Finder</button>
+        <button type="button" class="btn-secondary" id="pdConflictRedownloadBtn">Tải lại bản gốc từ Drive</button>
+        <button type="button" class="btn-primary" id="pdConflictOpenLocalBtn">Mở bản đã chỉnh cục bộ</button>
+      `;
+      document.getElementById("pdConflictCancelBtn").onclick = closeModal;
+      document.getElementById("pdConflictOpenLocalBtn").onclick = () => {
+        closeModal();
+        openInEditor(items, accountEmail, { [c.file_id]: "open_local" }, handoffId);
+      };
+      document.getElementById("pdConflictRedownloadBtn").onclick = () => {
+        closeModal();
+        openInEditor(items, accountEmail, { [c.file_id]: "redownload" }, handoffId);
+      };
+      document.getElementById("pdConflictRevealBtn").onclick = () => {
+        closeModal();
+        openInEditor(items, accountEmail, { [c.file_id]: "reveal" }, handoffId);
+      };
+    } else {
+      descEl.textContent = `Có ${conflicts.length} file trong Edit Cache đã được chỉnh sửa cục bộ. Chọn cách xử lý cho từng file hoặc áp dụng hàng loạt:`;
+      listEl.classList.remove("hidden");
+      listEl.innerHTML = conflicts
+        .map(
+          (c) => `
+          <div class="pd-edit-conflict-row" data-file-id="${escapeHtml(c.file_id)}">
+            <div class="pd-edit-conflict-info">
+              <div class="pd-edit-conflict-name">${escapeHtml(c.name)}</div>
+              <div class="pd-edit-conflict-path">${escapeHtml(c.local_path)}</div>
+            </div>
+            <select class="text-input pd-conflict-select" data-file-id="${escapeHtml(c.file_id)}" style="width:auto;min-width:190px;">
+              <option value="open_local">Mở bản đã chỉnh cục bộ</option>
+              <option value="redownload">Tải lại bản gốc từ Drive</option>
+              <option value="reveal">Hiện trong Explorer/Finder</option>
+            </select>
+          </div>`
+        )
+        .join("");
+
+      footerEl.innerHTML = `
+        <button type="button" class="btn-secondary" id="pdConflictAllLocalBtn">Mở cục bộ tất cả</button>
+        <button type="button" class="btn-secondary" id="pdConflictAllRedlBtn">Tải lại tất cả</button>
+        <button type="button" class="btn-secondary" id="pdConflictCancelBtn">Huỷ</button>
+        <button type="button" class="btn-primary" id="pdConflictApplyBtn">Áp dụng</button>
+      `;
+      document.getElementById("pdConflictCancelBtn").onclick = closeModal;
+      document.getElementById("pdConflictAllLocalBtn").onclick = () => {
+        listEl.querySelectorAll(".pd-conflict-select").forEach((sel) => {
+          sel.value = "open_local";
+        });
+      };
+      document.getElementById("pdConflictAllRedlBtn").onclick = () => {
+        listEl.querySelectorAll(".pd-conflict-select").forEach((sel) => {
+          sel.value = "redownload";
+        });
+      };
+      document.getElementById("pdConflictApplyBtn").onclick = () => {
+        const resMap = {};
+        listEl.querySelectorAll(".pd-conflict-select").forEach((sel) => {
+          if (sel.dataset.fileId) resMap[sel.dataset.fileId] = sel.value;
+        });
+        closeModal();
+        openInEditor(items, accountEmail, resMap, handoffId);
+      };
+    }
+
+    modal.classList.remove("hidden");
+  }
+
+  async function openInEditor(items, accountEmail = "", resolutions = null, handoffId = "") {
+    const list = Array.isArray(items) ? items.filter(Boolean) : items ? [items] : [];
+    if (!list.length) return { ok: false, error: "Chưa chọn ảnh nào." };
+    const api = window.pywebview?.api;
+    if (!api?.gallery_open_in_editor) return { ok: false, error: "Bridge chưa sẵn sàng." };
+
+    const curStack = _ctx?.getExpStack?.() || [];
+    const curFolder = curStack[curStack.length - 1] || { id: "root", name: "My Drive" };
+    const normalized = list.map((it) => ({
+      ...it,
+      parent_id: it.parent_id || curFolder.id || "root",
+      parent_name: it.parent_name || curFolder.name || "My Drive",
+    }));
+
+    try {
+      const res = await api.gallery_open_in_editor(
+        normalized,
+        accountEmail || _ctx?.getLastAuthEmail?.() || "",
+        resolutions,
+        handoffId
+      );
+      ensureEditorProgressToast().classList.add("hidden");
+      if (res && res.status === "conflict" && Array.isArray(res.conflicts) && res.conflicts.length) {
+        openEditConflictModal(res.conflicts, normalized, accountEmail, res.handoff_id || "");
+        return res;
+      }
+      if (res && !res.ok && !res.cancelled && res.error) {
+        showToast(res.error, "warn", 6500);
+      }
+      return res;
+    } catch (err) {
+      ensureEditorProgressToast().classList.add("hidden");
+      showToast(`Lỗi mở Editor: ${err?.message || err}`, "warn");
+      return { ok: false, error: String(err) };
+    }
+  }
+
+  async function revealEditFile(item, accountEmail = "") {
+    const api = window.pywebview?.api;
+    if (!api?.gallery_reveal_edit_file || !item) return { ok: false };
+    const res = await api.gallery_reveal_edit_file(
+      item.id || "",
+      "",
+      item.parent_id || "",
+      item.parent_name || "",
+      accountEmail || _ctx?.getLastAuthEmail?.() || ""
+    );
+    if (res && !res.ok && res.error) {
+      showToast(res.error, "warn");
+    }
+    return res;
+  }
+
+  function formatEditCacheStats(stats) {
+    const usedMb = (Number(stats?.used_bytes || 0) / (1024 * 1024)).toFixed(1);
+    const count = Number(stats?.count || 0);
+    return `Đã dùng ${usedMb} MB (${count} file gốc)`;
+  }
+
+  async function refreshEditCacheStats() {
+    const statsLabel = document.getElementById("pdEditCacheStatsText");
+    const pathLabel = document.getElementById("pdEditCachePathText");
+    if (!window.pywebview?.api?.gallery_edit_cache_stats) return;
+    try {
+      const res = await window.pywebview.api.gallery_edit_cache_stats();
+      if (res && res.ok !== false) {
+        if (statsLabel) statsLabel.textContent = formatEditCacheStats(res);
+        if (pathLabel) pathLabel.textContent = res.path || "(Mặc định trong AppData cục bộ)";
+      }
+    } catch (_err) {
+      // Ignore transient errors
+    }
+  }
+
+  function mountEditorSettings() {
+    const body = document.querySelector("#settingsModal .modal-body");
+    if (!body || document.getElementById("pdEditorSettingsSection")) return;
+
+    const section = document.createElement("div");
+    section.className = "modal-section pd-editor-settings";
+    section.id = "pdEditorSettingsSection";
+    const mode = (_settings && _settings.local_editor_mode) || "default";
+    const edPath = (_settings && _settings.local_editor_path) || "";
+    const isMac = Boolean(_ctx?.isMacPlatform?.());
+    const bundleOptions = isMac
+      ? `
+        <option value="bundle:com.adobe.Photoshop">Adobe Photoshop (macOS Bundle ID)</option>
+        <option value="bundle:com.adobe.LightroomClassicCC7">Adobe Lightroom Classic (macOS Bundle ID)</option>
+        <option value="bundle:com.adobe.lightroomCC">Adobe Lightroom CC (macOS Bundle ID)</option>
+      `
+      : "";
+
+    section.innerHTML = `
+      <div class="field-label">LOCAL EDITOR HANDOFF &amp; EDIT CACHE</div>
+      <div class="pd-editor-settings-row">
+        <select id="pdEditorModeSelect" class="text-input">
+          <option value="default">Ứng dụng mặc định của hệ thống</option>
+          <option value="path">Chọn ứng dụng / file thực thi</option>
+          ${bundleOptions}
+        </select>
+        <button type="button" class="btn-secondary btn-sm" id="pdChooseEditorBtn">Chọn Editor...</button>
+      </div>
+      <div class="pd-editor-settings-row">
+        <input type="text" id="pdEditorPathInput" class="text-input" placeholder="Đường dẫn Photoshop / Lightroom (.exe hoặc .app)..." value="${escapeHtml(edPath)}" />
+      </div>
+      <div class="cred-hint">Gợi ý: Hỗ trợ Photoshop, Lightroom Classic (dùng Hiện trong Explorer/Finder nếu cần import Catalog).</div>
+      <div class="pd-editor-settings-row" style="margin-top:10px;">
+        <span class="cred-hint" id="pdEditCachePathText" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Edit Cache mặc định</span>
+        <button type="button" class="btn-secondary btn-sm" id="pdChooseEditCacheBtn">Đổi thư mục</button>
+        <button type="button" class="btn-secondary btn-sm" id="pdOpenEditCacheBtn">Mở thư mục</button>
+        <button type="button" class="btn-secondary btn-sm" id="pdClearEditCacheBtn">Xoá Edit Cache</button>
+      </div>
+      <div class="cred-hint" id="pdEditCacheStatsText">Đã dùng 0.0 MB (0 file gốc)</div>
+    `;
+    body.appendChild(section);
+
+    const modeSelect = document.getElementById("pdEditorModeSelect");
+    const pathInput = document.getElementById("pdEditorPathInput");
+    if (modeSelect) {
+      if (mode === "bundle_id" && edPath && isMac) {
+        modeSelect.value = `bundle:${edPath}`;
+      } else {
+        modeSelect.value = mode === "path" ? "path" : "default";
+      }
+      modeSelect.addEventListener("change", () => {
+        const val = modeSelect.value;
+        if (val.startsWith("bundle:") && pathInput) {
+          pathInput.value = val.slice("bundle:".length);
+        }
+      });
+    }
+
+    document.getElementById("pdChooseEditorBtn")?.addEventListener("click", async () => {
+      const res = await window.pywebview?.api?.gallery_choose_editor?.();
+      if (res && res.ok && res.path) {
+        if (modeSelect) modeSelect.value = "path";
+        if (pathInput) pathInput.value = res.path;
+        syncSettings({ local_editor_mode: "path", local_editor_path: res.path });
+      }
+    });
+
+    document.getElementById("pdChooseEditCacheBtn")?.addEventListener("click", async () => {
+      const res = await window.pywebview?.api?.gallery_choose_edit_cache_dir?.();
+      if (res && res.ok) {
+        syncSettings({ edit_cache_dir: res.path || "" });
+        refreshEditCacheStats();
+      }
+    });
+
+    document.getElementById("pdOpenEditCacheBtn")?.addEventListener("click", async () => {
+      await window.pywebview?.api?.gallery_open_edit_cache_dir?.();
+    });
+
+    document.getElementById("pdClearEditCacheBtn")?.addEventListener("click", async () => {
+      const res = await window.pywebview?.api?.gallery_clear_edit_cache?.();
+      const statsLabel = document.getElementById("pdEditCacheStatsText");
+      if (statsLabel && res && res.ok !== false) {
+        statsLabel.textContent = formatEditCacheStats(res);
+      }
+    });
+
+    document.getElementById("settingsBtn")?.addEventListener("click", () => {
+      refreshEditCacheStats();
+    });
+  }
+
   // --- 1. Bootstrap & Settings Sync ---
   function onInit(state, settings, ctx) {
     _state = state || {};
@@ -1002,6 +1328,8 @@
     ensureUndoToastEl();
     mountPixelCacheSettings();
     refreshPixelCacheStats();
+    mountEditorSettings();
+    refreshEditCacheStats();
     mountAutoShareControls(_settings);
     mountGalleryControls(_settings);
   }
@@ -1014,6 +1342,18 @@
         const clamped = Math.max(100, Math.min(200, Number(input.value || 150) || 150));
         input.value = String(clamped);
         settings.pixel_cache_max_mb = clamped;
+      }
+      const modeSelect = document.getElementById("pdEditorModeSelect");
+      const pathInput = document.getElementById("pdEditorPathInput");
+      if (modeSelect && modal && !modal.classList.contains("hidden")) {
+        const val = modeSelect.value || "default";
+        if (val.startsWith("bundle:")) {
+          settings.local_editor_mode = "bundle_id";
+          settings.local_editor_path = val.slice("bundle:".length);
+        } else {
+          settings.local_editor_mode = val === "path" ? "path" : "default";
+          settings.local_editor_path = pathInput ? pathInput.value.trim() : "";
+        }
       }
       const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
       if (settingCb) {
@@ -1088,6 +1428,8 @@
       } else if (payload.error) {
         showToast(`Không thể tạo Client Share Link: ${payload.error}`, "warn");
       }
+    } else if (type === "editor_handoff_status" && payload) {
+      updateEditorProgressToast(payload);
     }
   }
 
@@ -1108,6 +1450,8 @@
     renderGalleryItemHtml,
     syncGalleryListClasses,
     syncSpecialViewState,
+    openInEditor,
+    revealEditFile,
     PHOTOS_EXTS,
     RAW_EXTS,
     VIDEO_EXTS,
@@ -1124,6 +1468,8 @@
     registerModal,
     buildProxyImageUrl,
     refreshPixelCacheStats,
+    openInEditor,
+    revealEditFile,
     showToast,
     PHOTOS_EXTS,
     RAW_EXTS,
