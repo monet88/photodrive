@@ -33,6 +33,20 @@ function hasOpenModal() {
   return false;
 }
 
+function hasNonLightboxModal() {
+  const nonLbIds = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "loginGuideModal"];
+  for (const id of nonLbIds) {
+    const el = $(id);
+    if (el && !el.classList.contains("hidden")) return true;
+  }
+  for (const id of extraModalIds) {
+    if (id === "lightboxModal") continue;
+    const el = $(id);
+    if (el && !el.classList.contains("hidden")) return true;
+  }
+  return false;
+}
+
 window.PhotoDriveHelpers = {
   isMacPlatform,
   isModKey,
@@ -1237,19 +1251,7 @@ async function init() {
     isModKey,
     isExplorerVisible,
     hasOpenModal,
-    hasNonLightboxModal: () => {
-      const nonLbIds = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "loginGuideModal"];
-      for (const id of nonLbIds) {
-        const el = $(id);
-        if (el && !el.classList.contains("hidden")) return true;
-      }
-      for (const id of extraModalIds) {
-        if (id === "lightboxModal") continue;
-        const el = $(id);
-        if (el && !el.classList.contains("hidden")) return true;
-      }
-      return false;
-    },
+    hasNonLightboxModal,
     getExpLayoutMode: () => expLayoutMode,
     getIsExpTrashView: () => isExpTrashView,
     getExpSearchMode: () => expSearchMode,
@@ -1703,6 +1705,13 @@ function markItemSharedInUi(id, accountEmail = "") {
     }
     return it;
   });
+  if (Array.isArray(expFolderItemsBackup)) {
+    expFolderItemsBackup = expFolderItemsBackup.map((it) => (it.id === id ? { ...it, shared: true } : it));
+  }
+  expSortedCache = expSortedCache.map((it) => (it.id === id ? { ...it, shared: true } : it));
+  if (Array.isArray(lbItems) && lbItems.length) {
+    lbItems = lbItems.map((it) => (it.id === id ? { ...it, shared: true } : it));
+  }
   let treeChanged = false;
   for (const pid of Object.keys(treeChildrenMap)) {
     const list = treeChildrenMap[pid];
@@ -1712,14 +1721,30 @@ function markItemSharedInUi(id, accountEmail = "") {
     }
   }
   if (treeChanged) renderTree();
-  if (singleChanged) renderExplorerItems();
+  if (singleChanged) {
+    const listEl = $("explorerList");
+    const prevTop = listEl ? listEl.scrollTop : 0;
+    if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+      window.PhotoDriveHooks.refreshVirtualGalleryInPlace?.();
+      if (listEl) listEl.scrollTop = prevTop;
+    } else if (listEl) {
+      const card = listEl.querySelector(`.exp-item[data-id="${CSS.escape(id)}"]`);
+      if (card && card.title && !card.title.includes("Đang chia sẻ")) {
+        card.title = `${card.title}\n👥 Đang chia sẻ`;
+      }
+      listEl.scrollTop = prevTop;
+    }
+  }
   if (expLayoutMode === "dual") {
     ["left", "right"].forEach((s) => {
       const st = dualState[s];
       if (!st || (accountEmail && st.email !== accountEmail)) return;
       if (st.items.some((it) => it.id === id && !it.shared)) {
         st.items = st.items.map((it) => (it.id === id ? { ...it, shared: true } : it));
+        const listEl = $(DUAL_DOM[s]?.list);
+        const prevTop = listEl ? listEl.scrollTop : 0;
         renderDualPane(s);
+        if (listEl) listEl.scrollTop = prevTop;
       }
     });
   }
@@ -2136,7 +2161,7 @@ function openItemAction(it) {
       });
     }
     window.openExpFolder(it.id, it.name);
-  } else if (it.thumbnailLink) {
+  } else if (window.PhotoDriveHooks?.isLightboxInspectable?.(it)) {
     openStudioLightbox(it);
   }
 }
@@ -2281,7 +2306,11 @@ function showItemContextMenu(x, y, item) {
     !isDrivesView &&
     selectedItems.length > 0 &&
     selectedItems.every((it) => window.PhotoDriveHooks?.isLightboxInspectable?.(it));
-  const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh thu nhỏ" : "📄 Mở";
+  const openLabel = item.is_folder
+    ? "📂 Mở thư mục"
+    : window.PhotoDriveHooks?.isLightboxInspectable?.(item)
+      ? "🖼 Xem ảnh thu nhỏ"
+      : "📄 Mở";
   const hasReveal = selectedCount === 1 && Boolean(item.parent_id && Array.isArray(item.breadcrumbs));
   menu.innerHTML = `
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
@@ -2463,6 +2492,7 @@ function openExpNameModal({ title, label, initialValue = "", selectStem = false,
 }
 
 function closeExpNameModal(result) {
+  $("expNameInput")?.blur();
   const modal = $("expNameModal");
   if (modal) modal.classList.add("hidden");
   const r = expNameModalResolve;
@@ -2740,10 +2770,24 @@ window.addEventListener(
 
     // Handle Studio Lightbox shortcuts when open
     if ($("lightboxModal") && !$("lightboxModal").classList.contains("hidden")) {
-      if (key === "Escape" || key === " ") {
+      if (hasNonLightboxModal() || window.PhotoDriveHooks?.hasNonLightboxModal?.()) return;
+      const targetEl = e.target && e.target.nodeType === 1 ? e.target : document.activeElement;
+      const isTyping = Boolean(
+        targetEl && (["INPUT", "SELECT", "TEXTAREA"].includes(targetEl.tagName) || targetEl.isContentEditable)
+      );
+      if (isTyping) return;
+      const isBtnFocused = Boolean(document.activeElement && document.activeElement.tagName === "BUTTON");
+      const macRename = isMacPlatform() && key === "Enter" && !isBtnFocused && !e.ctrlKey && !e.metaKey && !e.altKey;
+      const macDelete = isMacPlatform() && isModKey(e) && key === "Backspace";
+
+      if (key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         closeStudioLightbox();
+      } else if (key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleLightboxSlideshow();
       } else if (key === "ArrowLeft") {
         e.preventDefault();
         e.stopPropagation();
@@ -2761,11 +2805,21 @@ window.addEventListener(
       } else if (key === "0") {
         e.preventDefault();
         setLightboxZoom(1);
-      } else if (isF2) {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && key.toLowerCase() === "e") {
         e.preventDefault();
+        e.stopPropagation();
+        $("lbEditorBtn")?.click();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && key.toLowerCase() === "r") {
+        e.preventDefault();
+        e.stopPropagation();
+        $("lbRevealBtn")?.click();
+      } else if (isF2 || macRename) {
+        e.preventDefault();
+        e.stopPropagation();
         $("lbRenameBtn")?.click();
-      } else if (key === "Delete") {
+      } else if (key === "Delete" || macDelete) {
         e.preventDefault();
+        e.stopPropagation();
         $("lbTrashBtn")?.click();
       }
       return;
@@ -2911,7 +2965,7 @@ window.addEventListener(
       openItemAction(item);
     } else if (key === " " && item) {
       e.preventDefault();
-      if (item.thumbnailLink) openStudioLightbox(item);
+      if (window.PhotoDriveHooks?.isLightboxInspectable?.(item)) openStudioLightbox(item);
       else openItemAction(item);
     }
   },
@@ -2925,6 +2979,187 @@ let lbZoom = 1;
 let lbPanX = 0;
 let lbPanY = 0;
 let lbAccountEmail = "";
+let lbRenderSeq = 0;
+let lbPrefetchTimer = null;
+let lbPrefetchImgs = [];
+let lbImageLoaded = false;
+let lbDragActive = false;
+let lbSlideshowPlaying = false;
+let lbSlideshowTimer = null;
+let lbSlideshowSec = 3;
+const lbNoThumbIds = new Set();
+
+function syncSlideshowUi() {
+  const btn = $("lbSlideshowBtn");
+  if (btn) {
+    btn.setAttribute("aria-pressed", lbSlideshowPlaying ? "true" : "false");
+    btn.classList.toggle("pd-lb-slideshow-active", lbSlideshowPlaying);
+    btn.textContent = lbSlideshowPlaying ? "⏸ Tạm dừng" : "▶ Trình chiếu";
+  }
+  const sel = $("lbSlideshowSec");
+  if (sel && String(sel.value) !== String(lbSlideshowSec)) {
+    sel.value = String(lbSlideshowSec);
+  }
+}
+
+function stopLightboxSlideshow() {
+  if (lbSlideshowTimer) {
+    clearTimeout(lbSlideshowTimer);
+    lbSlideshowTimer = null;
+  }
+  if (lbSlideshowPlaying) {
+    lbSlideshowPlaying = false;
+    syncSlideshowUi();
+  }
+}
+
+function isPreviewableLightboxItem(item) {
+  if (!item) return false;
+  if (lbNoThumbIds.has(item.id)) return false;
+  return Boolean(item.thumbnailLink || item.from_cache);
+}
+
+function findNextSlideshowIndex(fromIdx) {
+  if (!lbItems.length) return -1;
+  for (let off = 1; off <= lbItems.length; off++) {
+    const idx = (fromIdx + off) % lbItems.length;
+    if (isPreviewableLightboxItem(lbItems[idx])) return idx;
+  }
+  return -1;
+}
+
+function scheduleLightboxSlideshowStep() {
+  if (lbSlideshowTimer) {
+    clearTimeout(lbSlideshowTimer);
+    lbSlideshowTimer = null;
+  }
+  if (!lbSlideshowPlaying || !lbImageLoaded) return;
+  if ($("lightboxModal")?.classList.contains("hidden")) return;
+  lbSlideshowTimer = setTimeout(() => {
+    lbSlideshowTimer = null;
+    if (!lbSlideshowPlaying || $("lightboxModal")?.classList.contains("hidden")) return;
+    const nextIdx = findNextSlideshowIndex(lbIndex);
+    if (nextIdx < 0) {
+      stopLightboxSlideshow();
+      window.PhotoDriveHooks?.showToast?.("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
+      return;
+    }
+    lbIndex = nextIdx;
+    renderStudioLightboxCurrent();
+  }, Math.max(2, lbSlideshowSec) * 1000);
+}
+
+function toggleLightboxSlideshow() {
+  if (lbSlideshowPlaying) {
+    stopLightboxSlideshow();
+    return;
+  }
+  const nextIdx = findNextSlideshowIndex(lbIndex);
+  if (nextIdx < 0) {
+    stopLightboxSlideshow();
+    window.PhotoDriveHooks?.showToast?.("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
+    return;
+  }
+  if (lbZoom > 1.01) setLightboxZoom(1);
+  lbSlideshowPlaying = true;
+  syncSlideshowUi();
+  const cur = lbItems[lbIndex];
+  if (!isPreviewableLightboxItem(cur)) {
+    lbIndex = nextIdx;
+    renderStudioLightboxCurrent();
+  } else {
+    scheduleLightboxSlideshowStep();
+  }
+}
+
+function hideLightboxRawPlaceholder() {
+  const card = $("lbRawPlaceholder");
+  if (card) {
+    card.classList.add("hidden");
+    card.innerHTML = "";
+  }
+}
+
+function showLightboxRawPlaceholder(cur) {
+  const img = $("lightboxImg");
+  if (img) {
+    img.classList.remove("pd-lb-blurup");
+    img.removeAttribute("src");
+    img.style.display = "none";
+  }
+  const card = $("lbRawPlaceholder");
+  if (!card || !cur) return;
+  const badge = window.PhotoDriveHooks?.getFormatBadge?.(cur) || "RAW";
+  const ts = cur.imageMediaMetadata?.time || cur.modifiedTimeRaw || cur.modifiedTime || "";
+  const metaParts = [];
+  if (cur.size) metaParts.push(formatBytes(cur.size));
+  if (ts) metaParts.push(ts);
+  card.innerHTML = `
+    <span class="pd-lb-raw-badge">${escapeHtml(badge)}</span>
+    <div class="pd-lb-raw-name">${escapeHtml(cur.name || "")}</div>
+    <div class="pd-lb-raw-meta">${escapeHtml(metaParts.join(" · ") || "RAW Asset")}</div>
+    <div class="pd-lb-raw-actions">
+      <button type="button" class="btn-primary" id="lbRawEditorBtn">🎨 Mở trong Editor</button>
+      <button type="button" class="btn-secondary" id="lbRawDownloadBtn">↓ Tải về</button>
+      <button type="button" class="btn-secondary" id="lbRawRevealBtn">📂 Hiện trong Explorer/Finder</button>
+    </div>
+  `;
+  card.classList.remove("hidden");
+  $("lbRawEditorBtn")?.addEventListener("click", () => {
+    stopLightboxSlideshow();
+    window.PhotoDriveHooks?.openInEditor?.([cur], lbAccountEmail || lastAuthEmail);
+  });
+  $("lbRawDownloadBtn")?.addEventListener("click", () => $("lbDownloadBtn")?.click());
+  $("lbRawRevealBtn")?.addEventListener("click", () => {
+    window.PhotoDriveHooks?.revealEditFile?.(cur, lbAccountEmail || lastAuthEmail);
+  });
+}
+
+function getLightboxPreviewUrl(item, size = 2048) {
+  if (!item) return "";
+  if (window.PhotoDriveHooks?.buildProxyImageUrl) {
+    return window.PhotoDriveHooks.buildProxyImageUrl(item, size, lbAccountEmail);
+  }
+  const raw = item.thumbnailLink || "";
+  return raw ? raw.replace(/=s\d+/, `=s${size}`) : "";
+}
+
+function cancelLightboxPrefetches() {
+  if (lbPrefetchTimer) {
+    clearTimeout(lbPrefetchTimer);
+    lbPrefetchTimer = null;
+  }
+  for (const pre of lbPrefetchImgs) {
+    pre.onload = null;
+    pre.onerror = null;
+    pre.src = "";
+  }
+  lbPrefetchImgs = [];
+}
+
+function scheduleLightboxPrefetch(seq) {
+  cancelLightboxPrefetches();
+  if (lbItems.length <= 1) return;
+  lbPrefetchTimer = setTimeout(() => {
+    lbPrefetchTimer = null;
+    if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+    const offsets = [1, 2, -1];
+    const seen = new Set();
+    for (const off of offsets) {
+      const idx = (lbIndex + off + lbItems.length) % lbItems.length;
+      const target = lbItems[idx];
+      if (!target || seen.has(target.id)) continue;
+      if (!target.thumbnailLink && !target.from_cache) continue;
+      seen.add(target.id);
+      const url = getLightboxPreviewUrl(target, 2048);
+      if (!url) continue;
+      const pre = new Image();
+      pre.referrerPolicy = "no-referrer";
+      pre.src = url;
+      lbPrefetchImgs.push(pre);
+    }
+  }, 150);
+}
 
 function applyLightboxTransform() {
   const img = $("lightboxImg");
@@ -2942,43 +3177,111 @@ function applyLightboxTransform() {
 
 function setLightboxZoom(nextZoom) {
   lbZoom = Math.max(1, Math.min(5, Number(nextZoom) || 1));
+  if (lbZoom > 1.01) stopLightboxSlideshow();
   applyLightboxTransform();
-}
-
-function preloadLightboxImage(item) {
-  if (!item || !item.thumbnailLink) return;
-  const pre = new Image();
-  pre.referrerPolicy = "no-referrer";
-  pre.src = item.thumbnailLink.replace(/=s\d+/, "=s1600");
 }
 
 function renderStudioLightboxCurrent() {
   const cur = lbItems[lbIndex];
   if (!cur) return;
+  lbRenderSeq++;
+  const seq = lbRenderSeq;
+  cancelLightboxPrefetches();
+  if (lbSlideshowTimer) {
+    clearTimeout(lbSlideshowTimer);
+    lbSlideshowTimer = null;
+  }
+  lbImageLoaded = false;
+
   $("lightboxTitle").textContent = cur.name || "Xem trước ảnh";
   const parts = [`${lbIndex + 1} / ${lbItems.length}`];
   if (cur.size) parts.push(formatBytes(cur.size));
   if (cur.modifiedTime) parts.push(cur.modifiedTime);
   if ($("lightboxMeta")) $("lightboxMeta").textContent = parts.join(" · ");
+
+  const handleNoThumb = async () => {
+    let status = "no_thumb";
+    if (cur.id && window.pywebview?.api?.gallery_thumb_status) {
+      try {
+        const res = await window.pywebview.api.gallery_thumb_status(cur.id, lbAccountEmail || "");
+        if (res && res.status) status = res.status;
+      } catch (_err) {
+        status = "transient_error";
+      }
+    }
+    if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+    if (status === "no_thumb") {
+      lbNoThumbIds.add(cur.id);
+      showLightboxRawPlaceholder(cur);
+      lbImageLoaded = true;
+      if (lbSlideshowPlaying) {
+        const nextIdx = findNextSlideshowIndex(lbIndex);
+        if (nextIdx < 0) {
+          stopLightboxSlideshow();
+          window.PhotoDriveHooks?.showToast?.("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
+        } else {
+          lbIndex = nextIdx;
+          renderStudioLightboxCurrent();
+        }
+      }
+      return;
+    }
+    $("lightboxImg")?.classList.remove("pd-lb-blurup");
+    lbImageLoaded = true;
+    scheduleLightboxSlideshowStep();
+  };
+
   const img = $("lightboxImg");
   if (img) {
-    img.src = (cur.thumbnailLink || "").replace(/=s\d+/, "=s1600");
+    if (!isPreviewableLightboxItem(cur)) {
+      showLightboxRawPlaceholder(cur);
+      lbImageLoaded = true;
+      scheduleLightboxSlideshowStep();
+    } else {
+      hideLightboxRawPlaceholder();
+      const s400Url = getLightboxPreviewUrl(cur, 400);
+      const s2048Url = getLightboxPreviewUrl(cur, 2048);
+      img.style.display = "";
+      img.classList.add("pd-lb-blurup");
+      img.onerror = () => {
+        if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+        handleNoThumb();
+      };
+      img.src = s400Url;
+
+      const hi = new Image();
+      hi.referrerPolicy = "no-referrer";
+      hi.onload = () => {
+        if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+        img.onerror = null;
+        img.src = s2048Url;
+        img.classList.remove("pd-lb-blurup");
+        lbImageLoaded = true;
+        scheduleLightboxSlideshowStep();
+      };
+      hi.onerror = () => {
+        if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+        handleNoThumb();
+      };
+      hi.src = s2048Url;
+    }
   }
   setLightboxZoom(1);
   if ($("lbPrevBtn")) $("lbPrevBtn").disabled = lbItems.length <= 1;
   if ($("lbNextBtn")) $("lbNextBtn").disabled = lbItems.length <= 1;
-  if (lbItems.length > 1) {
-    preloadLightboxImage(lbItems[(lbIndex + 1) % lbItems.length]);
-    preloadLightboxImage(lbItems[(lbIndex + 2) % lbItems.length]);
-    preloadLightboxImage(lbItems[(lbIndex - 1 + lbItems.length) % lbItems.length]);
-  }
+  scheduleLightboxPrefetch(seq);
 }
 
 function openStudioLightbox(item, customList = null, accountEmail = "") {
-  if (!item || !item.thumbnailLink) return;
+  if (!item || !window.PhotoDriveHooks?.isLightboxInspectable?.(item)) return;
   const srcList = Array.isArray(customList) ? customList : expSortedCache;
   lbAccountEmail = accountEmail || "";
-  lbItems = (srcList || []).filter((x) => !x.is_folder && x.thumbnailLink);
+  lbNoThumbIds.clear();
+  stopLightboxSlideshow();
+  const savedSec = Number(currentSettings?.lb_slideshow_sec);
+  lbSlideshowSec = [2, 3, 5, 10].includes(savedSec) ? savedSec : 3;
+  syncSlideshowUi();
+  lbItems = (srcList || []).filter((x) => !x.is_folder && window.PhotoDriveHooks?.isLightboxInspectable?.(x));
   lbIndex = lbItems.findIndex((x) => x.id === item.id);
   if (lbIndex < 0) {
     lbItems = [item];
@@ -2989,11 +3292,25 @@ function openStudioLightbox(item, customList = null, accountEmail = "") {
 }
 
 function closeStudioLightbox() {
+  lbRenderSeq++;
+  cancelLightboxPrefetches();
+  stopLightboxSlideshow();
+  hideLightboxRawPlaceholder();
   $("lightboxModal")?.classList.add("hidden");
+  const img = $("lightboxImg");
+  if (img) {
+    img.onerror = null;
+    img.classList.remove("pd-lb-blurup");
+    img.removeAttribute("src");
+    img.style.display = "";
+  }
   lbZoom = 1;
   lbPanX = 0;
   lbPanY = 0;
+  lbDragActive = false;
+  $("lightboxViewport")?.classList.remove("panning");
   lbAccountEmail = "";
+  lbImageLoaded = false;
 }
 
 function stepLightbox(delta) {
@@ -3005,6 +3322,26 @@ function stepLightbox(delta) {
 $("closeLightboxBtn").addEventListener("click", closeStudioLightbox);
 $("lbPrevBtn")?.addEventListener("click", () => stepLightbox(-1));
 $("lbNextBtn")?.addEventListener("click", () => stepLightbox(1));
+$("lbSlideshowBtn")?.addEventListener("click", toggleLightboxSlideshow);
+$("lbSlideshowSec")?.addEventListener("change", (e) => {
+  const sec = Number(e.target.value);
+  lbSlideshowSec = [2, 3, 5, 10].includes(sec) ? sec : 3;
+  if (currentSettings) currentSettings.lb_slideshow_sec = lbSlideshowSec;
+  window.PhotoDriveGallery?.syncSettings?.({ lb_slideshow_sec: lbSlideshowSec });
+  window.pywebview?.api?.save_ui_state?.({ lb_slideshow_sec: lbSlideshowSec })?.catch?.(() => {});
+  if (lbSlideshowPlaying) scheduleLightboxSlideshowStep();
+});
+$("lbEditorBtn")?.addEventListener("click", () => {
+  const cur = lbItems[lbIndex];
+  if (!cur) return;
+  stopLightboxSlideshow();
+  window.PhotoDriveHooks?.openInEditor?.([cur], lbAccountEmail || lastAuthEmail);
+});
+$("lbRevealBtn")?.addEventListener("click", () => {
+  const cur = lbItems[lbIndex];
+  if (!cur) return;
+  window.PhotoDriveHooks?.revealEditFile?.(cur, lbAccountEmail || lastAuthEmail);
+});
 $("lbZoomInBtn")?.addEventListener("click", () => setLightboxZoom(lbZoom * 1.25));
 $("lbZoomOutBtn")?.addEventListener("click", () => setLightboxZoom(lbZoom / 1.25));
 $("lbZoomResetBtn")?.addEventListener("click", () => setLightboxZoom(1));
@@ -3024,8 +3361,12 @@ $("lbShareBtn")?.addEventListener("click", async () => {
   if (!cur) return;
   if (lbAccountEmail) {
     const res = await window.pywebview.api.explorer_share(cur.id, lbAccountEmail);
-    if (res && res.ok) alert(`Đã tạo & copy link share:\n${res.link}`);
-    else alert(res?.error || "Không thể lấy link share.");
+    if (res && res.ok) {
+      markItemSharedInUi(cur.id, lbAccountEmail);
+      alert(`Đã tạo & copy link share:\n${res.link}`);
+    } else {
+      alert(res?.error || "Không thể lấy link share.");
+    }
   } else {
     window.shareExpItem(cur.id, cur.name);
   }
@@ -3033,40 +3374,35 @@ $("lbShareBtn")?.addEventListener("click", async () => {
 $("lbRenameBtn")?.addEventListener("click", async () => {
   const cur = lbItems[lbIndex];
   if (!cur) return;
-  if (lbAccountEmail) {
-    const next = await openExpNameModal({
-      title: "Đổi tên",
-      label: "Nhập tên mới:",
-      initialValue: cur.name,
-      selectStem: !cur.is_folder,
-      confirmLabel: "Lưu tên mới",
-    });
-    if (!next || next === cur.name) return;
-    const res = await window.pywebview.api.explorer_rename(cur.id, next, lbAccountEmail);
-    if (res && res.ok) {
-      lbItems[lbIndex] = { ...cur, name: next };
-      $("lightboxTitle").textContent = next;
-      ["left", "right"].forEach((s) => {
-        if (dualState[s].email === lbAccountEmail) {
-          dualState[s].items = dualState[s].items.map((x) => (x.id === cur.id ? { ...x, name: next } : x));
-          renderDualPane(s);
-        }
-      });
-    } else {
-      alert(res?.error || "Không thể đổi tên.");
+  stopLightboxSlideshow();
+  const next = await openExpNameModal({
+    title: "Đổi tên",
+    label: "Nhập tên mới:",
+    initialValue: cur.name,
+    selectStem: !cur.is_folder,
+    confirmLabel: "Lưu tên mới",
+  });
+  if (!next || next === cur.name) return;
+  const res = lbAccountEmail
+    ? await window.pywebview.api.explorer_rename(cur.id, next, lbAccountEmail)
+    : await window.pywebview.api.explorer_rename(cur.id, next);
+  if (res && res.ok) {
+    lbItems[lbIndex] = { ...cur, name: next };
+    $("lightboxTitle").textContent = next;
+    if (typeof expPendingRenames !== "undefined") {
+      expPendingRenames.set(cur.id, { name: next, ts: Date.now() });
     }
-    return;
-  }
-  await window.renameExpItem(cur.id, cur.name);
-  const updated = getItemById(cur.id);
-  if (updated) {
-    lbItems[lbIndex] = { ...cur, name: updated.name };
-    $("lightboxTitle").textContent = updated.name;
+    window.PhotoDriveHooks?.renameExplorerItemInPlace?.(cur.id, next, lbAccountEmail || lastAuthEmail);
+    const rawName = $("lbRawPlaceholder")?.querySelector(".pd-lb-raw-name");
+    if (rawName) rawName.textContent = next;
+  } else {
+    alert(res?.error || "Không thể đổi tên.");
   }
 });
 $("lbTrashBtn")?.addEventListener("click", async () => {
   const cur = lbItems[lbIndex];
   if (!cur) return;
+  stopLightboxSlideshow();
   if (!confirm(`Chuyển '${cur.name}' vào thùng rác Drive?`)) return;
   const res = lbAccountEmail
     ? await window.pywebview.api.explorer_trash(cur.id, lbAccountEmail)
@@ -3088,7 +3424,6 @@ $("lbTrashBtn")?.addEventListener("click", async () => {
 (() => {
   const vp = $("lightboxViewport");
   if (!vp) return;
-  let drag = false;
   let sx = 0;
   let sy = 0;
   let px0 = 0;
@@ -3102,7 +3437,8 @@ $("lbTrashBtn")?.addEventListener("click", async () => {
   });
   vp.addEventListener("mousedown", (e) => {
     if (e.button !== 0 || lbZoom <= 1.01) return;
-    drag = true;
+    stopLightboxSlideshow();
+    lbDragActive = true;
     sx = e.clientX;
     sy = e.clientY;
     px0 = lbPanX;
@@ -3110,14 +3446,14 @@ $("lbTrashBtn")?.addEventListener("click", async () => {
     vp.classList.add("panning");
   });
   window.addEventListener("mousemove", (e) => {
-    if (!drag) return;
+    if (!lbDragActive) return;
     lbPanX = px0 + (e.clientX - sx);
     lbPanY = py0 + (e.clientY - sy);
     applyLightboxTransform();
   });
   window.addEventListener("mouseup", () => {
-    if (!drag) return;
-    drag = false;
+    if (!lbDragActive) return;
+    lbDragActive = false;
     vp.classList.remove("panning");
   });
 })();
@@ -5073,7 +5409,7 @@ function dualOpenItem(side, item) {
     st.query = "";
     if ($(dom.search)) $(dom.search).value = "";
     loadDualPane(side);
-  } else if (item.thumbnailLink) {
+  } else if (window.PhotoDriveHooks?.isLightboxInspectable?.(item)) {
     openStudioLightbox(item, getDualVisibleSortedItems(side), st.email);
   }
 }
@@ -5087,7 +5423,11 @@ function showDualItemContextMenu(side, x, y, item) {
   const suffix = selectedCount > 1 ? ` (${selectedCount} mục)` : "";
   const transferDirCopy = side === "left" ? `→ Chép sang khung Phải${suffix}` : `← Chép sang khung Trái${suffix}`;
   const transferDirMove = side === "left" ? `⇉ Chuyển sang khung Phải${suffix}` : `⇇ Chuyển sang khung Trái${suffix}`;
-  const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh Studio" : "📄 Mở";
+  const openLabel = item.is_folder
+    ? "📂 Mở thư mục"
+    : window.PhotoDriveHooks?.isLightboxInspectable?.(item)
+      ? "🖼 Xem ảnh Studio"
+      : "📄 Mở";
 
   const hideTransfer = isLegacyCrossCopyHidden();
   const transferMenuHtml = hideTransfer
@@ -5212,7 +5552,7 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
     dualOpenItem(side, firstItem);
   } else if (key === " " && firstItem) {
     e.preventDefault();
-    if (firstItem.thumbnailLink) openStudioLightbox(firstItem, visible, st.email);
+    if (window.PhotoDriveHooks?.isLightboxInspectable?.(firstItem)) openStudioLightbox(firstItem, visible, st.email);
     else dualOpenItem(side, firstItem);
   } else if (key === "Escape") {
     st.selectedIds.clear();

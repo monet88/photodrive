@@ -795,6 +795,64 @@
     return out;
   }
 
+  function renameExplorerItemInPlace(id, newName, accountEmail = "") {
+    if (!_ctx || !id || !newName) return false;
+    const dual = _ctx.getDualState?.();
+    if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
+      let changed = false;
+      ["left", "right"].forEach((side) => {
+        const st = dual[side];
+        if (!st || (accountEmail && st.email && st.email !== accountEmail)) return;
+        if (st.items.some((x) => x.id === id)) {
+          st.items = st.items.map((x) => (x.id === id ? { ...x, name: newName } : x));
+          _ctx.renderDualPaneInPlace?.(side);
+          changed = true;
+        }
+      });
+      return changed;
+    }
+
+    const activeEmail = _ctx.getLastAuthEmail?.() || "";
+    if (accountEmail && activeEmail && accountEmail !== activeEmail) return false;
+    const curItems = _ctx.getExpItemsCache?.() || [];
+    let updatedItem = null;
+    const nextItems = curItems.map((it) => {
+      if (it.id === id) {
+        updatedItem = { ...it, name: newName };
+        return updatedItem;
+      }
+      return it;
+    });
+    if (!updatedItem) return false;
+
+    const listEl = document.getElementById("explorerList");
+    const prevTop = listEl ? listEl.scrollTop : 0;
+    _ctx.setExpItemsCache?.(nextItems);
+    const backup = _ctx.getExpFolderItemsBackup?.();
+    if (Array.isArray(backup)) {
+      _ctx.setExpFolderItemsBackup?.(backup.map((x) => (x.id === id ? { ...x, name: newName } : x)));
+    }
+    const sorted = (_ctx.getExpSortedCache?.() || []).map((x) => (x.id === id ? { ...x, name: newName } : x));
+    _ctx.setExpSortedCache?.(sorted);
+
+    if (listEl) {
+      if (isGalleryVirtualized()) {
+        _vState.items = sorted;
+        refreshVirtualGalleryInPlace();
+        listEl.scrollTop = prevTop;
+      } else {
+        const card = listEl.querySelector(`.exp-item[data-id="${CSS.escape(id)}"]`);
+        if (card) {
+          const nameEl = card.querySelector(".exp-item-name");
+          if (nameEl) nameEl.textContent = newName;
+          card.title = newName;
+        }
+        listEl.scrollTop = prevTop;
+      }
+    }
+    return true;
+  }
+
   function removeExplorerItemsInPlace(ids, accountEmail = "") {
     if (!_ctx || !Array.isArray(ids) || !ids.length) return;
     const idSet = new Set(ids);
@@ -1700,6 +1758,9 @@
 
   function onAccountChanged(_newEmail, _prevEmail) {
     // Keep _undoState intact across account switches so Undo restores on the originating account.
+    if (_ctx?.getLightboxState?.()?.open) {
+      _ctx?.closeStudioLightbox?.();
+    }
   }
 
   // --- 3. Public Extension Contracts ---
@@ -1709,6 +1770,8 @@
     onBackendEvent,
     onAccountChanged,
     removeExplorerItemsInPlace,
+    renameExplorerItemInPlace,
+    buildProxyImageUrl,
     renderThumbHtml,
     onThumbError,
     filterGalleryItems,
@@ -1726,6 +1789,7 @@
     clearDetachedTileImages,
     openInEditor,
     revealEditFile,
+    showToast,
     PHOTOS_EXTS,
     RAW_EXTS,
     VIDEO_EXTS,

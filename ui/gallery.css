@@ -108,7 +108,7 @@
   position: fixed;
   right: 18px;
   bottom: 18px;
-  z-index: 9999;
+  z-index: 10050;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -471,4 +471,77 @@ body.pd-gallery-active #uploadQueueCard:not(.expanded) {
 .pd-editor-settings-row select {
   flex: 1;
   min-width: 160px;
+}
+
+/* Lightbox 2048px Blur-Up, Slideshow & RAW Metadata Placeholder */
+.lightbox-img.pd-lb-blurup {
+  filter: blur(8px);
+  opacity: 0.92;
+  transition: filter 0.16s ease-out, opacity 0.16s ease-out;
+}
+
+.pd-lb-slideshow-select {
+  width: auto !important;
+  min-width: 56px;
+  padding: 2px 6px !important;
+  font-size: 12px !important;
+  height: 26px;
+}
+
+.pd-lb-slideshow-active {
+  background: rgba(56, 189, 248, 0.22) !important;
+  border-color: #38bdf8 !important;
+  color: #bae6fd !important;
+}
+
+.pd-lb-raw-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 28px 34px;
+  max-width: 460px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  box-shadow: 0 20px 45px rgba(0, 0, 0, 0.45);
+  text-align: center;
+}
+
+.pd-lb-raw-badge {
+  display: inline-block;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+
+.pd-lb-raw-name {
+  font-size: 16px;
+  font-weight: 600;
+  color: #f8fafc;
+  word-break: break-word;
+}
+
+.pd-lb-raw-meta {
+  font-size: 13px;
+  color: #94a3b8;
+}
+
+.pd-lb-raw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+#expNameModal,
+#pdEditConflictModal {
+  z-index: 10020;
 }
