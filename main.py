@@ -26,6 +26,7 @@ from core.config import APP_NAME, APP_VERSION, get_config_dir, load_settings, sa
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
+from core.gallery_bridge import GalleryBridgeMixin, open_file_dialog, open_single_file_dialog
 from core.notifier import notify_desktop, trigger_power_action
 from core.transfer import CrossAccountTransferManager
 from core.updater import (
@@ -45,7 +46,7 @@ def get_resource_base() -> Path:
     return Path(__file__).resolve().parent
 
 
-class AppBridge:
+class AppBridge(GalleryBridgeMixin):
     """JavaScript <-> Python API bridge exposed to pywebview (internal attrs prefixed with _)."""
 
     def __init__(self) -> None:
@@ -171,11 +172,10 @@ class AppBridge:
     def choose_download_dir(self) -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
-        result = self._window.create_file_dialog(
-            webview.FOLDER_DIALOG, directory=self._settings.get("download_dir", "")
+        chosen = open_single_file_dialog(
+            self._window, "folder", directory=self._settings.get("download_dir", "")
         )
-        if result and len(result) > 0:
-            chosen = result[0]
+        if chosen:
             self._settings["download_dir"] = chosen
             recents = self._push_recent_dir(chosen)
             save_settings(self._settings)
@@ -253,18 +253,59 @@ class AppBridge:
             "exp_dual_left_account",
             "exp_dual_right_account",
             "exp_dual_view_mode",
+            "gallery_mode",
+            "gallery_thumb_size",
+            "gallery_fit_mode",
+            "gallery_media_filter",
+            "lb_slideshow_sec",
         }
         changed = False
         for k, v in (patch or {}).items():
-            if k in allowed:
-                self._settings[k] = v
-                changed = True
+            if k not in allowed:
+                continue
+            if k == "gallery_mode":
+                v = bool(v)
+            elif k == "gallery_thumb_size":
+                try:
+                    v = max(140, min(320, int(v)))
+                except (TypeError, ValueError):
+                    v = 200
+            elif k == "gallery_fit_mode":
+                v = v if v in ("contain", "cover") else "contain"
+            elif k == "gallery_media_filter":
+                v = v if v in ("all", "photos", "raw", "video") else "all"
+            elif k == "lb_slideshow_sec":
+                try:
+                    sec = int(v)
+                except (TypeError, ValueError):
+                    sec = 3
+                v = sec if sec in (2, 3, 5, 10) else 3
+            self._settings[k] = v
+            changed = True
         if changed:
             save_settings(self._settings)
         return {"ok": True}
 
     def save_user_settings(self, new_settings: dict[str, Any]) -> dict[str, Any]:
-        self._settings.update(new_settings)
+        cleaned = dict(new_settings or {})
+        if "pixel_cache_max_mb" in cleaned:
+            try:
+                cleaned["pixel_cache_max_mb"] = max(100, min(200, int(cleaned["pixel_cache_max_mb"])))
+            except (TypeError, ValueError):
+                cleaned["pixel_cache_max_mb"] = 150
+        if "gallery_thumb_size" in cleaned:
+            try:
+                cleaned["gallery_thumb_size"] = max(140, min(320, int(cleaned["gallery_thumb_size"])))
+            except (TypeError, ValueError):
+                cleaned["gallery_thumb_size"] = 200
+        if "local_editor_mode" in cleaned:
+            mode = cleaned["local_editor_mode"]
+            cleaned["local_editor_mode"] = mode if mode in ("default", "path", "bundle_id") else "default"
+        if "auto_copy_share_link" in cleaned:
+            cleaned["auto_copy_share_link"] = bool(cleaned["auto_copy_share_link"])
+        if "hide_legacy_cross_copy_controls" in cleaned:
+            cleaned["hide_legacy_cross_copy_controls"] = bool(cleaned["hide_legacy_cross_copy_controls"])
+        self._settings.update(cleaned)
         save_settings(self._settings)
         max_mbps = float(self._settings.get("max_speed_mbps", 0) or 0)
         self._manager.set_speed_limit_mbps(max_mbps)
@@ -281,13 +322,13 @@ class AppBridge:
     def export_logs(self) -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
-        result = self._window.create_file_dialog(
-            webview.SAVE_DIALOG,
+        dest = open_single_file_dialog(
+            self._window,
+            "save",
             save_filename="driveflow_log.txt",
             file_types=("Text files (*.txt)",),
         )
-        if result:
-            dest = result[0] if isinstance(result, (list, tuple)) else result
+        if dest:
             self._manager.export_logs(dest)
             return {"ok": True, "path": dest}
         return {"ok": False}
@@ -469,11 +510,11 @@ class AppBridge:
     def import_credentials(self) -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
-        result = self._window.create_file_dialog(
-            webview.OPEN_DIALOG, file_types=("JSON files (*.json)",)
+        chosen = open_single_file_dialog(
+            self._window, "open", file_types=("JSON files (*.json)",)
         )
-        if result and len(result) > 0:
-            self._auth.import_credentials_file(result[0])
+        if chosen:
+            self._auth.import_credentials_file(chosen)
             payload = self._auth_payload()
             self._emit_to_ui("auth", payload)
             return {"ok": True, "auth": payload}
@@ -816,31 +857,31 @@ class AppBridge:
     def perform_update_check(
         self, prefer_r2_only: bool = False, notify_toast: bool = True
     ) -> dict[str, Any]:
-        with self._update_check_lock:
-            self._last_update_check_ts = time.monotonic()
-            info = check_for_updates(APP_VERSION, prefer_r2_only=prefer_r2_only)
-            if info.get("has_update") and not self._updating:
-                self._emit_to_ui("update_available", info)
-                tag = info.get("tag") or ""
-                if notify_toast and tag and tag != self._notified_update_tag:
-                    self._notified_update_tag = tag
-                    notify_desktop(
-                        f"DriveFlow đã có bản mới v{info.get('latest_version', '')}",
-                        "Mở DriveFlow và bấm Cập nhật ngay để nâng cấp.",
-                    )
-            return info
+        return {
+            "ok": True,
+            "has_update": False,
+            "disabled": True,
+            "current_version": APP_VERSION,
+            "latest_version": APP_VERSION,
+        }
 
     def check_updates(self) -> dict[str, Any]:
-        return self.perform_update_check(prefer_r2_only=False, notify_toast=False)
+        return {
+            "ok": True,
+            "has_update": False,
+            "disabled": True,
+            "current_version": APP_VERSION,
+            "latest_version": APP_VERSION,
+        }
 
     def check_updates_quiet(self) -> dict[str, Any]:
-        if self._updating or (time.monotonic() - self._last_update_check_ts < 45.0):
-            return {"ok": True, "skipped": True}
-        threading.Thread(
-            target=lambda: self.perform_update_check(prefer_r2_only=True, notify_toast=True),
-            daemon=True,
-        ).start()
-        return {"ok": True, "started": True}
+        return {
+            "ok": True,
+            "has_update": False,
+            "disabled": True,
+            "current_version": APP_VERSION,
+            "latest_version": APP_VERSION,
+        }
 
     def get_active_transfers_count(self) -> int:
         dl_active = sum(
@@ -856,8 +897,13 @@ class AppBridge:
         return dl_active + up_active
 
     def start_auto_update(
-        self, download_url: str, version: str = "", fallback_url: str = ""
+        self, download_url: str = "", version: str = "", fallback_url: str = ""
     ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "disabled": True,
+            "error": "Auto-updater is disabled in PhotoDrive.",
+        }
         if not download_url and not fallback_url:
             return {"ok": False, "error": "Không tìm thấy link tải bản cập nhật."}
 
@@ -1054,20 +1100,20 @@ class AppBridge:
             return {"ok": False}
         if (folder_id or "root") in VIRTUAL_ROOTS:
             return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi hoặc Shared Drive) trước khi tải lên."}
-        result = self._window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
-        if not result:
+        paths = open_file_dialog(self._window, "open", allow_multiple=True)
+        if not paths:
             return {"ok": False}
-        return self.explorer_upload_paths(list(result), folder_id, folder_name, account_email=account_email)
+        return self.explorer_upload_paths(paths, folder_id, folder_name, account_email=account_email)
 
     def upload_pick_folder(self, folder_id: str, folder_name: str, account_email: str = "") -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
         if (folder_id or "root") in VIRTUAL_ROOTS:
             return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi hoặc Shared Drive) trước khi tải lên."}
-        result = self._window.create_file_dialog(webview.FOLDER_DIALOG)
-        if not result:
+        paths = open_file_dialog(self._window, "folder")
+        if not paths:
             return {"ok": False}
-        return self.explorer_upload_paths(list(result), folder_id, folder_name, account_email=account_email)
+        return self.explorer_upload_paths(paths, folder_id, folder_name, account_email=account_email)
 
     def upload_pause(self, job_id: str) -> bool:
         return self._uploader.pause_job(job_id)
@@ -1371,31 +1417,6 @@ def main() -> None:
         except Exception:
             pass
 
-        def _bg_update_loop() -> None:
-            time.sleep(2.5)
-            if not bridge._updating and not bridge._force_quit:
-                try:
-                    cleanup_old_installers()
-                except Exception:
-                    pass
-            cycle = 0
-            while not bridge._force_quit:
-                try:
-                    bridge.perform_update_check(
-                        prefer_r2_only=(cycle % 10 != 0),
-                        notify_toast=True,
-                    )
-                except Exception:
-                    pass
-                cycle += 1
-                # Wait in 5s slices so shutdown exits promptly
-                for _ in range(36):
-                    if bridge._force_quit:
-                        return
-                    time.sleep(5)
-
-        threading.Thread(target=_bg_update_loop, daemon=True).start()
-
         def _auto_resume_once() -> None:
             time.sleep(1.5)
             if not bridge._force_quit:
@@ -1406,12 +1427,7 @@ def main() -> None:
 
         threading.Thread(target=_auto_resume_once, daemon=True).start()
 
-    def on_shown() -> None:
-        bridge.check_updates_quiet()
-
     window.events.loaded += on_loaded
-    if hasattr(window.events, "shown"):
-        window.events.shown += on_shown
     window.events.resized += on_resized
     window.events.moved += on_moved
     window.events.closing += on_closing

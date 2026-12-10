@@ -195,7 +195,12 @@ class DriveExplorer:
                 svc.files()
                 .list(
                     q=q,
-                    fields="nextPageToken, files(id,name,mimeType,size,modifiedTime,webViewLink,shared,permissionIds,thumbnailLink,hasThumbnail)",
+                    fields=(
+                        "nextPageToken, files(id,name,mimeType,size,modifiedTime,webViewLink,"
+                        "shared,permissionIds,thumbnailLink,hasThumbnail,thumbnailVersion,"
+                        "md5Checksum,imageMediaMetadata(width,height,rotation,time),"
+                        "shortcutDetails(targetId,targetMimeType,targetResourceKey),resourceKey)"
+                    ),
                     orderBy="folder,name_natural",
                     pageSize=500,
                     pageToken=page_token,
@@ -206,6 +211,7 @@ class DriveExplorer:
             )
             for f in resp.get("files", []):
                 mime = f.get("mimeType", "")
+                mod_raw = f.get("modifiedTime") or ""
                 items.append(
                     {
                         "id": f["id"],
@@ -213,11 +219,17 @@ class DriveExplorer:
                         "mimeType": mime,
                         "is_folder": mime == FOLDER_MIME,
                         "size": int(f.get("size") or 0),
-                        "modifiedTime": (f.get("modifiedTime") or "")[:16].replace("T", " "),
+                        "modifiedTime": mod_raw[:16].replace("T", " "),
+                        "modifiedTimeRaw": mod_raw,
                         "webViewLink": f.get("webViewLink") or "",
                         "shared": self._is_item_shared(f),
                         "thumbnailLink": f.get("thumbnailLink") or "",
                         "hasThumbnail": bool(f.get("hasThumbnail", False)),
+                        "thumbnailVersion": f.get("thumbnailVersion") or "",
+                        "md5Checksum": f.get("md5Checksum") or "",
+                        "imageMediaMetadata": f.get("imageMediaMetadata") or {},
+                        "shortcutDetails": f.get("shortcutDetails") or {},
+                        "resourceKey": f.get("resourceKey") or "",
                     }
                 )
             page_token = resp.get("nextPageToken")
@@ -1525,6 +1537,7 @@ class UploadManager:
         file_id = meta.get("id") or overwrite_id or ""
         if not file_id:
             return
+        mod_raw = meta.get("modifiedTime") or ""
         self.on_event(
             "explorer_item_added",
             {
@@ -1536,7 +1549,9 @@ class UploadManager:
                     "mimeType": meta.get("mimeType") or mime_type,
                     "is_folder": False,
                     "size": int(meta.get("size") or task.size or 0),
-                    "modifiedTime": (meta.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                    "modifiedTime": (mod_raw or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                    "modifiedTimeRaw": mod_raw,
+                    "md5Checksum": meta.get("md5Checksum") or "",
                     "webViewLink": meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view",
                     "shared": False,
                     "thumbnailLink": meta.get("thumbnailLink") or "",
