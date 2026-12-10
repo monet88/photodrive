@@ -144,19 +144,29 @@ class DriveExplorer:
                 break
         return folders
 
-    def list_folder(self, folder_id: str = "root", search_query: str = "", account_email: str = "") -> dict[str, Any]:
+    def list_folder(
+        self,
+        folder_id: str = "root",
+        search_query: str = "",
+        account_email: str = "",
+        on_page: Optional[Callable[[list[dict[str, Any]], int, bool], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
         svc = self._require_service(account_email)
         folder_name = "My Drive"
         parents: list[str] = []
         is_trash = folder_id == VIRTUAL_TRASH
 
         if folder_id == VIRTUAL_DRIVES and not search_query.strip():
+            drives = self.list_shared_drives(account_email)
+            if on_page is not None and not (cancel_event is not None and cancel_event.is_set()):
+                on_page(drives, 0, True)
             return {
                 "folder_id": VIRTUAL_DRIVES,
                 "folder_name": "Bộ nhớ dùng chung",
                 "parents": [],
                 "is_trash": False,
-                "items": self.list_shared_drives(account_email),
+                "items": drives,
             }
 
         if folder_id == VIRTUAL_SHARED:
@@ -190,7 +200,17 @@ class DriveExplorer:
 
         items: list[dict[str, Any]] = []
         page_token: Optional[str] = None
+        page_index = 0
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "folder_id": folder_id,
+                    "folder_name": folder_name,
+                    "parents": parents,
+                    "is_trash": is_trash,
+                    "items": items,
+                    "cancelled": True,
+                }
             resp = (
                 svc.files()
                 .list(
@@ -202,17 +222,27 @@ class DriveExplorer:
                         "shortcutDetails(targetId,targetMimeType,targetResourceKey),resourceKey)"
                     ),
                     orderBy="folder,name_natural",
-                    pageSize=500,
+                    pageSize=1000,
                     pageToken=page_token,
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
                 )
                 .execute()
             )
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "folder_id": folder_id,
+                    "folder_name": folder_name,
+                    "parents": parents,
+                    "is_trash": is_trash,
+                    "items": items,
+                    "cancelled": True,
+                }
+            page_items: list[dict[str, Any]] = []
             for f in resp.get("files", []):
                 mime = f.get("mimeType", "")
                 mod_raw = f.get("modifiedTime") or ""
-                items.append(
+                page_items.append(
                     {
                         "id": f["id"],
                         "name": f.get("name", f["id"]),
@@ -232,8 +262,13 @@ class DriveExplorer:
                         "resourceKey": f.get("resourceKey") or "",
                     }
                 )
+            items.extend(page_items)
             page_token = resp.get("nextPageToken")
-            if not page_token:
+            done = not bool(page_token)
+            if on_page is not None:
+                on_page(page_items, page_index, done)
+            page_index += 1
+            if done:
                 break
 
         return {

@@ -104,6 +104,9 @@ class AppBridge(GalleryBridgeMixin):
             max_mb=int(self._settings.get("pixel_cache_max_mb", 150) or 150),
             auth=self._auth,
         )
+        self._single_pane_load_lock = threading.Lock()
+        self._single_pane_load_seq = 0
+        self._single_pane_cancel_event: Optional[threading.Event] = None
 
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
@@ -642,17 +645,108 @@ class AppBridge(GalleryBridgeMixin):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_list(self, folder_id: str = "root", search_query: str = "", account_email: str = "") -> dict[str, Any]:
+    def explorer_list(
+        self,
+        folder_id: str = "root",
+        search_query: str = "",
+        account_email: str = "",
+        load_seq: int = 0,
+        stream_pages: bool = False,
+    ) -> dict[str, Any]:
         try:
-            self._pixel_cache.cancel_pending()
             target = parse_single_link(folder_id) if "drive.google.com" in folder_id else None
             fid = target.item_id if target else (folder_id or "root")
+
+            if stream_pages and int(load_seq or 0) > 0:
+                seq = int(load_seq)
+                with self._single_pane_load_lock:
+                    if seq < self._single_pane_load_seq:
+                        return {"ok": False, "cancelled": True, "load_seq": seq, "error": "superseded"}
+                    self._single_pane_load_seq = seq
+                    if self._single_pane_cancel_event is not None:
+                        self._single_pane_cancel_event.set()
+                    cancel_ev = threading.Event()
+                    self._single_pane_cancel_event = cancel_ev
+                self._pixel_cache.cancel_pending()
+
+                def _on_page(page_items: list[dict[str, Any]], page_index: int, done: bool) -> None:
+                    if cancel_ev.is_set() or seq != self._single_pane_load_seq:
+                        return
+                    self._pixel_cache.register_items(page_items, account_email=account_email)
+                    self._emit_to_ui(
+                        "explorer_list_page",
+                        {
+                            "load_seq": seq,
+                            "folder_id": fid,
+                            "account_email": account_email,
+                            "page_index": page_index,
+                            "items": page_items,
+                            "done": done,
+                        },
+                    )
+
+                data = self._explorer.list_folder(
+                    fid,
+                    search_query,
+                    account_email=account_email,
+                    on_page=_on_page,
+                    cancel_event=cancel_ev,
+                )
+                if cancel_ev.is_set() or data.get("cancelled") or seq != self._single_pane_load_seq:
+                    return {"ok": False, "cancelled": True, "load_seq": seq}
+                if not account_email or account_email == self._auth.get_active_email():
+                    self._current_exp_folder_id = data["folder_id"]
+                    self._current_exp_folder_name = data["folder_name"]
+                return {"ok": True, "data": data, "load_seq": seq, "streamed": True}
+
+            self._pixel_cache.cancel_pending()
             data = self._explorer.list_folder(fid, search_query, account_email=account_email)
             self._pixel_cache.register_items(data.get("items", []), account_email=account_email)
             if not account_email or account_email == self._auth.get_active_email():
                 self._current_exp_folder_id = data["folder_id"]
                 self._current_exp_folder_name = data["folder_name"]
             return {"ok": True, "data": data}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_fetch_thumbnails(self, file_ids: list[str], account_email: str = "") -> dict[str, Any]:
+        try:
+            clean_ids = [str(fid).strip() for fid in (file_ids or []) if str(fid or "").strip()]
+            if not clean_ids:
+                return {"ok": True, "items": []}
+            svc = self._explorer._require_service(account_email)
+            refreshed: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for fid in clean_ids:
+                if fid in seen:
+                    continue
+                seen.add(fid)
+                try:
+                    meta = (
+                        svc.files()
+                        .get(
+                            fileId=fid,
+                            fields="id,thumbnailLink,hasThumbnail,thumbnailVersion,modifiedTime",
+                            supportsAllDrives=True,
+                        )
+                        .execute()
+                    )
+                except Exception:
+                    continue
+                mod_raw = meta.get("modifiedTime") or ""
+                refreshed.append(
+                    {
+                        "id": meta.get("id") or fid,
+                        "thumbnailLink": meta.get("thumbnailLink") or "",
+                        "hasThumbnail": bool(meta.get("hasThumbnail", False)),
+                        "thumbnailVersion": meta.get("thumbnailVersion") or "",
+                        "modifiedTime": mod_raw[:16].replace("T", " "),
+                        "modifiedTimeRaw": mod_raw,
+                    }
+                )
+            if refreshed:
+                self._pixel_cache.register_items(refreshed, account_email=account_email)
+            return {"ok": True, "items": refreshed}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

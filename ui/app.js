@@ -68,9 +68,26 @@ let previewSelectedIds = new Set();
 let loginGuideUrl = "";
 let expStack = [{ id: "root", name: "My Drive" }];
 let expItemsCache = [];
+let expItemsById = new Map();
 let expSortedCache = [];
 let expRenderedCount = 0;
 const EXP_BATCH_SIZE = 150;
+const EXP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+let expLoadSeq = 0;
+let expStreamActiveSeq = 0;
+let expStreamFolderId = "";
+let expPendingThumbIds = new Set();
+let expThumbSyncAttempts = 0;
+const dualLoadSeq = { left: 0, right: 0 };
+
+function rebuildExpItemsById() {
+  const m = new Map();
+  for (let i = 0; i < expItemsCache.length; i++) {
+    const it = expItemsCache[i];
+    if (it && it.id) m.set(it.id, it);
+  }
+  expItemsById = m;
+}
 let expViewMode = "md";
 let expSortBy = "name";
 let expSortDir = "asc";
@@ -205,7 +222,10 @@ window.onBackendEvent = function (type, payload) {
     if (doneNow > lastUploadDoneCount) {
       lastUploadDoneCount = doneNow;
       if (!$("tabExplorer").classList.contains("hidden")) {
-        refreshExplorerAll();
+        if (expPendingThumbIds.size > 0) {
+          const cur = expStack[expStack.length - 1];
+          if (cur) scheduleExplorerThumbnailSync(cur.id);
+        }
       } else {
         treeChildrenMap = {};
       }
@@ -284,6 +304,8 @@ window.onBackendEvent = function (type, payload) {
     handleExplorerItemAdded(payload);
   } else if (type === "explorer_items_batch") {
     handleExplorerItemsBatch(payload);
+  } else if (type === "explorer_list_page") {
+    handleExplorerListPage(payload);
   }
   window.PhotoDriveHooks?.onBackendEvent?.(type, payload);
 };
@@ -1194,6 +1216,7 @@ async function init() {
     getExpItemsCache: () => expItemsCache,
     setExpItemsCache: (items) => {
       expItemsCache = Array.isArray(items) ? items : [];
+      rebuildExpItemsById();
     },
     getExpSortedCache: () => expSortedCache,
     setExpSortedCache: (items) => {
@@ -1636,15 +1659,17 @@ function getSortedItems() {
     // Folders always first like Windows Explorer
     if (a.is_folder !== b.is_folder) return a.is_folder ? -1 : 1;
     if (expSortBy === "modified") {
-      return (a.modifiedTime || "").localeCompare(b.modifiedTime || "") * dir;
+      const ma = a.modifiedTimeRaw || a.modifiedTime || "";
+      const mb = b.modifiedTimeRaw || b.modifiedTime || "";
+      return (ma < mb ? -1 : ma > mb ? 1 : 0) * dir;
     }
     if (expSortBy === "size") {
       return ((a.size || 0) - (b.size || 0)) * dir;
     }
     if (expSortBy === "type") {
-      return getItemTypeLabel(a).localeCompare(getItemTypeLabel(b)) * dir;
+      return EXP_COLLATOR.compare(getItemTypeLabel(a), getItemTypeLabel(b)) * dir;
     }
-    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) * dir;
+    return EXP_COLLATOR.compare(a.name || "", b.name || "") * dir;
   });
   return arr;
 }
@@ -1672,7 +1697,9 @@ function markItemSharedInUi(id, accountEmail = "") {
   expItemsCache = expItemsCache.map((it) => {
     if (it.id === id && !it.shared) {
       singleChanged = true;
-      return { ...it, shared: true };
+      const updated = { ...it, shared: true };
+      expItemsById.set(id, updated);
+      return updated;
     }
     return it;
   });
@@ -1784,9 +1811,11 @@ function updateExplorerQuotaText() {
   const parts = [`${totalCount} mục`];
   if (expSelectedIds.size > 0) {
     let selBytes = 0;
-    for (const id of expSelectedIds) {
-      const it = getItemById(id);
-      if (it && !it.is_folder && it.size) selBytes += Number(it.size) || 0;
+    for (let i = 0; i < expSortedCache.length; i++) {
+      const it = expSortedCache[i];
+      if (it && !it.is_folder && it.size && expSelectedIds.has(it.id)) {
+        selBytes += Number(it.size) || 0;
+      }
     }
     const sizeNote = selBytes > 0 ? ` (${formatBytes(selBytes)})` : "";
     parts.push(`Đã chọn ${expSelectedIds.size} mục${sizeNote}`);
@@ -1825,12 +1854,25 @@ function patchExplorerThumbnailsFromServer(freshItems) {
     if (!f) return it;
     if (!it.thumbnailLink && f.thumbnailLink) {
       updatedAny = true;
-      return { ...it, thumbnailLink: f.thumbnailLink, hasThumbnail: f.hasThumbnail };
+      const updated = {
+        ...it,
+        thumbnailLink: f.thumbnailLink,
+        hasThumbnail: f.hasThumbnail,
+        thumbnailVersion: f.thumbnailVersion || it.thumbnailVersion || "",
+        modifiedTime: f.modifiedTime || it.modifiedTime || "",
+        modifiedTimeRaw: f.modifiedTimeRaw || it.modifiedTimeRaw || "",
+      };
+      expItemsById.set(updated.id, updated);
+      return updated;
     }
     return it;
   });
   if (!updatedAny) return;
   expSortedCache = getSortedItems();
+  if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    window.PhotoDriveHooks.refreshVirtualGalleryInPlace?.();
+    return;
+  }
   document.querySelectorAll("#explorerList .exp-item").forEach((el) => {
     const f = freshById.get(el.dataset.id);
     if (!f || !f.thumbnailLink || f.is_folder) return;
@@ -1850,18 +1892,48 @@ function patchExplorerThumbnailsFromServer(freshItems) {
 
 function scheduleExplorerThumbnailSync(folderId) {
   clearTimeout(expThumbSyncTimer);
+  if (!expPendingThumbIds.size) return;
   expThumbSyncTimer = setTimeout(async () => {
     const cur = expStack[expStack.length - 1];
     if (!cur || cur.id !== folderId || expSearchMode || isExpTrashView) return;
     if ($("tabExplorer")?.classList.contains("hidden")) return;
-    const res = await window.pywebview.api.explorer_list(folderId, "");
-    if (!res || !res.ok || !res.data || cur.id !== (expStack[expStack.length - 1]?.id)) return;
-    patchExplorerThumbnailsFromServer(res.data.items || []);
+    const missingIds = Array.from(expPendingThumbIds).filter((id) => {
+      const existing = expItemsById.get(id);
+      return !existing || !existing.thumbnailLink;
+    });
+    if (!missingIds.length) {
+      expPendingThumbIds.clear();
+      expThumbSyncAttempts = 0;
+      return;
+    }
+    const fetcher = window.pywebview?.api?.explorer_fetch_thumbnails;
+    if (!fetcher) return;
+    const res = await fetcher(missingIds, lastAuthEmail || "");
+    if (!res || !res.ok || cur.id !== (expStack[expStack.length - 1]?.id)) return;
+    const fresh = res.items || [];
+    patchExplorerThumbnailsFromServer(fresh);
+    for (const f of fresh) {
+      if (f && f.id && f.thumbnailLink) {
+        expPendingThumbIds.delete(f.id);
+      }
+    }
+    if (expPendingThumbIds.size > 0 && expThumbSyncAttempts < 3) {
+      expThumbSyncAttempts += 1;
+      scheduleExplorerThumbnailSync(folderId);
+    } else if (!expPendingThumbIds.size) {
+      expThumbSyncAttempts = 0;
+    }
   }, 3200);
 }
 
 function handleExplorerItemAdded(payload) {
   if (!payload || !payload.item || !payload.item.id) return;
+  if (payload.account_email && lastAuthEmail && payload.account_email !== lastAuthEmail) {
+    if (expLayoutMode === "dual" && typeof handleDualItemAdded === "function") {
+      handleDualItemAdded(payload);
+    }
+    return;
+  }
   const parentId = payload.parent_id || "root";
   const item = payload.item;
 
@@ -1886,62 +1958,78 @@ function handleExplorerItemAdded(payload) {
   const listEl = $("explorerList");
   if (!listEl) return;
 
-  const existingIdx = expItemsCache.findIndex((x) => x.id === item.id);
-  const wasNearBottom = listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 180;
+  const existingItem = expItemsById.get(item.id);
+  const isVirtualized = Boolean(window.PhotoDriveHooks?.isGalleryVirtualized?.());
 
-  if (existingIdx >= 0) {
-    expItemsCache[existingIdx] = { ...expItemsCache[existingIdx], ...item };
+  if (existingItem) {
+    const merged = { ...existingItem, ...item };
+    const existingIdx = expItemsCache.findIndex((x) => x.id === item.id);
+    if (existingIdx >= 0) expItemsCache[existingIdx] = merged;
+    expItemsById.set(merged.id, merged);
     expSortedCache = getSortedItems();
-    const domEl = listEl.querySelector(`.exp-item[data-id="${item.id}"]`);
-    if (domEl) {
-      const tmp = document.createElement("div");
-      tmp.innerHTML = renderExplorerItemHtml(expItemsCache[existingIdx]).trim();
-      if (tmp.firstElementChild) domEl.replaceWith(tmp.firstElementChild);
+    if (isVirtualized) {
+      window.PhotoDriveHooks.refreshVirtualGalleryInPlace?.();
+    } else {
+      const domEl = listEl.querySelector(`.exp-item[data-id="${item.id}"]`);
+      if (domEl) {
+        const tmp = document.createElement("div");
+        tmp.innerHTML = renderExplorerItemHtml(merged).trim();
+        if (tmp.firstElementChild) domEl.replaceWith(tmp.firstElementChild);
+      }
     }
     updateExplorerQuotaText();
   } else {
     expItemsCache.push(item);
+    expItemsById.set(item.id, item);
     expSortedCache = getSortedItems();
-    const newIdx = expSortedCache.findIndex((x) => x.id === item.id);
-    const hadEmpty = Boolean(listEl.querySelector(".empty-state"));
-    if (hadEmpty) {
-      listEl.innerHTML =
-        expViewMode === "details"
-          ? `<div class="details-header"><span>Tên</span><span>Ngày sửa</span><span>Loại</span><span style="text-align:right;">Kích thước</span></div>`
-          : "";
-      expRenderedCount = 0;
-    }
-
-    const allPreviouslyRendered = expRenderedCount >= expSortedCache.length - 1;
-    const shouldInsertIntoDom =
-      newIdx >= 0 && (newIdx < expRenderedCount || allPreviouslyRendered || expRenderedCount < EXP_BATCH_SIZE || wasNearBottom);
-    if (shouldInsertIntoDom) {
-      if (newIdx > expRenderedCount) {
-        const gapSlice = expSortedCache.slice(expRenderedCount, newIdx);
-        expRenderedCount += gapSlice.length;
-        listEl.insertAdjacentHTML("beforeend", gapSlice.map(renderExplorerItemHtml).join(""));
+    if (isVirtualized) {
+      window.PhotoDriveHooks.refreshVirtualGalleryInPlace?.();
+      updateExplorerQuotaText();
+    } else {
+      const wasNearBottom = listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 180;
+      const newIdx = expSortedCache.findIndex((x) => x.id === item.id);
+      const hadEmpty = Boolean(listEl.querySelector(".empty-state"));
+      if (hadEmpty) {
+        listEl.innerHTML =
+          expViewMode === "details"
+            ? `<div class="details-header"><span>Tên</span><span>Ngày sửa</span><span>Loại</span><span style="text-align:right;">Kích thước</span></div>`
+            : "";
+        expRenderedCount = 0;
       }
-      if (!listEl.querySelector(`.exp-item[data-id="${item.id}"]`)) {
-        const domItems = listEl.querySelectorAll(".exp-item");
-        const tmp = document.createElement("div");
-        tmp.innerHTML = renderExplorerItemHtml(item).trim();
-        const newEl = tmp.firstElementChild;
-        if (newEl) {
-          const refNode = domItems[newIdx] || null;
-          if (refNode) {
-            listEl.insertBefore(newEl, refNode);
-          } else {
-            listEl.appendChild(newEl);
+
+      const allPreviouslyRendered = expRenderedCount >= expSortedCache.length - 1;
+      const shouldInsertIntoDom =
+        newIdx >= 0 && (newIdx < expRenderedCount || allPreviouslyRendered || expRenderedCount < EXP_BATCH_SIZE || wasNearBottom);
+      if (shouldInsertIntoDom) {
+        if (newIdx > expRenderedCount) {
+          const gapSlice = expSortedCache.slice(expRenderedCount, newIdx);
+          expRenderedCount += gapSlice.length;
+          listEl.insertAdjacentHTML("beforeend", gapSlice.map(renderExplorerItemHtml).join(""));
+        }
+        if (!listEl.querySelector(`.exp-item[data-id="${item.id}"]`)) {
+          const domItems = listEl.querySelectorAll(".exp-item");
+          const tmp = document.createElement("div");
+          tmp.innerHTML = renderExplorerItemHtml(item).trim();
+          const newEl = tmp.firstElementChild;
+          if (newEl) {
+            const refNode = domItems[newIdx] || null;
+            if (refNode) {
+              listEl.insertBefore(newEl, refNode);
+            } else {
+              listEl.appendChild(newEl);
+            }
           }
         }
+        expRenderedCount = listEl.querySelectorAll(".exp-item").length;
       }
-      expRenderedCount = listEl.querySelectorAll(".exp-item").length;
+      updateExplorerQuotaText();
     }
-    updateExplorerQuotaText();
   }
 
-  // If newly uploaded image didn't have Drive thumbnail generated at exact PUT 200ms, gently sync missing thumbnails after Drive finishes generating them
+  // If newly uploaded image didn't have Drive thumbnail generated at exact PUT 200ms, poll targeted files.get for its ID
   if (!item.is_folder && !item.thumbnailLink && /\.(jpe?g|png|webp|gif|bmp|heic|nef|cr2|cr3|arw|dng|raw|raf|orf|rw2|mp4|mov)$/i.test(item.name || "")) {
+    expPendingThumbIds.add(item.id);
+    expThumbSyncAttempts = 0;
     scheduleExplorerThumbnailSync(parentId);
   }
 }
@@ -1975,9 +2063,16 @@ function handleExplorerItemsBatch(batch) {
     if (!p || !p.item || !p.item.id) return;
     if ((p.parent_id || "root") !== cur.id) return;
     if (p.account_email && lastAuthEmail && p.account_email !== lastAuthEmail) return;
-    const idx = expItemsCache.findIndex((x) => x.id === p.item.id);
-    if (idx >= 0) expItemsCache[idx] = { ...expItemsCache[idx], ...p.item };
-    else expItemsCache.push(p.item);
+    const existing = expItemsById.get(p.item.id);
+    if (existing) {
+      const merged = { ...existing, ...p.item };
+      const idx = expItemsCache.findIndex((x) => x.id === p.item.id);
+      if (idx >= 0) expItemsCache[idx] = merged;
+      expItemsById.set(merged.id, merged);
+    } else {
+      expItemsCache.push(p.item);
+      expItemsById.set(p.item.id, p.item);
+    }
     singleTouched = true;
   });
   if (singleTouched) {
@@ -1986,16 +2081,20 @@ function handleExplorerItemsBatch(batch) {
   }
 }
 
-function renderExplorerItems() {
+function renderExplorerItems(opts = {}) {
   const listEl = $("explorerList");
   listEl.className = `explorer-content view-${expViewMode}`;
   window.PhotoDriveHooks?.syncSpecialViewState?.();
   window.PhotoDriveHooks?.syncGalleryListClasses?.(listEl);
-  expSortedCache = getSortedItems();
+  if (!opts.keepSortedOrder) {
+    expSortedCache = getSortedItems();
+  }
   expRenderedCount = 0;
   updateExplorerQuotaText();
 
   if (!expSortedCache.length) {
+    window.PhotoDriveHooks?.clearDetachedTileImages?.(listEl);
+    listEl.classList.remove("pd-virtualized");
     const emptyMsg = expSearchMode
       ? "Không tìm thấy file hoặc thư mục nào phù hợp."
       : "Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.";
@@ -2003,16 +2102,25 @@ function renderExplorerItems() {
     return;
   }
 
+  if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    window.PhotoDriveHooks.renderVirtualizedGallery(listEl, expSortedCache, opts);
+    return;
+  }
+
+  window.PhotoDriveHooks?.clearDetachedTileImages?.(listEl);
+  listEl.classList.remove("pd-virtualized");
   listEl.innerHTML =
     expViewMode === "details"
       ? `<div class="details-header"><span>Tên</span><span>Ngày sửa</span><span>Loại</span><span style="text-align:right;">Kích thước</span></div>`
       : "";
-  listEl.scrollTop = 0;
+  if (!opts.preserveScroll) {
+    listEl.scrollTop = 0;
+  }
   appendExplorerBatch();
 }
 
 function getItemById(id) {
-  return expItemsCache.find((x) => x.id === id);
+  return expItemsById.get(id);
 }
 
 function openItemAction(it) {
@@ -2035,6 +2143,10 @@ function openItemAction(it) {
 
 // Single delegated listeners on #explorerList (no per-item rebinding, zero thumbnail flicker)
 $("explorerList").addEventListener("scroll", () => {
+  if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    window.PhotoDriveHooks.onVirtualGalleryScroll?.();
+    return;
+  }
   const listEl = $("explorerList");
   if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 260) {
     appendExplorerBatch();
@@ -2059,6 +2171,9 @@ function selectExplorerRange(fromId, toId, additive = false) {
 }
 
 function getExplorerGridColumns() {
+  if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    return window.PhotoDriveHooks.getVirtualGridColumns();
+  }
   const items = document.querySelectorAll("#explorerList .exp-item");
   if (items.length < 2) return 1;
   const firstTop = Math.round(items[0].getBoundingClientRect().top);
@@ -2074,6 +2189,7 @@ function getExplorerGridColumns() {
 }
 
 $("explorerList").addEventListener("click", (e) => {
+  if (e.target.closest("button, .pd-thumb-retry-btn, .pd-card-action-btn")) return;
   const el = e.target.closest(".exp-item");
   if (!el) return;
   e.stopPropagation();
@@ -2098,6 +2214,7 @@ $("explorerList").addEventListener("click", (e) => {
 });
 
 $("explorerList").addEventListener("dblclick", (e) => {
+  if (e.target.closest("button, .pd-thumb-retry-btn, .pd-card-action-btn")) return;
   const el = e.target.closest(".exp-item");
   if (!el) return;
   e.stopPropagation();
@@ -2462,6 +2579,9 @@ $("explorerList").addEventListener("mousedown", (e) => {
   const initialSelected = additive ? new Set(expSelectedIds) : new Set();
   let boxEl = null;
   let moved = false;
+  let rafId = 0;
+  let lastClientX = startX;
+  let lastClientY = startY;
 
   const updateMarquee = (curX, curY) => {
     const left = Math.max(listRect.left, Math.min(startX, curX));
@@ -2477,16 +2597,26 @@ $("explorerList").addEventListener("mousedown", (e) => {
     const nextSel = new Set(initialSelected);
     let firstHit = null;
     let lastHit = null;
-    listEl.querySelectorAll(".exp-item").forEach((itEl) => {
-      const r = itEl.getBoundingClientRect();
-      const overlaps = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
-      if (overlaps) {
-        const itemId = itEl.dataset.id;
+    if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+      const hitIds = window.PhotoDriveHooks.getVirtualItemsInViewportRect(left, top, right, bottom);
+      for (let i = 0; i < hitIds.length; i++) {
+        const itemId = hitIds[i];
         nextSel.add(itemId);
         if (!firstHit) firstHit = itemId;
         lastHit = itemId;
       }
-    });
+    } else {
+      listEl.querySelectorAll(".exp-item").forEach((itEl) => {
+        const r = itEl.getBoundingClientRect();
+        const overlaps = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+        if (overlaps) {
+          const itemId = itEl.dataset.id;
+          nextSel.add(itemId);
+          if (!firstHit) firstHit = itemId;
+          lastHit = itemId;
+        }
+      });
+    }
     expSelectedIds = nextSel;
     if (firstHit && !expSelectionAnchorId) expSelectionAnchorId = firstHit;
     if (lastHit) expSelectionFocusId = lastHit;
@@ -2501,12 +2631,26 @@ $("explorerList").addEventListener("mousedown", (e) => {
       boxEl.className = "exp-marquee";
       document.body.appendChild(boxEl);
     }
-    updateMarquee(mv.clientX, mv.clientY);
+    lastClientX = mv.clientX;
+    lastClientY = mv.clientY;
+    if (!rafId) {
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        updateMarquee(lastClientX, lastClientY);
+      });
+    }
   };
 
   const onUp = () => {
     document.removeEventListener("mousemove", onMove);
     document.removeEventListener("mouseup", onUp);
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (moved) {
+      updateMarquee(lastClientX, lastClientY);
+    }
     if (boxEl) boxEl.remove();
     if (moved) {
       expJustFinishedMarquee = true;
@@ -2699,8 +2843,11 @@ window.addEventListener(
       } else if (key === "ArrowDown") {
         idx = Math.min(expSortedCache.length - 1, idx + cols);
       }
-      while (idx >= expRenderedCount && expRenderedCount < expSortedCache.length) {
-        appendExplorerBatch();
+      const isVirtualized = Boolean(window.PhotoDriveHooks?.isGalleryVirtualized?.());
+      if (!isVirtualized) {
+        while (idx >= expRenderedCount && expRenderedCount < expSortedCache.length) {
+          appendExplorerBatch();
+        }
       }
       const targetId = expSortedCache[idx]?.id;
       if (!targetId) return;
@@ -2713,9 +2860,14 @@ window.addEventListener(
         expSelectionAnchorId = targetId;
         expSelectionFocusId = targetId;
       }
+      if (isVirtualized) {
+        window.PhotoDriveHooks.scrollVirtualGalleryToIndex?.(idx);
+      }
       syncExplorerSelectionClasses();
-      const targetEl = document.querySelector(`#explorerList .exp-item[data-id="${targetId}"]`);
-      if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
+      if (!isVirtualized) {
+        const targetEl = document.querySelector(`#explorerList .exp-item[data-id="${targetId}"]`);
+        if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
+      }
     } else if (key === "Escape") {
       expClipboard = { mode: null, ids: [] };
       expSelectedIds.clear();
@@ -3000,6 +3152,7 @@ function clearExplorerSearch({ reload = false } = {}) {
   hideExpSearchBanner();
   if (!reload && hadBackup) {
     expItemsCache = backup;
+    rebuildExpItemsById();
     renderExplorerItems();
   } else {
     const cur = expStack[expStack.length - 1];
@@ -3081,6 +3234,7 @@ async function runExplorerSearch(rawQuery, opts = {}) {
     isExpTrashView = false;
     expSearchMode = "cache";
     expItemsCache = d.items || [];
+    rebuildExpItemsById();
     const capNote = d.total_matches > expItemsCache.length ? ` (hiện ${expItemsCache.length} đầu)` : "";
     const scanNote = d.scanned_at ? ` · quét lúc ${escapeHtml(d.scanned_at)}` : "";
     showExpSearchBanner(`
@@ -3109,6 +3263,7 @@ async function runExplorerSearch(rawQuery, opts = {}) {
     const fn = foldSearchText(it.name);
     return tokens.every((t) => fn.includes(t));
   });
+  rebuildExpItemsById();
   showExpSearchBanner(`
     <span>💡 Chưa có bản quét lưu tạm toàn Drive (đang lọc trong <b>${escapeHtml(cur.name)}</b>: ${expItemsCache.length} mục).</span>
     <div class="exp-search-banner-actions">
@@ -3132,15 +3287,118 @@ window.jumpCrumb = (idx) => {
   loadExplorer(expStack[idx].id, "");
 };
 
+function normalizeLoadedItems(rawItems, applyPinnedFolderId = null) {
+  const nowTs = Date.now();
+  const loadedItems = (rawItems || []).map((it) => {
+    const ren = expPendingRenames.get(it.id);
+    if (ren && nowTs - ren.ts < 15000) return { ...it, name: ren.name };
+    return it;
+  });
+  const pinnedMap = applyPinnedFolderId ? expPinnedNewFolders.get(applyPinnedFolderId) : null;
+  if (pinnedMap && pinnedMap.size) {
+    const seenIds = new Set(loadedItems.map((x) => x.id));
+    for (const [fid, rec] of Array.from(pinnedMap.entries())) {
+      if (seenIds.has(fid)) {
+        pinnedMap.delete(fid);
+      } else if (nowTs - rec.ts > 15000) {
+        pinnedMap.delete(fid);
+      } else {
+        const ren = expPendingRenames.get(fid);
+        const itemCopy = ren && nowTs - ren.ts < 15000 ? { ...rec.item, name: ren.name } : { ...rec.item };
+        loadedItems.unshift(itemCopy);
+      }
+    }
+  }
+  return loadedItems;
+}
+
+function handleExplorerListPage(payload) {
+  if (!payload || Number(payload.load_seq || 0) !== expLoadSeq) return;
+  const pageIndex = Number(payload.page_index || 0);
+  const fid = payload.folder_id || "root";
+  const pageItems = normalizeLoadedItems(payload.items || [], pageIndex === 0 ? fid : null);
+  expStreamActiveSeq = expLoadSeq;
+  expStreamFolderId = fid;
+
+  if (pageIndex === 0) {
+    expItemsCache = pageItems;
+    rebuildExpItemsById();
+    isExpTrashView = fid === "__trash__";
+    renderExplorerItems();
+    return;
+  }
+
+  const listEl = $("explorerList");
+  const isVirtualized = Boolean(window.PhotoDriveHooks?.isGalleryVirtualized?.());
+  const anchor = isVirtualized ? window.PhotoDriveHooks.getFirstVisibleVirtualAnchor?.() : null;
+  const prevTop = listEl ? listEl.scrollTop : 0;
+
+  for (let i = 0; i < pageItems.length; i++) {
+    const it = pageItems[i];
+    if (!it || !it.id) continue;
+    const prev = expItemsById.get(it.id);
+    if (prev) {
+      const merged = { ...prev, ...it };
+      const idx = expItemsCache.findIndex((x) => x.id === it.id);
+      if (idx >= 0) expItemsCache[idx] = merged;
+      expItemsById.set(it.id, merged);
+    } else {
+      expItemsCache.push(it);
+      expItemsById.set(it.id, it);
+    }
+  }
+
+  const isDefaultSort = expSortBy === "name" && expSortDir === "asc";
+  if (!isDefaultSort && !payload.done) {
+    // Defer re-sorting during intermediate pages on non-default sorts so visible rows never jump
+    const filteredNew = window.PhotoDriveHooks?.filterGalleryItems
+      ? window.PhotoDriveHooks.filterGalleryItems(pageItems)
+      : pageItems;
+    const existingSortedIds = new Set(expSortedCache.map((x) => x.id));
+    for (let i = 0; i < filteredNew.length; i++) {
+      const it = filteredNew[i];
+      if (it && it.id && !existingSortedIds.has(it.id)) {
+        expSortedCache.push(it);
+        existingSortedIds.add(it.id);
+      }
+    }
+    if (isVirtualized) {
+      renderExplorerItems({ keepSortedOrder: true, preserveScroll: true });
+    } else {
+      updateExplorerQuotaText();
+    }
+    return;
+  }
+
+  if (isVirtualized) {
+    renderExplorerItems(anchor ? { anchorId: anchor.anchorId, anchorOffset: anchor.anchorOffset } : { preserveScroll: true });
+  } else {
+    expSortedCache = getSortedItems();
+    updateExplorerQuotaText();
+    if (expRenderedCount < EXP_BATCH_SIZE) {
+      appendExplorerBatch();
+      if (listEl) listEl.scrollTop = prevTop;
+    }
+  }
+}
+
 async function loadExplorer(folderId, search, opts = {}) {
+  const mySeq = ++expLoadSeq;
+  expStreamActiveSeq = 0;
+  expStreamFolderId = "";
   if (!opts.silent) {
     expSelectedIds.clear();
     expSelectionAnchorId = null;
     expSelectionFocusId = null;
     renderBreadcrumbs();
-    $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
+    const listEl = $("explorerList");
+    window.PhotoDriveHooks?.clearDetachedTileImages?.(listEl);
+    listEl.classList.remove("pd-virtualized");
+    listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
   }
-  const res = await window.pywebview.api.explorer_list(folderId, search || "");
+  const res = await window.pywebview.api.explorer_list(folderId, search || "", "", mySeq, true);
+  if (mySeq !== expLoadSeq) return;
+  if (res && res.cancelled) return;
   if (!res || !res.ok) {
     if (opts.silent) return;
     if (opts.fallbackToRoot && folderId !== "root" && !search) {
@@ -3156,29 +3414,11 @@ async function loadExplorer(folderId, search, opts = {}) {
     expStack[expStack.length - 1] = { id: data.folder_id, name: data.folder_name };
     renderBreadcrumbs();
   }
-  const nowTs = Date.now();
-  const loadedItems = (data.items || []).map((it) => {
-    const ren = expPendingRenames.get(it.id);
-    if (ren && nowTs - ren.ts < 15000) return { ...it, name: ren.name };
-    return it;
-  });
-  // Keep recently created folders if Drive API list index has brief propagation lag
-  const pinnedMap = !search ? expPinnedNewFolders.get(data.folder_id) : null;
-  if (pinnedMap && pinnedMap.size) {
-    const seenIds = new Set(loadedItems.map((x) => x.id));
-    for (const [fid, rec] of Array.from(pinnedMap.entries())) {
-      if (seenIds.has(fid)) {
-        pinnedMap.delete(fid);
-      } else if (nowTs - rec.ts > 15000) {
-        pinnedMap.delete(fid);
-      } else {
-        const ren = expPendingRenames.get(fid);
-        const itemCopy = ren && nowTs - ren.ts < 15000 ? { ...rec.item, name: ren.name } : { ...rec.item };
-        loadedItems.unshift(itemCopy);
-      }
-    }
+  const alreadyStreamed = Boolean(res.streamed && expStreamActiveSeq === mySeq);
+  if (!alreadyStreamed) {
+    expItemsCache = normalizeLoadedItems(data.items || [], !search ? data.folder_id : null);
+    rebuildExpItemsById();
   }
-  expItemsCache = loadedItems;
   isExpTrashView = Boolean(data.is_trash);
   if (!search) {
     persistExplorerLocation();
@@ -3191,15 +3431,23 @@ async function loadExplorer(folderId, search, opts = {}) {
       renderTree();
     }
   }
-  if (opts.selectId && expItemsCache.some((x) => x.id === opts.selectId)) {
+  if (opts.selectId && expItemsById.has(opts.selectId)) {
     expSelectedIds = new Set([opts.selectId]);
     expSelectionAnchorId = opts.selectId;
     expSelectionFocusId = opts.selectId;
   }
-  renderExplorerItems();
+  if (!alreadyStreamed) {
+    renderExplorerItems();
+  }
   if (opts.selectId) {
-    const row = document.querySelector(`#explorerList .exp-item[data-id="${opts.selectId}"]`);
-    if (row) row.scrollIntoView({ block: "nearest" });
+    if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+      const idx = expSortedCache.findIndex((x) => x.id === opts.selectId);
+      if (idx >= 0) window.PhotoDriveHooks.scrollVirtualGalleryToIndex?.(idx);
+      syncExplorerSelectionClasses();
+    } else {
+      const row = document.querySelector(`#explorerList .exp-item[data-id="${opts.selectId}"]`);
+      if (row) row.scrollIntoView({ block: "nearest" });
+    }
   }
 }
 
@@ -3266,7 +3514,14 @@ window.renameExpItem = async (id, oldName) => {
   const res = await window.pywebview.api.explorer_rename(id, next);
   if (res && res.ok) {
     expPendingRenames.set(id, { name: next, ts: Date.now() });
-    expItemsCache = expItemsCache.map((it) => (it.id === id ? { ...it, name: next } : it));
+    expItemsCache = expItemsCache.map((it) => {
+      if (it.id === id) {
+        const updated = { ...it, name: next };
+        expItemsById.set(id, updated);
+        return updated;
+      }
+      return it;
+    });
     for (const parentId of Object.keys(treeChildrenMap)) {
       const list = treeChildrenMap[parentId];
       if (Array.isArray(list) && list.some((c) => c.id === id)) {
@@ -3385,8 +3640,9 @@ $("expMkdirBtn").addEventListener("click", async () => {
       if ($("expSearchInput")?.value.trim() || expSearchMode) {
         resetExplorerSearchState();
       }
-      if (!expItemsCache.some((x) => x.id === newFolderItem.id)) {
+      if (!expItemsById.has(newFolderItem.id)) {
         expItemsCache = [newFolderItem, ...expItemsCache];
+        expItemsById.set(newFolderItem.id, newFolderItem);
       }
       const prevTreeKids = Array.isArray(treeChildrenMap[cur.id]) ? treeChildrenMap[cur.id] : [];
       if (!prevTreeKids.some((x) => x.id === newFolderItem.id)) {
@@ -4504,6 +4760,7 @@ function syncDualPaneSelectionClasses(side) {
 async function loadDualPane(side) {
   const st = dualState[side];
   const dom = DUAL_DOM[side];
+  const myDualSeq = (dualLoadSeq[side] = (dualLoadSeq[side] || 0) + 1);
   if (!st.email) {
     st.items = [];
     st.quotaInfo = null;
@@ -4523,6 +4780,7 @@ async function loadDualPane(side) {
     window.pywebview.api.explorer_quota(st.email).catch(() => null),
     window.pywebview.api.explorer_list(cur.id, "", st.email).catch(() => null),
   ]);
+  if (myDualSeq !== dualLoadSeq[side]) return;
 
   const q = quotaRes && quotaRes.ok ? (quotaRes.info || quotaRes.quota) : null;
   st.quotaInfo = q || null;
