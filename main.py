@@ -1,0 +1,1398 @@
+"""DriveFlow — Cross-platform (Windows & macOS) Google Drive Downloader."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+import pyperclip
+import pystray
+import webview
+from PIL import Image
+from webview.dom import DOMEventHandler
+
+from core.autostart import is_autostart_enabled, set_autostart
+from core.cleaner import DriveCleaner
+from core.config import APP_NAME, APP_VERSION, load_settings, save_settings
+from core.downloader import DownloadManager
+from core.drive_auth import DriveAuthManager
+from core.drive_parser import parse_links, parse_single_link
+from core.notifier import notify_desktop, trigger_power_action
+from core.transfer import CrossAccountTransferManager
+from core.updater import (
+    check_for_updates,
+    cleanup_old_installers,
+    download_installer,
+    launch_windows_installer,
+    record_download_hit,
+)
+from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
+
+
+def get_resource_base() -> Path:
+    """Resolve resource base path both in dev and inside PyInstaller bundle."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent
+
+
+class AppBridge:
+    """JavaScript <-> Python API bridge exposed to pywebview (internal attrs prefixed with _)."""
+
+    def __init__(self) -> None:
+        self._project_root = get_resource_base()
+        self._settings = load_settings()
+        self._auth = DriveAuthManager(project_root=self._project_root)
+        self._window: webview.Window | None = None
+        self._tray: pystray.Icon | None = None
+        self._instance_sock: socket.socket | None = None
+        self._force_quit = False
+        self._updating = False
+        self._save_timer: threading.Timer | None = None
+        self._save_lock = threading.Lock()
+        if getattr(sys, "frozen", False) and platform.system() == "Windows":
+            self._settings["auto_start_minimized"] = is_autostart_enabled()
+        self._manager = DownloadManager(
+            auth=self._auth,
+            on_event=self._emit_to_ui,
+            get_api_key=lambda: self._settings.get("api_key", ""),
+            max_speed_mbps=float(self._settings.get("max_speed_mbps", 0) or 0),
+            custom_workers=int(self._settings.get("custom_workers", 6) or 6),
+            reserve_bandwidth_pct=int(self._settings.get("reserve_bandwidth_pct", 20) or 20),
+        )
+        self._explorer = DriveExplorer(auth=self._auth)
+        self._cleaner = DriveCleaner(auth=self._auth, on_event=self._emit_to_ui)
+        self._uploader = UploadManager(
+            auth=self._auth,
+            on_event=self._emit_to_ui,
+            max_speed_mbps=float(self._settings.get("max_speed_mbps", 0) or 0),
+        )
+        self._transfer = CrossAccountTransferManager(
+            auth=self._auth,
+            on_event=self._emit_to_ui,
+        )
+        self._current_exp_folder_id = "root"
+        self._current_exp_folder_name = "My Drive"
+        self._os_drop_target: dict[str, str] = {}
+        self._notified_update_tag = ""
+        self._last_update_check_ts = 0.0
+        self._update_check_lock = threading.Lock()
+
+    def _set_window(self, window: webview.Window) -> None:
+        self._window = window
+
+    def _set_tray(self, tray: pystray.Icon) -> None:
+        self._tray = tray
+
+    def _set_instance_socket(self, sock: socket.socket) -> None:
+        self._instance_sock = sock
+
+    def _close_instance_socket(self) -> None:
+        if self._instance_sock is not None:
+            try:
+                self._instance_sock.close()
+            except Exception:
+                pass
+            self._instance_sock = None
+
+    def _emit_to_ui(self, event_type: str, payload: Any) -> None:
+        if event_type == "queue_idle" and payload.get("status") == "done":
+            power_mode = self._settings.get("auto_shutdown_mode", "off")
+            if power_mode in ("sleep", "shutdown"):
+                trigger_power_action(power_mode)
+                # Reset to off after triggering once
+                self._settings["auto_shutdown_mode"] = "off"
+                save_settings(self._settings)
+
+        if not self._window:
+            return
+        try:
+            js_payload = json.dumps(payload, ensure_ascii=False)
+            self._window.evaluate_js(f"window.onBackendEvent({json.dumps(event_type)}, {js_payload})")
+        except Exception:
+            pass
+
+    def _auth_payload(self) -> dict[str, Any]:
+        info = self._auth.get_account_info()
+        info["has_credentials"] = self._auth.has_client_secret()
+        info["accounts"] = self._auth.list_accounts()
+        return info
+
+    def resume_interrupted_jobs(self) -> dict[str, int]:
+        """Auto-resume download and upload jobs interrupted by unexpected shutdown or power loss."""
+        if not self._settings.get("auto_resume_on_startup", True):
+            return {"resumed_downloads": 0, "resumed_uploads": 0}
+        resumed_dl = 0
+        for jid in self._manager.get_interrupted_job_ids():
+            if self._manager.resume_job(jid):
+                resumed_dl += 1
+        resumed_up = 0
+        if self._auth.is_connected():
+            for jid in self._uploader.get_interrupted_job_ids():
+                if self._uploader.resume_job(jid):
+                    resumed_up += 1
+        return {"resumed_downloads": resumed_dl, "resumed_uploads": resumed_up}
+
+    def get_initial_state(self) -> dict[str, Any]:
+        guide_file = self._project_root / "assets" / "huong_dan_dang_nhap.png"
+        return {
+            "app_name": APP_NAME,
+            "version": APP_VERSION,
+            "settings": self._settings,
+            "auth": self._auth_payload(),
+            "jobs": self._manager.get_all_jobs(),
+            "upload_jobs": self._uploader.get_all_jobs(),
+            "transfer_jobs": self._transfer.get_all_jobs(),
+            "logs": self._manager.get_recent_logs(),
+            "login_guide_url": guide_file.as_uri() if guide_file.exists() else "",
+        }
+
+    def read_clipboard(self) -> str:
+        try:
+            return pyperclip.paste() or ""
+        except Exception:
+            return ""
+
+    def _push_recent_dir(self, path: str) -> list[str]:
+        recents = [p for p in (self._settings.get("recent_dirs") or []) if p != path]
+        recents.insert(0, path)
+        self._settings["recent_dirs"] = recents[:6]
+        return self._settings["recent_dirs"]
+
+    def choose_download_dir(self) -> dict[str, Any]:
+        if not self._window:
+            return {"ok": False}
+        result = self._window.create_file_dialog(
+            webview.FOLDER_DIALOG, directory=self._settings.get("download_dir", "")
+        )
+        if result and len(result) > 0:
+            chosen = result[0]
+            self._settings["download_dir"] = chosen
+            recents = self._push_recent_dir(chosen)
+            save_settings(self._settings)
+            return {"ok": True, "path": chosen, "recent_dirs": recents}
+        return {"ok": False}
+
+    def select_recent_dir(self, path: str) -> dict[str, Any]:
+        if not path:
+            return {"ok": False}
+        self._settings["download_dir"] = path
+        recents = self._push_recent_dir(path)
+        save_settings(self._settings)
+        return {"ok": True, "path": path, "recent_dirs": recents}
+
+    def set_speed_mode(self, mode: str) -> None:
+        if mode in ("auto", "standard", "fast", "max", "custom"):
+            self._settings["speed_mode"] = mode
+            save_settings(self._settings)
+            self._manager.set_tuning(
+                int(self._settings.get("custom_workers", 6) or 6),
+                int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
+                speed_mode=mode,
+            )
+
+    def set_auto_shutdown(self, mode: str) -> None:
+        if mode in ("off", "sleep", "shutdown"):
+            self._settings["auto_shutdown_mode"] = mode
+            save_settings(self._settings)
+
+    def hide_to_tray(self) -> None:
+        self._save_window_geometry()
+        if self._window:
+            if platform.system() == "Darwin":
+                self._window.minimize()
+            else:
+                self._window.hide()
+
+    def _schedule_save_settings(self) -> None:
+        with self._save_lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+            self._save_timer = threading.Timer(0.4, lambda: save_settings(self._settings))
+            self._save_timer.daemon = True
+            self._save_timer.start()
+
+    def _save_window_geometry(self) -> None:
+        if not self._window:
+            return
+        try:
+            w = int(self._window.width)
+            h = int(self._window.height)
+            x = int(self._window.x)
+            y = int(self._window.y)
+            if w >= 600 and h >= 450:
+                self._settings["window_width"] = w
+                self._settings["window_height"] = h
+                if x > -2000 and y > -2000:
+                    self._settings["window_x"] = x
+                    self._settings["window_y"] = y
+                save_settings(self._settings)
+        except Exception:
+            pass
+
+    def save_ui_state(self, patch: dict[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "active_tab",
+            "exp_view_mode",
+            "exp_sort_by",
+            "exp_sort_dir",
+            "logs_expanded",
+            "upload_panel_height",
+            "exp_last_stack",
+            "exp_last_account",
+            "exp_view_layout",
+            "exp_dual_left_account",
+            "exp_dual_right_account",
+            "exp_dual_view_mode",
+        }
+        changed = False
+        for k, v in (patch or {}).items():
+            if k in allowed:
+                self._settings[k] = v
+                changed = True
+        if changed:
+            save_settings(self._settings)
+        return {"ok": True}
+
+    def save_user_settings(self, new_settings: dict[str, Any]) -> dict[str, Any]:
+        self._settings.update(new_settings)
+        save_settings(self._settings)
+        max_mbps = float(self._settings.get("max_speed_mbps", 0) or 0)
+        self._manager.set_speed_limit_mbps(max_mbps)
+        self._uploader.set_speed_limit_mbps(max_mbps)
+        self._uploader.set_upload_workers(int(self._settings.get("upload_workers", 4) or 4))
+        self._manager.set_tuning(
+            int(self._settings.get("custom_workers", 6) or 6),
+            int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
+            speed_mode=self._settings.get("speed_mode", "auto"),
+        )
+        set_autostart(bool(self._settings.get("auto_start_minimized", False)))
+        return {"ok": True}
+
+    def export_logs(self) -> dict[str, Any]:
+        if not self._window:
+            return {"ok": False}
+        result = self._window.create_file_dialog(
+            webview.SAVE_DIALOG,
+            save_filename="driveflow_log.txt",
+            file_types=("Text files (*.txt)",),
+        )
+        if result:
+            dest = result[0] if isinstance(result, (list, tuple)) else result
+            self._manager.export_logs(dest)
+            return {"ok": True, "path": dest}
+        return {"ok": False}
+
+    def clear_logs(self) -> dict[str, Any]:
+        self._manager.clear_logs()
+        return {"ok": True}
+
+    def set_os_drop_target(
+        self, account_email: str = "", folder_id: str = "", folder_name: str = "", layout: str = "single"
+    ) -> dict[str, Any]:
+        self._os_drop_target = {
+            "account_email": account_email or "",
+            "folder_id": folder_id or "",
+            "folder_name": folder_name or "",
+            "layout": layout or "single",
+        }
+        return {"ok": True}
+
+    def add_links(self, raw_text: str, account_email: str = "") -> dict[str, Any]:
+        targets = parse_links(raw_text)
+        if not targets:
+            return {"ok": False, "error": "Không tìm thấy link Google Drive hợp lệ."}
+        dest = self._settings.get("download_dir") or ""
+        if not dest:
+            return {"ok": False, "error": "Vui lòng chọn thư mục lưu trước khi tải."}
+        self._manager.enqueue(
+            targets=targets,
+            dest_root=dest,
+            speed_mode=self._settings.get("speed_mode", "auto"),
+            duplicate_mode=self._settings.get("duplicate_mode", "rename"),
+            export_google_docs=bool(self._settings.get("export_google_docs", True)),
+            verify_md5=bool(self._settings.get("verify_md5", True)),
+            notify_on_done=bool(self._settings.get("notify_on_done", True)),
+            account_email=account_email or "",
+        )
+        return {"ok": True, "count": len(targets)}
+
+    def preview_link(self, raw_text: str) -> dict[str, Any]:
+        targets = parse_links(raw_text)
+        if not targets:
+            return {"ok": False, "error": "Không tìm thấy link Google Drive hợp lệ."}
+        dest = self._settings.get("download_dir") or ""
+        export_docs = bool(self._settings.get("export_google_docs", True))
+        try:
+            scans = [
+                self._manager.scan_preview(t, dest_root=dest, export_google_docs=export_docs)
+                for t in targets
+            ]
+            if len(scans) == 1:
+                p = scans[0]
+                p["raw_text"] = raw_text
+                p["dest_root"] = dest
+                p["sources"] = [
+                    {
+                        "title": p.get("title", ""),
+                        "url": p.get("url", ""),
+                        "total_files": p.get("total_files", 0),
+                        "total_folders": p.get("total_folders", 0),
+                        "total_bytes": p.get("total_bytes", 0),
+                    }
+                ]
+                return {"ok": True, "preview": p}
+
+            merged_ext: dict[str, int] = {}
+            merged_ext_bytes: dict[str, int] = {}
+            merged_files: list[dict[str, Any]] = []
+            sources = []
+            total_files = 0
+            total_folders = 0
+            total_bytes = 0
+            for s in scans:
+                srcs_title = s.get("title", "")
+                sources.append(
+                    {
+                        "title": srcs_title,
+                        "url": s.get("url", ""),
+                        "total_files": s.get("total_files", 0),
+                        "total_folders": s.get("total_folders", 0),
+                        "total_bytes": s.get("total_bytes", 0),
+                    }
+                )
+                total_files += int(s.get("total_files", 0))
+                total_folders += int(s.get("total_folders", 0))
+                total_bytes += int(s.get("total_bytes", 0))
+                for ext, cnt in (s.get("extensions") or {}).items():
+                    merged_ext[ext] = merged_ext.get(ext, 0) + cnt
+                for ext, b in (s.get("ext_bytes") or {}).items():
+                    merged_ext_bytes[ext] = merged_ext_bytes.get(ext, 0) + b
+                for f in s.get("files") or []:
+                    merged_files.append(
+                        {**f, "rel": f"{srcs_title}/{f.get('rel', f.get('name', ''))}"}
+                    )
+
+            return {
+                "ok": True,
+                "preview": {
+                    "title": f"{len(scans)} link Google Drive",
+                    "url": raw_text,
+                    "raw_text": raw_text,
+                    "dest_root": dest,
+                    "sources": sources,
+                    "total_files": total_files,
+                    "total_folders": total_folders,
+                    "total_bytes": total_bytes,
+                    "extensions": merged_ext,
+                    "ext_bytes": merged_ext_bytes,
+                    "files": merged_files,
+                },
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def enqueue_filtered(self, url: str, selected_ids: list[str] | None = None) -> dict[str, Any]:
+        targets = parse_links(url)
+        if not targets:
+            single = parse_single_link(url)
+            targets = [single] if single else []
+        if not targets:
+            return {"ok": False, "error": "Link không hợp lệ."}
+        dest = self._settings.get("download_dir") or ""
+        if not dest:
+            return {"ok": False, "error": "Vui lòng chọn thư mục lưu trước khi tải."}
+        self._manager.enqueue(
+            targets=targets,
+            dest_root=dest,
+            speed_mode=self._settings.get("speed_mode", "auto"),
+            duplicate_mode=self._settings.get("duplicate_mode", "rename"),
+            export_google_docs=bool(self._settings.get("export_google_docs", True)),
+            verify_md5=bool(self._settings.get("verify_md5", True)),
+            notify_on_done=bool(self._settings.get("notify_on_done", True)),
+            selected_ids=set(selected_ids) if selected_ids is not None else None,
+        )
+        return {"ok": True, "count": len(targets)}
+
+    def get_job_files(self, job_id: str) -> dict[str, Any]:
+        return self._manager.get_job_files(job_id)
+
+    def pause_job(self, job_id: str) -> bool:
+        return self._manager.pause_job(job_id)
+
+    def resume_job(self, job_id: str) -> bool:
+        return self._manager.resume_job(job_id)
+
+    def prioritize_job(self, job_id: str, preempt: bool = False) -> bool:
+        return self._manager.prioritize_job(job_id, preempt=bool(preempt))
+
+    def retry_failed(self, job_id: str) -> bool:
+        return self._manager.retry_failed(job_id)
+
+    def cancel_job(self, job_id: str) -> bool:
+        return self._manager.cancel_job(job_id)
+
+    def remove_job(self, job_id: str) -> None:
+        self._manager.remove_job(job_id)
+
+    def clear_completed(self) -> None:
+        self._manager.clear_completed()
+
+    def open_folder(self, path: str = "") -> None:
+        raw = (path or "").strip() or (self._settings.get("download_dir") or "")
+        if not raw:
+            return
+        target = Path(raw)
+        if target.is_file():
+            target = target.parent
+        while not target.exists() and target.parent != target:
+            target = target.parent
+        if not target.exists():
+            return
+        system = platform.system()
+        if system == "Windows":
+            os.startfile(str(target))
+        elif system == "Darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+
+    def import_credentials(self) -> dict[str, Any]:
+        if not self._window:
+            return {"ok": False}
+        result = self._window.create_file_dialog(
+            webview.OPEN_DIALOG, file_types=("JSON files (*.json)",)
+        )
+        if result and len(result) > 0:
+            self._auth.import_credentials_file(result[0])
+            payload = self._auth_payload()
+            self._emit_to_ui("auth", payload)
+            return {"ok": True, "auth": payload}
+        return {"ok": False}
+
+    def connect_oauth(self) -> dict[str, Any]:
+        try:
+            self._auth.connect_oauth()
+            self._cleaner.switch_account(self._auth.get_active_email())
+            payload = self._auth_payload()
+            self._emit_to_ui("auth", payload)
+            self._cleaner.clear_cache()
+            self._cleaner.start_scan()
+            return {"ok": True, "auth": payload}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def disconnect_oauth(self) -> dict[str, Any]:
+        return self.remove_google_account("")
+
+    def list_google_accounts(self) -> dict[str, Any]:
+        return {"ok": True, "accounts": self._auth.list_accounts(), "active_email": self._auth.get_active_email()}
+
+    def add_google_account(self) -> dict[str, Any]:
+        return self.connect_oauth()
+
+    def switch_google_account(self, email: str) -> dict[str, Any]:
+        try:
+            self._auth.switch_account(email)
+            self._cleaner.cancel_scan()
+            self._cleaner.switch_account(self._auth.get_active_email())
+            payload = self._auth_payload()
+            self._emit_to_ui("auth", payload)
+            return {"ok": True, "auth": payload}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def remove_google_account(self, email: str = "") -> dict[str, Any]:
+        try:
+            self._cleaner.cancel_scan()
+            was_active = not email or email.strip().lower() == self._auth.get_active_email()
+            self._auth.remove_account(email)
+            new_active = self._auth.get_active_email()
+            if was_active:
+                self._cleaner.switch_account(new_active)
+            payload = self._auth_payload()
+            self._emit_to_ui("auth", payload)
+            return {"ok": True, "auth": payload}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    # --- Drive Explorer & Upload API ---
+    def explorer_quota(self, account_email: str = "") -> dict[str, Any]:
+        try:
+            return {"ok": True, "info": self._explorer.get_storage_info(account_email=account_email)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_tree_children(self, folder_id: str = "root", account_email: str = "") -> dict[str, Any]:
+        try:
+            return {
+                "ok": True,
+                "folders": self._explorer.list_subfolders(folder_id or "root", account_email=account_email),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_list(self, folder_id: str = "root", search_query: str = "", account_email: str = "") -> dict[str, Any]:
+        try:
+            target = parse_single_link(folder_id) if "drive.google.com" in folder_id else None
+            fid = target.item_id if target else (folder_id or "root")
+            data = self._explorer.list_folder(fid, search_query, account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._current_exp_folder_id = data["folder_id"]
+                self._current_exp_folder_name = data["folder_name"]
+            return {"ok": True, "data": data}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_search_cached(self, query: str = "") -> dict[str, Any]:
+        try:
+            res = self._cleaner.search_cached_items(query)
+            return {"ok": True, "data": res}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_upload_paths(
+        self,
+        paths: list[str],
+        folder_id: str = "",
+        folder_name: str = "",
+        account_email: str = "",
+    ) -> dict[str, Any]:
+        target_id = folder_id or self._current_exp_folder_id or "root"
+        if target_id in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (Drive của tôi / Shared Drive) trước khi tải lên."}
+        valid = [p for p in (paths or []) if p and Path(p).exists()]
+        if not valid:
+            return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
+
+        target_name = folder_name or self._current_exp_folder_name or "My Drive"
+        mode = str(self._settings.get("upload_conflict_mode", "ask") or "ask")
+        workers = int(self._settings.get("upload_workers", 4) or 4)
+        notify = bool(self._settings.get("notify_on_done", True))
+
+        if mode != "ask":
+            self._uploader.enqueue(
+                local_paths=valid,
+                target_folder_id=target_id,
+                target_folder_name=target_name,
+                upload_workers=workers,
+                conflict_mode=mode,
+                notify_on_done=notify,
+                account_email=account_email or "",
+            )
+            return {"ok": True, "count": len(valid)}
+
+        def _check_and_prompt() -> None:
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": True, "message": "🔍 Đang kiểm tra trùng tên trên Google Drive..."},
+            )
+            try:
+                res = self._uploader.check_conflicts(valid, target_id, account_email=account_email or "")
+            finally:
+                self._emit_to_ui("explorer_op", {"busy": False})
+
+            if res.get("ok") and int(res.get("conflict_count") or 0) > 0:
+                self._emit_to_ui(
+                    "upload_conflict_prompt",
+                    {
+                        "paths": valid,
+                        "target_folder_id": target_id,
+                        "target_folder_name": target_name,
+                        "account_email": account_email or "",
+                        **res,
+                    },
+                )
+            else:
+                self._uploader.enqueue(
+                    local_paths=valid,
+                    target_folder_id=target_id,
+                    target_folder_name=target_name,
+                    upload_workers=workers,
+                    conflict_mode="skip_same",
+                    notify_on_done=notify,
+                    account_email=account_email or "",
+                )
+
+        threading.Thread(target=_check_and_prompt, daemon=True).start()
+        return {"ok": True, "count": len(valid), "checking": True}
+
+    def upload_confirm_conflict(
+        self,
+        paths: list[str],
+        target_folder_id: str,
+        target_folder_name: str,
+        choice: str,
+        remember: bool = False,
+        account_email: str = "",
+    ) -> dict[str, Any]:
+        valid_choices = ("overwrite", "skip_all", "skip_same", "keep_both")
+        chosen = choice if choice in valid_choices else "skip_all"
+        valid = [p for p in (paths or []) if p and Path(p).exists()]
+        if not valid:
+            return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
+        if remember:
+            self._settings["upload_conflict_mode"] = chosen
+            save_settings(self._settings)
+        self._uploader.enqueue(
+            local_paths=valid,
+            target_folder_id=target_folder_id or "root",
+            target_folder_name=target_folder_name or "My Drive",
+            upload_workers=int(self._settings.get("upload_workers", 4) or 4),
+            conflict_mode=chosen,
+            notify_on_done=bool(self._settings.get("notify_on_done", True)),
+            account_email=account_email or "",
+        )
+        return {"ok": True, "choice": chosen, "remembered": bool(remember)}
+
+    def explorer_mkdir(self, parent_id: str, name: str, account_email: str = "") -> dict[str, Any]:
+        try:
+            if not name.strip():
+                return {"ok": False, "error": "Tên thư mục không được trống."}
+            pid = parent_id or "root"
+            created = self._explorer.create_folder(pid, name.strip(), account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._cleaner.sync_cache_add_folder(created, pid)
+            folder_item = {
+                "id": created["id"],
+                "name": created.get("name", name.strip()),
+                "mimeType": created.get("mimeType", "application/vnd.google-apps.folder"),
+                "is_folder": True,
+                "size": 0,
+                "modifiedTime": (created.get("modifiedTime") or "")[:16].replace("T", " "),
+                "webViewLink": created.get("webViewLink") or f"https://drive.google.com/drive/folders/{created['id']}",
+                "shared": False,
+                "thumbnailLink": "",
+                "hasThumbnail": False,
+            }
+            return {"ok": True, "folder": folder_item}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_share(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+        try:
+            link = self._explorer.get_or_create_share_link(file_id, account_email=account_email)
+            pyperclip.copy(link)
+            return {"ok": True, "link": link}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_rename(self, file_id: str, new_name: str, account_email: str = "") -> dict[str, Any]:
+        try:
+            self._explorer.rename_item(file_id, new_name, account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._cleaner.sync_cache_rename(file_id, new_name.strip())
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_trash(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+        try:
+            self._explorer.trash_item(file_id, account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._cleaner.sync_cache_trash([file_id])
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_trash_many(self, file_ids: list[str], account_email: str = "") -> dict[str, Any]:
+        ids = [x for x in (file_ids or []) if x]
+        if not ids:
+            return {"ok": False}
+
+        def _run() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang xoá {len(ids)} mục..."})
+            err_msg = ""
+            trashed_ok: list[str] = []
+            for idx, fid in enumerate(ids, 1):
+                try:
+                    self._explorer.trash_item(fid, account_email=account_email)
+                    trashed_ok.append(fid)
+                    if len(ids) > 1:
+                        self._emit_to_ui(
+                            "explorer_op",
+                            {"busy": True, "message": f"Đang xoá {idx}/{len(ids)} mục..."},
+                        )
+                except Exception as exc:
+                    err_msg = str(exc)
+            if trashed_ok and (not account_email or account_email == self._auth.get_active_email()):
+                self._cleaner.sync_cache_trash(trashed_ok)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg, "account_email": account_email},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
+    def explorer_paste_drive_items(
+        self, mode: str, item_ids: list[str], target_folder_id: str
+    ) -> dict[str, Any]:
+        ids = [x for x in (item_ids or []) if x]
+        if not ids:
+            return {"ok": False}
+
+        def _run() -> None:
+            verb = "Đang di chuyển" if mode == "cut" else "Đang sao chép"
+            self._emit_to_ui("explorer_op", {"busy": True, "message": f"{verb} {len(ids)} mục..."})
+            err_msg = ""
+            moved_ok: list[str] = []
+            for idx, fid in enumerate(ids, 1):
+                try:
+                    if mode == "cut":
+                        self._explorer.move_item(fid, target_folder_id or "root")
+                        moved_ok.append(fid)
+                    else:
+                        self._explorer.copy_item(fid, target_folder_id or "root")
+                    if len(ids) > 1:
+                        self._emit_to_ui(
+                            "explorer_op",
+                            {"busy": True, "message": f"{verb} {idx}/{len(ids)} mục..."},
+                        )
+                except Exception as exc:
+                    err_msg = str(exc)
+            if mode == "cut" and moved_ok:
+                self._cleaner.sync_cache_move(moved_ok, target_folder_id or "root")
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
+    def explorer_paste_os_files(self, folder_id: str = "", folder_name: str = "") -> dict[str, Any]:
+        """Read copied files/folders from Windows Explorer (CF_HDROP) or macOS Finder (NSPasteboard) and upload them."""
+        system = platform.system()
+        if system == "Darwin":
+            try:
+                from AppKit import NSFilenamesPboardType, NSPasteboard
+
+                pb = NSPasteboard.generalPasteboard()
+                paths = pb.propertyListForType_(NSFilenamesPboardType)
+                if paths:
+                    return self.explorer_upload_paths(list(paths), folder_id, folder_name)
+                return {"ok": False, "error": "Clipboard không có file/thư mục."}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        if system != "Windows":
+            return {"ok": False, "error": "Chưa có mục nào để dán."}
+        try:
+            import win32clipboard
+            import win32con
+
+            win32clipboard.OpenClipboard()
+            try:
+                if not win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP):
+                    return {"ok": False, "error": "Clipboard không có file/thư mục."}
+                paths = list(win32clipboard.GetClipboardData(win32con.CF_HDROP))
+            finally:
+                win32clipboard.CloseClipboard()
+            if paths:
+                return self.explorer_upload_paths(paths, folder_id, folder_name)
+            return {"ok": False}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_download_item(self, item_id: str, account_email: str = "") -> dict[str, Any]:
+        return self.add_links(item_id, account_email=account_email)
+
+    def explorer_download_items(self, item_ids: list[str], account_email: str = "") -> dict[str, Any]:
+        cleaned = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
+        if not cleaned:
+            return {"ok": False, "error": "Chưa chọn mục nào để tải xuống."}
+        return self.add_links("\n".join(cleaned), account_email=account_email)
+
+    def perform_update_check(
+        self, prefer_r2_only: bool = False, notify_toast: bool = True
+    ) -> dict[str, Any]:
+        with self._update_check_lock:
+            self._last_update_check_ts = time.monotonic()
+            info = check_for_updates(APP_VERSION, prefer_r2_only=prefer_r2_only)
+            if info.get("has_update") and not self._updating:
+                self._emit_to_ui("update_available", info)
+                tag = info.get("tag") or ""
+                if notify_toast and tag and tag != self._notified_update_tag:
+                    self._notified_update_tag = tag
+                    notify_desktop(
+                        f"DriveFlow đã có bản mới v{info.get('latest_version', '')}",
+                        "Mở DriveFlow và bấm Cập nhật ngay để nâng cấp.",
+                    )
+            return info
+
+    def check_updates(self) -> dict[str, Any]:
+        return self.perform_update_check(prefer_r2_only=False, notify_toast=False)
+
+    def check_updates_quiet(self) -> dict[str, Any]:
+        if self._updating or (time.monotonic() - self._last_update_check_ts < 45.0):
+            return {"ok": True, "skipped": True}
+        threading.Thread(
+            target=lambda: self.perform_update_check(prefer_r2_only=True, notify_toast=True),
+            daemon=True,
+        ).start()
+        return {"ok": True, "started": True}
+
+    def get_active_transfers_count(self) -> int:
+        dl_active = sum(
+            1
+            for j in self._manager.get_all_jobs()
+            if j.get("status") in ("queued", "scanning", "downloading")
+        )
+        up_active = sum(
+            1
+            for j in self._uploader.get_all_jobs()
+            if j.get("status") in ("queued", "preparing", "uploading")
+        )
+        return dl_active + up_active
+
+    def start_auto_update(
+        self, download_url: str, version: str = "", fallback_url: str = ""
+    ) -> dict[str, Any]:
+        if not download_url and not fallback_url:
+            return {"ok": False, "error": "Không tìm thấy link tải bản cập nhật."}
+
+        target_url = download_url or fallback_url
+        # macOS or non-installer asset: prefer reachable R2 mirror, else fallback GitHub URL in browser
+        if platform.system() != "Windows" or not target_url.lower().endswith("-setup.exe"):
+            open_url = target_url
+            if download_url and fallback_url and download_url != fallback_url:
+                try:
+                    import requests as _req
+
+                    hr = _req.head(download_url, allow_redirects=True, timeout=3)
+                    if not hr.ok:
+                        open_url = fallback_url
+                except Exception:
+                    open_url = fallback_url
+            threading.Thread(
+                target=record_download_hit, args=(open_url,), daemon=True
+            ).start()
+            self.open_external_url(open_url)
+            return {"ok": True, "mode": "browser"}
+
+        if self._updating:
+            return {"ok": False, "error": "Đang tải bản cập nhật, vui lòng chờ..."}
+        self._updating = True
+
+        def _worker() -> None:
+            try:
+                self._emit_to_ui(
+                    "update_progress",
+                    {"stage": "downloading", "percent": 0, "downloaded": 0, "total": 0, "version": version},
+                )
+
+                speed_state = [time.monotonic(), 0, 0.0, time.monotonic()]
+                status_msg = [""]
+
+                def _on_status(msg: str) -> None:
+                    status_msg[0] = msg
+                    if "chuyển" in msg.lower() or "kiểm tra" in msg.lower():
+                        self._emit_to_ui(
+                            "update_progress",
+                            {"stage": "switching", "message": msg, "version": version},
+                        )
+
+                def _on_prog(done: int, total: int) -> None:
+                    now = time.monotonic()
+                    if done < speed_state[1]:
+                        speed_state[0] = now
+                        speed_state[1] = done
+                        speed_state[2] = 0.0
+                        speed_state[3] = now
+                    dt = now - speed_state[0]
+                    delta = max(0, done - speed_state[1])
+                    if delta > 0:
+                        speed_state[3] = now
+                        if dt >= 0.4:
+                            inst = delta / dt
+                            speed_state[2] = (
+                                inst if speed_state[2] <= 0 else (0.4 * inst + 0.6 * speed_state[2])
+                            )
+                            speed_state[0] = now
+                            speed_state[1] = done
+                    elif now - speed_state[3] >= 2.0:
+                        speed_state[2] = 0.0
+                    pct = round((done / total) * 100, 1) if total > 0 else 0
+                    self._emit_to_ui(
+                        "update_progress",
+                        {
+                            "stage": "downloading",
+                            "percent": min(100, pct),
+                            "downloaded": done,
+                            "total": total,
+                            "speed_bps": speed_state[2],
+                            "source": status_msg[0],
+                            "version": version,
+                        },
+                    )
+
+                installer_path = download_installer(
+                    target_url,
+                    version=version,
+                    on_progress=_on_prog,
+                    fallback_url=fallback_url,
+                    on_status=_on_status,
+                )
+                record_download_hit(target_url, timeout=2.0)
+                self._emit_to_ui(
+                    "update_progress",
+                    {"stage": "installing", "percent": 100, "version": version},
+                )
+                self._manager.flush_history()
+                self._uploader.flush_history()
+                self._save_window_geometry()
+                self._close_instance_socket()
+                autostart_on = bool(self._settings.get("auto_start_minimized", True))
+                launch_windows_installer(installer_path, autostart_enabled=autostart_on)
+                time.sleep(0.45)
+                self._force_quit = True
+                if self._tray:
+                    try:
+                        self._tray.stop()
+                    except Exception:
+                        pass
+                if self._window:
+                    try:
+                        self._window.destroy()
+                    except Exception:
+                        pass
+                os._exit(0)
+            except Exception as exc:
+                self._updating = False
+                self._emit_to_ui(
+                    "update_progress",
+                    {"stage": "error", "error": str(exc), "version": version},
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "mode": "auto"}
+
+    def open_external_url(self, url: str) -> None:
+        if url and url.startswith(("https://", "http://")):
+            webbrowser.open(url)
+
+    def explorer_restore_many(self, file_ids: list[str]) -> dict[str, Any]:
+        ids = [x for x in (file_ids or []) if x]
+        if not ids:
+            return {"ok": False}
+
+        def _run() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang khôi phục {len(ids)} mục..."})
+            err_msg = ""
+            for idx, fid in enumerate(ids, 1):
+                try:
+                    self._explorer.restore_item(fid)
+                    if len(ids) > 1:
+                        self._emit_to_ui(
+                            "explorer_op",
+                            {"busy": True, "message": f"Đang khôi phục {idx}/{len(ids)} mục..."},
+                        )
+                except Exception as exc:
+                    err_msg = str(exc)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
+    def explorer_delete_permanent_many(self, file_ids: list[str]) -> dict[str, Any]:
+        ids = [x for x in (file_ids or []) if x]
+        if not ids:
+            return {"ok": False}
+
+        def _run() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang xoá vĩnh viễn {len(ids)} mục..."})
+            err_msg = ""
+            for idx, fid in enumerate(ids, 1):
+                try:
+                    self._explorer.delete_permanently(fid)
+                    if len(ids) > 1:
+                        self._emit_to_ui(
+                            "explorer_op",
+                            {"busy": True, "message": f"Đang xoá vĩnh viễn {idx}/{len(ids)} mục..."},
+                        )
+                except Exception as exc:
+                    err_msg = str(exc)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
+    def explorer_empty_trash(self) -> dict[str, Any]:
+        def _run() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": "Đang dọn sạch thùng rác..."})
+            err_msg = ""
+            try:
+                self._explorer.empty_trash()
+            except Exception as exc:
+                err_msg = str(exc)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
+    def upload_pick_files(self, folder_id: str, folder_name: str, account_email: str = "") -> dict[str, Any]:
+        if not self._window:
+            return {"ok": False}
+        if (folder_id or "root") in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi hoặc Shared Drive) trước khi tải lên."}
+        result = self._window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
+        if not result:
+            return {"ok": False}
+        return self.explorer_upload_paths(list(result), folder_id, folder_name, account_email=account_email)
+
+    def upload_pick_folder(self, folder_id: str, folder_name: str, account_email: str = "") -> dict[str, Any]:
+        if not self._window:
+            return {"ok": False}
+        if (folder_id or "root") in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi hoặc Shared Drive) trước khi tải lên."}
+        result = self._window.create_file_dialog(webview.FOLDER_DIALOG)
+        if not result:
+            return {"ok": False}
+        return self.explorer_upload_paths(list(result), folder_id, folder_name, account_email=account_email)
+
+    def upload_pause(self, job_id: str) -> bool:
+        return self._uploader.pause_job(job_id)
+
+    def upload_resume(self, job_id: str) -> bool:
+        return self._uploader.resume_job(job_id)
+
+    def upload_prioritize(self, job_id: str, preempt: bool = False) -> bool:
+        return self._uploader.prioritize_job(job_id, preempt=bool(preempt))
+
+    def upload_cancel(self, job_id: str) -> bool:
+        return self._uploader.cancel_job(job_id)
+
+    def upload_remove(self, job_id: str) -> None:
+        self._uploader.remove_job(job_id)
+
+    def upload_clear_completed(self) -> None:
+        self._uploader.clear_completed()
+
+    def upload_get_job_files(self, job_id: str) -> dict[str, Any]:
+        return self._uploader.get_job_files(job_id)
+
+    # --- Cross-Account Drive Transfer API ---
+    def transfer_start(
+        self,
+        src_email: str,
+        dst_email: str,
+        items: list[dict[str, Any]],
+        dst_folder_id: str = "root",
+        dst_folder_name: str = "My Drive",
+        mode: str = "copy",
+        conflict_mode: str = "skip",
+    ) -> dict[str, Any]:
+        if not src_email or not dst_email:
+            return {"ok": False, "error": "Vui lòng chọn đầy đủ tài khoản nguồn và tài khoản đích."}
+        if not items:
+            return {"ok": False, "error": "Chưa chọn file hoặc thư mục nào để chuyển."}
+        if (dst_folder_id or "root") in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng chọn thư mục đích hợp lệ (Drive của tôi hoặc Shared Drive)."}
+        job = self._transfer.enqueue(
+            src_email=src_email,
+            dst_email=dst_email,
+            items=items,
+            dst_folder_id=dst_folder_id or "root",
+            dst_folder_name=dst_folder_name or "My Drive",
+            mode=mode,
+            conflict_mode=conflict_mode,
+            notify_on_done=bool(self._settings.get("notify_on_done", True)),
+        )
+        return {"ok": True, "job": job}
+
+    def transfer_pause(self, job_id: str) -> bool:
+        return self._transfer.pause_job(job_id)
+
+    def transfer_resume(self, job_id: str) -> bool:
+        return self._transfer.resume_job(job_id)
+
+    def transfer_prioritize(self, job_id: str, preempt: bool = False) -> bool:
+        return self._transfer.prioritize_job(job_id, preempt=bool(preempt))
+
+    def transfer_retry_failed(self, job_id: str) -> bool:
+        return self._transfer.retry_failed(job_id)
+
+    def transfer_get_job_files(self, job_id: str) -> dict[str, Any]:
+        return self._transfer.get_job_files(job_id)
+
+    def transfer_cancel(self, job_id: str) -> bool:
+        return self._transfer.cancel_job(job_id)
+
+    def transfer_clear_completed(self) -> None:
+        self._transfer.clear_completed()
+
+    # --- Storage Cleaner API ---
+    def cleaner_get_cached(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "result": self._cleaner.get_last_result(),
+            "scanning": self._cleaner.is_scanning(),
+            "has_delta": self._cleaner.has_delta_token(),
+        }
+
+    def cleaner_ensure_initial_scan(self) -> dict[str, Any]:
+        if not self._auth.get_access_token():
+            return {"ok": False, "started": False}
+        if self._cleaner.get_last_result() is not None:
+            return {"ok": True, "started": False, "cached": True}
+        if self._cleaner.is_scanning():
+            return {"ok": True, "started": False, "scanning": True}
+        res = self._cleaner.start_scan()
+        return {"ok": bool(res.get("ok")), "started": bool(res.get("ok"))}
+
+    def cleaner_start_scan(self, force_full: bool = False) -> dict[str, Any]:
+        return self._cleaner.start_scan(force_full=bool(force_full))
+
+    def cleaner_cancel_scan(self) -> dict[str, Any]:
+        self._cleaner.cancel_scan()
+        return {"ok": True}
+
+    def cleaner_trash_files(self, file_ids: list[str]) -> dict[str, Any]:
+        return self._cleaner.trash_files(file_ids)
+
+    def cleaner_empty_trash(self) -> dict[str, Any]:
+        return self._cleaner.empty_trash()
+
+
+def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | None:
+    # On macOS, AppKit forbids running pystray on a background thread alongside Cocoa WKWebView.
+    if platform.system() == "Darwin":
+        return None
+    try:
+        icon_path = get_resource_base() / "assets" / "icon.png"
+        image = Image.open(icon_path) if icon_path.exists() else Image.new("RGB", (64, 64), (99, 102, 241))
+
+        def on_show(icon, item) -> None:
+            try:
+                window.show()
+                window.restore()
+            except Exception:
+                pass
+
+        def on_quit(icon, item) -> None:
+            bridge._force_quit = True
+            bridge._manager.flush_history()
+            bridge._uploader.flush_history()
+            icon.stop()
+            window.destroy()
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Mở DriveFlow", on_show, default=True),
+            pystray.MenuItem("Thoát hoàn toàn", on_quit),
+        )
+        tray = pystray.Icon("DriveFlow", image, f"{APP_NAME} {APP_VERSION}", menu)
+        bridge._set_tray(tray)
+        threading.Thread(target=tray.run, daemon=True).start()
+        return tray
+    except Exception:
+        return None
+
+
+_SINGLE_INSTANCE_PORT = 47921
+
+
+def _acquire_single_instance(on_wake: Any) -> socket.socket | None:
+    """Bind a local loopback port to enforce single-instance; wake existing app if already running."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        srv.bind(("127.0.0.1", _SINGLE_INSTANCE_PORT))
+        srv.listen(5)
+    except OSError:
+        srv.close()
+        try:
+            with socket.create_connection(("127.0.0.1", _SINGLE_INSTANCE_PORT), timeout=1.5) as cli:
+                cli.sendall(b"DRIVEFLOW_SHOW")
+        except Exception:
+            pass
+        return None
+
+    def _accept_loop() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    data = conn.recv(64)
+                    if b"DRIVEFLOW_SHOW" in data:
+                        on_wake()
+            except OSError:
+                break
+            except Exception:
+                pass
+
+    threading.Thread(target=_accept_loop, daemon=True).start()
+    return srv
+
+
+def main() -> None:
+    window_ref: list[webview.Window] = []
+
+    def wake_existing() -> None:
+        if window_ref:
+            try:
+                window_ref[0].show()
+                window_ref[0].restore()
+            except Exception:
+                pass
+
+    instance_sock = _acquire_single_instance(wake_existing)
+    if instance_sock is None:
+        return
+
+    start_minimized = (
+        ("--minimized" in sys.argv or "--autostart" in sys.argv)
+        and platform.system() != "Darwin"
+    )
+
+    bridge = AppBridge()
+    bridge._set_instance_socket(instance_sock)
+    ui_path = get_resource_base() / "ui" / "index.html"
+    win_w = max(840, int(bridge._settings.get("window_width") or 1160))
+    win_h = max(640, int(bridge._settings.get("window_height") or 800))
+    win_x = bridge._settings.get("window_x")
+    win_y = bridge._settings.get("window_y")
+
+    create_kwargs: dict[str, Any] = {
+        "title": f"{APP_NAME} {APP_VERSION}",
+        "url": ui_path.as_uri(),
+        "js_api": bridge,
+        "width": win_w,
+        "height": win_h,
+        "min_size": (840, 640),
+        "background_color": "#0b0d17",
+        "hidden": start_minimized,
+    }
+    if isinstance(win_x, int) and isinstance(win_y, int) and win_x >= -100 and win_y >= -100:
+        create_kwargs["x"] = win_x
+        create_kwargs["y"] = win_y
+
+    window = webview.create_window(**create_kwargs)
+    window_ref.append(window)
+    bridge._set_window(window)
+
+    def on_closing() -> bool:
+        bridge._manager.flush_history()
+        bridge._uploader.flush_history()
+        bridge._transfer.flush_history()
+        bridge._save_window_geometry()
+        if (
+            platform.system() != "Darwin"
+            and not bridge._force_quit
+            and bridge._settings.get("minimize_to_tray", True)
+        ):
+            window.hide()
+            return False
+        if bridge._tray:
+            try:
+                bridge._tray.stop()
+            except Exception:
+                pass
+        bridge._close_instance_socket()
+        return True
+
+    def on_resized(width: int, height: int) -> None:
+        if width >= 600 and height >= 450:
+            bridge._settings["window_width"] = int(width)
+            bridge._settings["window_height"] = int(height)
+            bridge._schedule_save_settings()
+
+    def on_moved(x: int, y: int) -> None:
+        if x > -2000 and y > -2000:
+            bridge._settings["window_x"] = int(x)
+            bridge._settings["window_y"] = int(y)
+            bridge._schedule_save_settings()
+
+    def on_loaded() -> None:
+        def on_dragover(e) -> None:
+            pass
+
+        def on_drop(e) -> None:
+            files = (e.get("dataTransfer") or {}).get("files") or []
+            paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
+            if paths:
+                dt = getattr(bridge, "_os_drop_target", None) or {}
+                if dt.get("layout") == "dual" and dt.get("folder_id"):
+                    bridge.explorer_upload_paths(
+                        paths,
+                        folder_id=dt.get("folder_id", "root"),
+                        folder_name=dt.get("folder_name", "My Drive"),
+                        account_email=dt.get("account_email", ""),
+                    )
+                else:
+                    bridge.explorer_upload_paths(paths)
+                bridge._emit_to_ui("explorer_dropped", {"count": len(paths)})
+
+        try:
+            window.dom.document.events.dragover += DOMEventHandler(on_dragover, True, True)
+            window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
+        except Exception:
+            pass
+
+        def _bg_update_loop() -> None:
+            time.sleep(2.5)
+            if not bridge._updating and not bridge._force_quit:
+                try:
+                    cleanup_old_installers()
+                except Exception:
+                    pass
+            cycle = 0
+            while not bridge._force_quit:
+                try:
+                    bridge.perform_update_check(
+                        prefer_r2_only=(cycle % 10 != 0),
+                        notify_toast=True,
+                    )
+                except Exception:
+                    pass
+                cycle += 1
+                # Wait in 5s slices so shutdown exits promptly
+                for _ in range(36):
+                    if bridge._force_quit:
+                        return
+                    time.sleep(5)
+
+        threading.Thread(target=_bg_update_loop, daemon=True).start()
+
+        def _auto_resume_once() -> None:
+            time.sleep(1.5)
+            if not bridge._force_quit:
+                try:
+                    bridge.resume_interrupted_jobs()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_auto_resume_once, daemon=True).start()
+
+    def on_shown() -> None:
+        bridge.check_updates_quiet()
+
+    window.events.loaded += on_loaded
+    if hasattr(window.events, "shown"):
+        window.events.shown += on_shown
+    window.events.resized += on_resized
+    window.events.moved += on_moved
+    window.events.closing += on_closing
+    _setup_tray(bridge, window)
+    webview.start(debug=False)
+
+
+if __name__ == "__main__":
+    main()

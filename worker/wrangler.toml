@@ -1,0 +1,7 @@
+name = "driveflow-counter"
+main = "src/index.js"
+compatibility_date = "2024-12-01"
+
+[[kv_namespaces]]
+binding = "STATS"
+id = "acb76679252c414a86d3af0adeb49f16"

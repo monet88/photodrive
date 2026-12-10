@@ -1,0 +1,121 @@
+name: Build & Release DriveFlow (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Restore OAuth credentials from Secret
+        shell: pwsh
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if ($env:GOOGLE_CREDENTIALS_JSON) {
+            Set-Content -Path "credentials.json" -Value $env:GOOGLE_CREDENTIALS_JSON -Encoding UTF8
+          }
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - run: build\build_win.bat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveFlow-Windows-x64
+          path: |
+            dist/DriveFlow-Setup.exe
+            dist/DriveFlow.exe
+      - name: Publish Windows assets immediately (GitHub & Cloudflare R2)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python -m pip install -q boto3
+          python build/publish_assets.py dist/DriveFlow-Setup.exe dist/DriveFlow.exe
+
+  build-macos-arm64:
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Restore OAuth credentials from Secret
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if [ -n "$GOOGLE_CREDENTIALS_JSON" ]; then
+            printf '%s' "$GOOGLE_CREDENTIALS_JSON" > credentials.json
+          fi
+      - run: chmod +x build/build_mac.sh && ./build/build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveFlow-macOS-arm64
+          path: dist/DriveFlow-macOS-*.dmg
+      - name: Publish macOS ARM64 asset immediately (GitHub & Cloudflare R2)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -m pip install -q boto3
+          python3 build/publish_assets.py dist/DriveFlow-macOS-*.dmg
+
+  build-macos-intel:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Restore OAuth credentials from Secret
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if [ -n "$GOOGLE_CREDENTIALS_JSON" ]; then
+            printf '%s' "$GOOGLE_CREDENTIALS_JSON" > credentials.json
+          fi
+      - run: chmod +x build/build_mac.sh && ./build/build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveFlow-macOS-x86_64
+          path: dist/DriveFlow-macOS-*.dmg
+      - name: Publish macOS Intel asset immediately (GitHub & Cloudflare R2)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -m pip install -q boto3
+          python3 build/publish_assets.py dist/DriveFlow-macOS-*.dmg

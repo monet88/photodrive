@@ -1,0 +1,1810 @@
+"""Google Drive Explorer & multi-threaded Resumable Upload manager."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import queue
+import random
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import requests
+
+from core.config import (
+    FOLDER_MIME,
+    estimate_eta_seconds,
+    format_duration_vi,
+    format_network_error_vi,
+    get_config_dir,
+    maybe_enable_ipv4_fallback,
+)
+from core.downloader import BandwidthLimiter, compute_file_md5
+from core.drive_auth import DriveAuthManager
+from core.notifier import notify_desktop
+
+
+VIRTUAL_SHARED = "__shared__"
+VIRTUAL_DRIVES = "__drives__"
+VIRTUAL_TRASH = "__trash__"
+VIRTUAL_ROOTS = {VIRTUAL_SHARED, VIRTUAL_DRIVES, VIRTUAL_TRASH}
+
+
+class DriveExplorer:
+    """Explorer-like operations on Google Drive (list, mkdir, share link, rename, trash)."""
+
+    def __init__(self, auth: DriveAuthManager) -> None:
+        self.auth = auth
+
+    def _require_service(self, account_email: str = ""):
+        if account_email and hasattr(self.auth, "get_service_for_account"):
+            svc = self.auth.get_service_for_account(account_email)
+        else:
+            svc = self.auth.get_service()
+        if svc is None:
+            raise RuntimeError("Vui lòng kết nối tài khoản Google Drive trước khi dùng Explorer / Tải lên.")
+        return svc
+
+    def get_storage_info(self, account_email: str = "") -> dict[str, Any]:
+        svc = self._require_service(account_email)
+        about = svc.about().get(fields="storageQuota,user(displayName,emailAddress)").execute()
+        q = about.get("storageQuota") or {}
+        limit = int(q.get("limit") or 0)
+        usage = int(q.get("usage") or 0)
+        free_bytes = max(0, limit - usage) if limit > 0 else 0
+        user = about.get("user") or {}
+        return {
+            "limit": limit,
+            "usage": usage,
+            "free_bytes": free_bytes,
+            "user_name": user.get("displayName") or user.get("emailAddress") or "Drive của tôi",
+            "email": user.get("emailAddress") or account_email or "",
+        }
+
+    def list_shared_drives(self, account_email: str = "") -> list[dict[str, Any]]:
+        svc = self._require_service(account_email)
+        drives: list[dict[str, Any]] = []
+        page_token: Optional[str] = None
+        try:
+            while True:
+                resp = svc.drives().list(pageSize=100, pageToken=page_token).execute()
+                for d in resp.get("drives", []):
+                    drives.append(
+                        {
+                            "id": d["id"],
+                            "name": d.get("name", d["id"]),
+                            "mimeType": FOLDER_MIME,
+                            "is_folder": True,
+                            "size": 0,
+                            "modifiedTime": "",
+                            "webViewLink": f"https://drive.google.com/drive/folders/{d['id']}",
+                            "shared": True,
+                            "thumbnailLink": "",
+                            "hasThumbnail": False,
+                        }
+                    )
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+        except Exception:
+            pass
+        return drives
+
+    @staticmethod
+    def _is_item_shared(meta: dict[str, Any]) -> bool:
+        if bool(meta.get("shared", False)):
+            return True
+        perm_ids = meta.get("permissionIds") or []
+        return ("anyoneWithLink" in perm_ids) or (len(perm_ids) > 1)
+
+    def list_subfolders(self, folder_id: str = "root", account_email: str = "") -> list[dict[str, Any]]:
+        svc = self._require_service(account_email)
+        if folder_id == VIRTUAL_TRASH:
+            return []
+        if folder_id == VIRTUAL_DRIVES:
+            return [{"id": d["id"], "name": d["name"], "shared": False} for d in self.list_shared_drives(account_email)]
+        if folder_id == VIRTUAL_SHARED:
+            q = f"sharedWithMe = true and mimeType = '{FOLDER_MIME}' and trashed = false"
+        else:
+            q = f"'{folder_id}' in parents and mimeType = '{FOLDER_MIME}' and trashed = false"
+
+        folders: list[dict[str, Any]] = []
+        page_token: Optional[str] = None
+        while True:
+            resp = (
+                svc.files()
+                .list(
+                    q=q,
+                    fields="nextPageToken, files(id,name,shared,permissionIds)",
+                    orderBy="name_natural",
+                    pageSize=500,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+            )
+            for f in resp.get("files", []):
+                folders.append(
+                    {
+                        "id": f["id"],
+                        "name": f.get("name", f["id"]),
+                        "shared": self._is_item_shared(f),
+                    }
+                )
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return folders
+
+    def list_folder(self, folder_id: str = "root", search_query: str = "", account_email: str = "") -> dict[str, Any]:
+        svc = self._require_service(account_email)
+        folder_name = "My Drive"
+        parents: list[str] = []
+        is_trash = folder_id == VIRTUAL_TRASH
+
+        if folder_id == VIRTUAL_DRIVES and not search_query.strip():
+            return {
+                "folder_id": VIRTUAL_DRIVES,
+                "folder_name": "Bộ nhớ dùng chung",
+                "parents": [],
+                "is_trash": False,
+                "items": self.list_shared_drives(account_email),
+            }
+
+        if folder_id == VIRTUAL_SHARED:
+            folder_name = "Được chia sẻ với tôi"
+        elif folder_id == VIRTUAL_TRASH:
+            folder_name = "Thùng rác"
+        elif folder_id == VIRTUAL_DRIVES:
+            folder_name = "Bộ nhớ dùng chung"
+        elif folder_id != "root":
+            meta = (
+                svc.files()
+                .get(
+                    fileId=folder_id,
+                    fields="id,name,parents,mimeType",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            folder_name = meta.get("name") or folder_id
+            parents = meta.get("parents") or []
+
+        if search_query.strip():
+            escaped = search_query.strip().replace("'", "\\'")
+            q = f"name contains '{escaped}' and trashed = {'true' if is_trash else 'false'}"
+        elif folder_id == VIRTUAL_SHARED:
+            q = "sharedWithMe = true and trashed = false"
+        elif folder_id == VIRTUAL_TRASH:
+            q = "trashed = true"
+        else:
+            q = f"'{folder_id}' in parents and trashed = false"
+
+        items: list[dict[str, Any]] = []
+        page_token: Optional[str] = None
+        while True:
+            resp = (
+                svc.files()
+                .list(
+                    q=q,
+                    fields="nextPageToken, files(id,name,mimeType,size,modifiedTime,webViewLink,shared,permissionIds,thumbnailLink,hasThumbnail)",
+                    orderBy="folder,name_natural",
+                    pageSize=500,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+            )
+            for f in resp.get("files", []):
+                mime = f.get("mimeType", "")
+                items.append(
+                    {
+                        "id": f["id"],
+                        "name": f.get("name", f["id"]),
+                        "mimeType": mime,
+                        "is_folder": mime == FOLDER_MIME,
+                        "size": int(f.get("size") or 0),
+                        "modifiedTime": (f.get("modifiedTime") or "")[:16].replace("T", " "),
+                        "webViewLink": f.get("webViewLink") or "",
+                        "shared": self._is_item_shared(f),
+                        "thumbnailLink": f.get("thumbnailLink") or "",
+                        "hasThumbnail": bool(f.get("hasThumbnail", False)),
+                    }
+                )
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+
+        return {
+            "folder_id": folder_id,
+            "folder_name": folder_name,
+            "parents": parents,
+            "is_trash": is_trash,
+            "items": items,
+        }
+
+    def create_folder(self, parent_id: str, name: str, account_email: str = "") -> dict[str, Any]:
+        if parent_id in VIRTUAL_ROOTS:
+            raise RuntimeError("Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi) trước khi tạo thư mục mới.")
+        svc = self._require_service(account_email)
+        body = {
+            "name": name.strip(),
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id or "root"],
+        }
+        created = (
+            svc.files()
+            .create(body=body, fields="id,name,mimeType,modifiedTime,webViewLink", supportsAllDrives=True)
+            .execute()
+        )
+        return created
+
+    def get_or_create_share_link(self, file_id: str, account_email: str = "") -> str:
+        svc = self._require_service(account_email)
+        perms = (
+            svc.permissions()
+            .list(fileId=file_id, fields="permissions(id,type,role)", supportsAllDrives=True)
+            .execute()
+        )
+        has_anyone = any(p.get("type") == "anyone" for p in perms.get("permissions", []))
+        if not has_anyone:
+            svc.permissions().create(
+                fileId=file_id,
+                body={"type": "anyone", "role": "reader"},
+                supportsAllDrives=True,
+            ).execute()
+        meta = (
+            svc.files()
+            .get(fileId=file_id, fields="webViewLink", supportsAllDrives=True)
+            .execute()
+        )
+        return meta.get("webViewLink") or f"https://drive.google.com/open?id={file_id}"
+
+    def rename_item(self, file_id: str, new_name: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
+        svc.files().update(
+            fileId=file_id, body={"name": new_name.strip()}, supportsAllDrives=True
+        ).execute()
+
+    def trash_item(self, file_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
+        svc.files().update(
+            fileId=file_id, body={"trashed": True}, supportsAllDrives=True
+        ).execute()
+
+    def restore_item(self, file_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
+        svc.files().update(
+            fileId=file_id, body={"trashed": False}, supportsAllDrives=True
+        ).execute()
+
+    def delete_permanently(self, file_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
+        svc.files().delete(fileId=file_id, supportsAllDrives=True).execute()
+
+    def empty_trash(self, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
+        svc.files().emptyTrash().execute()
+
+    def move_item(self, file_id: str, target_parent_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
+        meta = (
+            svc.files()
+            .get(fileId=file_id, fields="parents", supportsAllDrives=True)
+            .execute()
+        )
+        prev_parents = ",".join(meta.get("parents") or [])
+        svc.files().update(
+            fileId=file_id,
+            addParents=target_parent_id or "root",
+            removeParents=prev_parents,
+            supportsAllDrives=True,
+        ).execute()
+
+    def copy_item(self, file_id: str, target_parent_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
+        meta = (
+            svc.files()
+            .get(fileId=file_id, fields="id,name,mimeType", supportsAllDrives=True)
+            .execute()
+        )
+        if meta.get("mimeType") == FOLDER_MIME:
+            new_folder = self.create_folder(target_parent_id, meta.get("name") or "Folder", account_email=account_email)
+            children = self.list_folder(file_id, account_email=account_email)
+            for child in children.get("items", []):
+                self.copy_item(child["id"], new_folder["id"], account_email=account_email)
+        else:
+            svc.files().copy(
+                fileId=file_id,
+                body={"name": meta.get("name"), "parents": [target_parent_id or "root"]},
+                supportsAllDrives=True,
+            ).execute()
+
+
+@dataclass
+class UploadFileTask:
+    local_path: Path
+    name: str
+    size: int
+    drive_parent_id: str
+    relative_path: str
+    session_uri: Optional[str] = None
+    uploaded_offset: int = 0
+    completed: bool = False
+    status: str = "pending"  # pending | uploading | done | skipped | error | paused | cancelled
+    error_message: str = ""
+    overwritten: bool = False
+    live_offset: int = field(default=0, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "local_path": str(self.local_path),
+            "name": self.name,
+            "size": self.size,
+            "drive_parent_id": self.drive_parent_id,
+            "relative_path": self.relative_path,
+            "session_uri": self.session_uri,
+            "uploaded_offset": self.uploaded_offset,
+            "completed": self.completed,
+            "status": self.status,
+            "error_message": self.error_message,
+            "overwritten": self.overwritten,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "UploadFileTask":
+        completed = bool(raw.get("completed", False))
+        offset = max(0, int(raw.get("uploaded_offset") or 0))
+        default_st = "done" if completed else "pending"
+        return cls(
+            local_path=Path(raw.get("local_path") or ""),
+            name=raw.get("name") or "",
+            size=int(raw.get("size") or 0),
+            drive_parent_id=raw.get("drive_parent_id") or "root",
+            relative_path=raw.get("relative_path") or "",
+            session_uri=raw.get("session_uri") or None,
+            uploaded_offset=offset,
+            completed=completed,
+            status=str(raw.get("status") or default_st),
+            error_message=str(raw.get("error_message") or ""),
+            overwritten=bool(raw.get("overwritten", False)),
+            live_offset=offset,
+        )
+
+
+class _UploadStoppedError(Exception):
+    """Internal signal to abort an in-flight streaming PUT immediately on pause/cancel."""
+
+
+class _ChunkUploadStream:
+    """Streams a byte range in 256 KiB pieces with live progress, rate limit, and instant stop."""
+
+    def __init__(
+        self,
+        file_obj: Any,
+        start_offset: int,
+        length: int,
+        slice_size: int,
+        limiter: BandwidthLimiter,
+        is_stopped: Callable[[], bool],
+        on_progress: Callable[[int], None],
+    ) -> None:
+        self._file = file_obj
+        self._start = start_offset
+        self._length = length
+        self._slice_size = max(65536, slice_size)
+        self._limiter = limiter
+        self._is_stopped = is_stopped
+        self._on_progress = on_progress
+        self.bytes_reported = 0
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self):
+        self._file.seek(self._start)
+        remaining = self._length
+        while remaining > 0:
+            if self._is_stopped():
+                raise _UploadStoppedError()
+            to_read = min(self._slice_size, remaining)
+            piece = self._file.read(to_read)
+            if not piece:
+                break
+            self._limiter.consume(len(piece), self._is_stopped)
+            if self._is_stopped():
+                raise _UploadStoppedError()
+            remaining -= len(piece)
+            yield piece
+            self.bytes_reported += len(piece)
+            self._on_progress(len(piece))
+
+
+@dataclass
+class UploadJob:
+    job_id: str
+    local_paths: list[str]
+    target_folder_id: str
+    target_folder_name: str
+    upload_workers: int = 4
+    conflict_mode: str = "skip_same"  # skip_same | overwrite | keep_both
+    notify_on_done: bool = True
+    status: str = "queued"  # queued | preparing | uploading | paused | done | cancelled | error
+    title: str = ""
+    total_files: int = 0
+    completed_files: int = 0
+    skipped_files: int = 0
+    failed_files: int = 0
+    total_bytes: int = 0
+    uploaded_bytes: int = 0
+    speed_bps: float = 0.0
+    eta_sec: float = 0.0
+    elapsed_sec: float = 0.0
+    error_message: str = ""
+    interrupted_by_shutdown: bool = field(default=False, repr=False)
+    account_email: str = ""
+    tasks: list[UploadFileTask] = field(default_factory=list, repr=False)
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        pct = 0.0
+        if self.total_bytes > 0:
+            pct = min(100.0, (self.uploaded_bytes / self.total_bytes) * 100.0)
+        elif self.total_files > 0:
+            pct = min(100.0, ((self.completed_files + self.skipped_files) / self.total_files) * 100.0)
+        if self.status == "done":
+            pct = 100.0
+
+        return {
+            "job_id": self.job_id,
+            "title": self.title,
+            "target_folder_id": self.target_folder_id,
+            "target_folder_name": self.target_folder_name,
+            "status": self.status,
+            "total_files": self.total_files,
+            "completed_files": self.completed_files,
+            "skipped_files": self.skipped_files,
+            "failed_files": self.failed_files,
+            "total_bytes": self.total_bytes,
+            "uploaded_bytes": self.uploaded_bytes,
+            "percent": round(pct, 1),
+            "speed_bps": self.speed_bps,
+            "eta_sec": round(self.eta_sec, 1),
+            "elapsed_sec": round(self.elapsed_sec, 1),
+            "error_message": self.error_message,
+            "can_retry_failed": self.failed_files > 0 or self.status == "error",
+            "local_paths": self.local_paths,
+            "upload_workers": self.upload_workers,
+            "conflict_mode": self.conflict_mode,
+            "account_email": self.account_email,
+        }
+
+    def to_history_dict(self) -> dict[str, Any]:
+        d = self.to_dict()
+        # Only persist per-file resumable task state while job is unfinished/resumable
+        if self.status in ("queued", "preparing", "uploading", "paused", "error") and self.tasks:
+            d["tasks"] = [t.to_dict() for t in self.tasks]
+        return d
+
+
+class UploadManager:
+    """Multi-threaded Google Drive Resumable Upload manager with adaptive streaming chunks."""
+
+    # All chunk sizes MUST be multiples of 256 KiB per Google Drive Resumable Upload API spec.
+    MIN_CHUNK_SIZE = 8 * 1024 * 1024        # 8 MiB for slower / mobile connections (< 1.5 MB/s)
+    DEFAULT_CHUNK_SIZE = 32 * 1024 * 1024   # 32 MiB default (saturates broadband & uploads ~30MB RAW in 1 PUT)
+    TURBO_CHUNK_SIZE = 64 * 1024 * 1024     # 64 MiB for high-speed fiber (>= 15 MB/s)
+    STREAM_SLICE_SIZE = 256 * 1024          # 256 KiB socket stream slice (low RAM, smooth progress & instant cancel)
+
+    @classmethod
+    def choose_chunk_size(cls, speed_bps: float, remaining_bytes: int) -> int:
+        """Choose an adaptive Google Drive chunk size (multiple of 256 KiB) for current throughput."""
+        if remaining_bytes <= 0:
+            return 0
+        if speed_bps >= 15 * 1024 * 1024:
+            target = cls.TURBO_CHUNK_SIZE
+        elif 0 < speed_bps < 1.5 * 1024 * 1024:
+            target = cls.MIN_CHUNK_SIZE
+        else:
+            target = cls.DEFAULT_CHUNK_SIZE
+        return min(target, remaining_bytes)
+
+    @staticmethod
+    def _parse_range_next_offset(range_header: Optional[str]) -> Optional[int]:
+        """Parse Google Drive 'Range: bytes=0-<last>' header into next byte offset."""
+        if not range_header:
+            return None
+        match = re.search(r"bytes=\d+-(\d+)", range_header)
+        if not match:
+            return None
+        return int(match.group(1)) + 1
+
+    def _query_resume_offset(
+        self, sess: requests.Session, task: UploadFileTask, token: Optional[str] = None
+    ) -> tuple[str, int]:
+        """Query Google Drive for exact committed byte offset on an active resumable session."""
+        if not task.session_uri:
+            return "expired", 0
+        headers = {
+            "Content-Length": "0",
+            "Content-Range": f"bytes */{task.size}",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            resp = sess.put(task.session_uri, headers=headers, data=b"", timeout=30)
+        except Exception:
+            return "unknown", task.uploaded_offset
+
+        if resp.status_code in (200, 201):
+            return "ok", task.size
+        if resp.status_code == 308:
+            next_off = self._parse_range_next_offset(resp.headers.get("Range"))
+            return "resume", (next_off if next_off is not None else 0)
+        if resp.status_code in (401, 404, 410):
+            return "expired", 0
+        return "unknown", task.uploaded_offset
+
+    def __init__(
+        self,
+        auth: DriveAuthManager,
+        on_event: Callable[[str, Any], None],
+        max_speed_mbps: float = 0.0,
+        history_path: Optional[Path] = None,
+    ) -> None:
+        self.auth = auth
+        self.on_event = on_event
+        self.limiter = BandwidthLimiter(max_bytes_per_sec=max(0.0, float(max_speed_mbps or 0)) * 1024 * 1024)
+        self._history_path = history_path or (get_config_dir() / "upload_history.json")
+        self._history_lock = threading.Lock()
+        self._last_history_save = 0.0
+        self._jobs: dict[str, UploadJob] = {}
+        self._job_order: list[str] = []
+        self._lock = threading.Lock()
+        self._queue_cond = threading.Condition(self._lock)
+        self._pending_queue: list[str] = []
+        self._active_job_id: Optional[str] = None
+        self._workers_cond = threading.Condition()
+        self._default_workers: int = 4
+        self._thread_local = threading.local()
+        self._load_history()
+        self._worker = threading.Thread(target=self._run_loop, daemon=True)
+        self._worker.start()
+
+    def _save_history(self, force: bool = True) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_history_save) < 2.5:
+            return
+        with self._history_lock:
+            if not force and (now - self._last_history_save) < 2.5:
+                return
+            try:
+                with self._lock:
+                    data = [
+                        self._jobs[jid].to_history_dict()
+                        for jid in self._job_order[:100]
+                        if jid in self._jobs
+                    ]
+                self._history_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._history_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self._history_path)
+                self._last_history_save = time.monotonic()
+            except Exception:
+                pass
+
+    def flush_history(self) -> None:
+        """Persist current upload queue state immediately (called on exit/auto-update)."""
+        self._save_history(force=True)
+
+    def _load_history(self) -> None:
+        if not self._history_path.exists():
+            return
+        try:
+            items = json.loads(self._history_path.read_text(encoding="utf-8"))
+            if not isinstance(items, list):
+                return
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                jid = item.get("job_id") or uuid.uuid4().hex[:10]
+                raw_status = item.get("status", "done")
+                interrupted = raw_status in ("queued", "preparing", "uploading")
+                status = "paused" if interrupted else raw_status
+                raw_tasks = item.get("tasks") or []
+                tasks = [UploadFileTask.from_dict(t) for t in raw_tasks if isinstance(t, dict)]
+                if interrupted:
+                    for t in tasks:
+                        if t.status in ("pending", "uploading"):
+                            t.status = "paused"
+                local_paths = list(item.get("local_paths") or [])
+                if not local_paths and not tasks:
+                    continue
+                job = UploadJob(
+                    job_id=jid,
+                    local_paths=local_paths,
+                    target_folder_id=item.get("target_folder_id") or "root",
+                    target_folder_name=item.get("target_folder_name") or "My Drive",
+                    upload_workers=max(1, min(12, int(item.get("upload_workers") or 4))),
+                    conflict_mode=item.get("conflict_mode") or "skip_same",
+                    status=status,
+                    title=item.get("title") or "Upload",
+                    total_files=int(item.get("total_files") or len(tasks)),
+                    completed_files=int(item.get("completed_files") or 0),
+                    skipped_files=int(item.get("skipped_files") or 0),
+                    failed_files=int(item.get("failed_files") or 0),
+                    total_bytes=int(item.get("total_bytes") or sum(t.size for t in tasks)),
+                    uploaded_bytes=int(item.get("uploaded_bytes") or 0),
+                    elapsed_sec=float(item.get("elapsed_sec") or 0.0),
+                    error_message=item.get("error_message") or "",
+                    interrupted_by_shutdown=interrupted,
+                    account_email=item.get("account_email") or "",
+                    tasks=tasks,
+                )
+                if job.status == "paused":
+                    job.pause_event.set()
+                self._jobs[jid] = job
+                self._job_order.append(jid)
+        except Exception:
+            pass
+
+    def get_interrupted_job_ids(self) -> list[str]:
+        """Return and consume IDs of upload jobs interrupted by unexpected shutdown/power loss."""
+        with self._lock:
+            out: list[str] = []
+            for jid in reversed(self._job_order):
+                job = self._jobs.get(jid)
+                if job and job.interrupted_by_shutdown and job.status == "paused":
+                    job.interrupted_by_shutdown = False
+                    out.append(jid)
+            return out
+
+    def set_speed_limit_mbps(self, mbps: float) -> None:
+        self.limiter.set_limit_mbps(max(0.0, float(mbps or 0)))
+
+    def set_upload_workers(self, workers: int) -> None:
+        """Dynamically update upload thread count for queued, paused, and currently uploading jobs."""
+        target = max(1, min(12, int(workers or 4)))
+        has_active = False
+        changed_active = False
+        with self._lock:
+            self._default_workers = target
+            for job in self._jobs.values():
+                if job.status in ("queued", "preparing", "uploading", "paused"):
+                    if job.status in ("queued", "preparing", "uploading"):
+                        has_active = True
+                    if job.upload_workers != target:
+                        job.upload_workers = target
+                        if job.status in ("queued", "preparing", "uploading"):
+                            changed_active = True
+        with self._workers_cond:
+            self._workers_cond.notify_all()
+        if has_active and changed_active:
+            self._log("info", f"Đã cập nhật số luồng tải lên thành {target} luồng (áp dụng ngay).")
+        if changed_active:
+            self._emit_jobs(force_save=False)
+
+    def _log(self, level: str, message: str) -> None:
+        self.on_event("log", {"ts": time.strftime("%H:%M:%S"), "level": level, "message": message})
+
+    def _emit_jobs(self, force_save: bool = True) -> None:
+        with self._lock:
+            payload = [self._jobs[jid].to_dict() for jid in self._job_order if jid in self._jobs]
+        self.on_event("upload_jobs", payload)
+        self._save_history(force=force_save)
+
+    def _get_http_session(self) -> requests.Session:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            self._thread_local.session = sess
+        return sess
+
+    def get_all_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._jobs[jid].to_dict() for jid in self._job_order if jid in self._jobs]
+
+    def _svc_for(self, account_email: str = "") -> Any:
+        if account_email and hasattr(self.auth, "get_service_for_account"):
+            return self.auth.get_service_for_account(account_email)
+        return self.auth.get_service()
+
+    def _token_for(self, account_email: str = "") -> Optional[str]:
+        if account_email and hasattr(self.auth, "get_access_token_for_account"):
+            return self.auth.get_access_token_for_account(account_email)
+        return self.auth.get_access_token()
+
+    def _refresh_for(self, account_email: str = "") -> Optional[str]:
+        if account_email:
+            return self.auth.force_refresh_token(account_email)
+        return self.auth.force_refresh_token()
+
+    def enqueue(
+        self,
+        local_paths: list[str],
+        target_folder_id: str,
+        target_folder_name: str,
+        upload_workers: int = 4,
+        conflict_mode: str = "skip_same",
+        notify_on_done: bool = True,
+        account_email: str = "",
+    ) -> dict[str, Any]:
+        jid = uuid.uuid4().hex[:10]
+        first_name = Path(local_paths[0]).name if local_paths else "Upload"
+        title = first_name if len(local_paths) == 1 else f"{first_name} (+{len(local_paths) - 1} mục)"
+        job = UploadJob(
+            job_id=jid,
+            local_paths=local_paths,
+            target_folder_id=target_folder_id or "root",
+            target_folder_name=target_folder_name or "My Drive",
+            upload_workers=max(1, min(12, int(upload_workers or 4))),
+            conflict_mode=conflict_mode,
+            notify_on_done=notify_on_done,
+            account_email=account_email or "",
+            title=title,
+        )
+        with self._queue_cond:
+            self._jobs[jid] = job
+            self._job_order.insert(0, jid)
+            self._pending_queue.append(jid)
+            self._queue_cond.notify_all()
+        self._log("info", f"Đã thêm '{title}' vào hàng đợi tải lên → {target_folder_name}")
+        self._emit_jobs()
+        threading.Thread(target=self._prescan_local_stats, args=(job,), daemon=True).start()
+        return job.to_dict()
+
+    def _prescan_local_stats(self, job: UploadJob) -> None:
+        """Quick local stat scan for queued uploads so total size & queue ETA appear immediately."""
+        total_files = 0
+        total_bytes = 0
+        try:
+            for raw_p in job.local_paths:
+                if job.status != "queued" or self._is_stopped(job):
+                    return
+                p = Path(raw_p)
+                if not p.exists():
+                    continue
+                if p.is_file():
+                    total_files += 1
+                    total_bytes += p.stat().st_size
+                elif p.is_dir():
+                    for dirpath, _, filenames in os.walk(p):
+                        if job.status != "queued" or self._is_stopped(job):
+                            return
+                        for fname in filenames:
+                            fpath = Path(dirpath) / fname
+                            try:
+                                if fpath.is_file():
+                                    total_files += 1
+                                    total_bytes += fpath.stat().st_size
+                            except OSError:
+                                pass
+        except Exception:
+            return
+        updated = False
+        with self._lock:
+            if job.status == "queued" and not job.tasks:
+                job.total_files = total_files
+                job.total_bytes = total_bytes
+                updated = True
+        if updated:
+            self._emit_jobs()
+
+    def pause_job(self, job_id: str) -> bool:
+        with self._queue_cond:
+            job = self._jobs.get(job_id)
+            if not job or job.status not in ("queued", "preparing", "uploading"):
+                return False
+            job.pause_event.set()
+            job.status = "paused"
+            job.speed_bps = 0.0
+            job.eta_sec = 0.0
+            if job_id in self._pending_queue:
+                self._pending_queue.remove(job_id)
+            for t in job.tasks:
+                if t.status in ("pending", "uploading"):
+                    t.status = "paused"
+            self._log("warn", f"Tạm dừng tải lên: {job.title}")
+        with self._workers_cond:
+            self._workers_cond.notify_all()
+        self._emit_jobs()
+        return True
+
+    def resume_job(self, job_id: str) -> bool:
+        with self._queue_cond:
+            job = self._jobs.get(job_id)
+            if not job or (job.status not in ("paused", "error") and job.failed_files <= 0):
+                return False
+            job.pause_event.clear()
+            job.cancel_event.clear()
+            job.error_message = ""
+            job.failed_files = 0
+            job.status = "queued"
+            for t in job.tasks:
+                if not t.completed and t.status in ("paused", "error", "cancelled"):
+                    t.status = "pending"
+                    t.error_message = ""
+            if job_id not in self._pending_queue:
+                self._pending_queue.append(job_id)
+            self._queue_cond.notify_all()
+            self._log("info", f"Tiếp tục tải lên: {job.title}")
+        self._emit_jobs()
+        return True
+
+    def prioritize_job(self, job_id: str, preempt: bool = False) -> bool:
+        """Move a queued/paused/error upload job to the front of the queue (optionally preempting active job)."""
+        preempt_active_id: Optional[str] = None
+        with self._queue_cond:
+            job = self._jobs.get(job_id)
+            if not job or job.status in ("done", "cancelled", "preparing", "uploading"):
+                return False
+            if job.status in ("paused", "error"):
+                job.pause_event.clear()
+                job.cancel_event.clear()
+                job.error_message = ""
+                job.failed_files = 0
+                job.status = "queued"
+                for t in job.tasks:
+                    if not t.completed and t.status in ("paused", "error", "cancelled"):
+                        t.status = "pending"
+                        t.error_message = ""
+            if job_id in self._pending_queue:
+                self._pending_queue.remove(job_id)
+            self._pending_queue.insert(0, job_id)
+            if preempt and self._active_job_id and self._active_job_id != job_id:
+                preempt_active_id = self._active_job_id
+            self._queue_cond.notify_all()
+        if preempt_active_id:
+            self.pause_job(preempt_active_id)
+        self._log("info", f"Ưu tiên tải lên trước: {job.title}")
+        self._emit_jobs()
+        return True
+
+    def cancel_job(self, job_id: str) -> bool:
+        with self._queue_cond:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job.cancel_event.set()
+            if job_id in self._pending_queue:
+                self._pending_queue.remove(job_id)
+            if job.status in ("queued", "preparing", "uploading", "paused"):
+                job.status = "cancelled"
+                job.speed_bps = 0.0
+                job.eta_sec = 0.0
+                for t in job.tasks:
+                    if not t.completed and t.status in ("pending", "uploading", "paused"):
+                        t.status = "cancelled"
+                self._log("warn", f"Huỷ tức thì tải lên: {job.title}")
+        with self._workers_cond:
+            self._workers_cond.notify_all()
+        self._emit_jobs()
+        return True
+
+    def get_job_files(self, job_id: str) -> dict[str, Any]:
+        """Return per-file upload status list for an active or historical upload job."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return {"ok": False, "error": "Không tìm thấy mục tải lên."}
+            job_status = job.status
+            local_paths = list(job.local_paths)
+            tasks_snap = list(job.tasks)
+            target_folder_name = job.target_folder_name
+
+        files_out: list[dict[str, Any]] = []
+        counts = {"all": 0, "uploading": 0, "done": 0, "pending": 0, "skipped": 0, "error": 0}
+
+        if tasks_snap:
+            for idx, t in enumerate(tasks_snap):
+                st = t.status
+                if t.completed and st not in ("done", "skipped"):
+                    st = "done"
+                counts["all"] += 1
+                if st == "uploading":
+                    counts["uploading"] += 1
+                elif st == "done":
+                    counts["done"] += 1
+                elif st == "skipped":
+                    counts["skipped"] += 1
+                elif st == "error":
+                    counts["error"] += 1
+                else:
+                    counts["pending"] += 1
+
+                up_b = max(t.uploaded_offset, t.live_offset)
+                if st in ("done", "skipped") and t.size > 0:
+                    up_b = t.size
+                elif t.size > 0:
+                    up_b = min(t.size, up_b)
+                files_out.append(
+                    {
+                        "id": f"up_{idx}",
+                        "name": t.name,
+                        "rel": t.relative_path or t.name,
+                        "size": t.size,
+                        "uploaded": max(0, up_b),
+                        "status": st,
+                        "error": t.error_message,
+                        "overwritten": bool(t.overwritten),
+                        "local_path": str(t.local_path),
+                    }
+                )
+        elif local_paths:
+            fallback_status = (
+                "done"
+                if job_status == "done"
+                else ("cancelled" if job_status == "cancelled" else ("paused" if job_status == "paused" else "pending"))
+            )
+            for raw_p in local_paths:
+                p = Path(raw_p)
+                if not p.exists():
+                    continue
+                if p.is_file():
+                    sz = p.stat().st_size
+                    counts["all"] += 1
+                    counts["done" if fallback_status == "done" else "pending"] += 1
+                    files_out.append(
+                        {
+                            "id": f"loc_{len(files_out)}",
+                            "name": p.name,
+                            "rel": p.name,
+                            "size": sz,
+                            "uploaded": sz if fallback_status == "done" else 0,
+                            "status": fallback_status,
+                            "error": "",
+                            "local_path": str(p),
+                        }
+                    )
+                elif p.is_dir():
+                    for root, _, fnames in os.walk(p):
+                        root_p = Path(root)
+                        for fn in fnames:
+                            fp = root_p / fn
+                            if not fp.is_file():
+                                continue
+                            sz = fp.stat().st_size
+                            rel = str(fp.relative_to(p.parent)).replace("\\", "/")
+                            counts["all"] += 1
+                            counts["done" if fallback_status == "done" else "pending"] += 1
+                            files_out.append(
+                                {
+                                    "id": f"loc_{len(files_out)}",
+                                    "name": fn,
+                                    "rel": rel,
+                                    "size": sz,
+                                    "uploaded": sz if fallback_status == "done" else 0,
+                                    "status": fallback_status,
+                                    "error": "",
+                                    "local_path": str(fp),
+                                }
+                            )
+                            if len(files_out) >= 3000:
+                                break
+                        if len(files_out) >= 3000:
+                            break
+                if len(files_out) >= 3000:
+                    break
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "status": job_status,
+            "target_folder_name": target_folder_name,
+            "local_path": local_paths[0] if local_paths else "",
+            "counts": counts,
+            "files": files_out,
+        }
+
+    def remove_job(self, job_id: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job and job.status in ("queued", "preparing", "uploading"):
+                job.cancel_event.set()
+            self._jobs.pop(job_id, None)
+            if job_id in self._job_order:
+                self._job_order.remove(job_id)
+        self._emit_jobs()
+
+    def clear_completed(self) -> None:
+        with self._lock:
+            to_remove = [
+                jid for jid, j in self._jobs.items() if j.status in ("done", "cancelled", "error")
+            ]
+            for jid in to_remove:
+                self._jobs.pop(jid, None)
+                if jid in self._job_order:
+                    self._job_order.remove(jid)
+        self._emit_jobs()
+
+    def _run_loop(self) -> None:
+        while True:
+            with self._queue_cond:
+                while not self._pending_queue:
+                    self._queue_cond.wait()
+                job_id = self._pending_queue.pop(0)
+                job = self._jobs.get(job_id)
+                if not job or job.cancel_event.is_set() or job.pause_event.is_set():
+                    continue
+                self._active_job_id = job_id
+            try:
+                self._process_job(job)
+            except Exception as exc:
+                if job:
+                    job.status = "error"
+                    job.error_message = str(exc)
+                    self._log("error", f"Lỗi tải lên '{job.title}': {exc}")
+                    self._emit_jobs()
+            finally:
+                with self._queue_cond:
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
+
+    def _is_stopped(self, job: UploadJob) -> bool:
+        return job.cancel_event.is_set() or job.pause_event.is_set()
+
+    def _ensure_drive_folder(
+        self, svc: Any, parent_id: str, name: str, cache: dict[tuple[str, str], str], account_email: str = ""
+    ) -> str:
+        key = (parent_id, name)
+        if key in cache:
+            return cache[key]
+        escaped = name.replace("'", "\\'")
+        q = (
+            f"'{parent_id}' in parents and name = '{escaped}' "
+            f"and mimeType = '{FOLDER_MIME}' and trashed = false"
+        )
+        resp = (
+            svc.files()
+            .list(
+                q=q,
+                fields="files(id)",
+                pageSize=1,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+        )
+        files = resp.get("files", [])
+        if files:
+            fid = files[0]["id"]
+        else:
+            created = (
+                svc.files()
+                .create(
+                    body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
+                    fields="id,name,mimeType,modifiedTime,webViewLink",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            fid = created["id"]
+            self.on_event(
+                "explorer_item_added",
+                {
+                    "account_email": account_email,
+                    "parent_id": parent_id,
+                    "item": {
+                        "id": fid,
+                        "name": created.get("name") or name,
+                        "mimeType": created.get("mimeType") or FOLDER_MIME,
+                        "is_folder": True,
+                        "size": 0,
+                        "modifiedTime": (created.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                        "webViewLink": created.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}",
+                        "shared": False,
+                        "thumbnailLink": "",
+                        "hasThumbnail": False,
+                    },
+                },
+            )
+        cache[key] = fid
+        return fid
+
+    def _list_existing_children(self, svc: Any, folder_id: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        page_token: Optional[str] = None
+        while True:
+            resp = (
+                svc.files()
+                .list(
+                    q=f"'{folder_id}' in parents and mimeType != '{FOLDER_MIME}' and trashed = false",
+                    fields="nextPageToken, files(id,name,size,md5Checksum)",
+                    pageSize=500,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+            )
+            for f in resp.get("files", []):
+                out[f["name"]] = f
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return out
+
+    def _list_folder_entries(
+        self, svc: Any, folder_id: str
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        """List non-trashed child files and folder IDs in one Drive folder."""
+        files_map: dict[str, dict[str, Any]] = {}
+        folders_map: dict[str, str] = {}
+        page_token: Optional[str] = None
+        while True:
+            resp = (
+                svc.files()
+                .list(
+                    q=f"'{folder_id}' in parents and trashed = false",
+                    fields="nextPageToken, files(id,name,mimeType,size,md5Checksum,modifiedTime)",
+                    pageSize=500,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+            )
+            for f in resp.get("files", []):
+                name = f.get("name") or ""
+                if not name:
+                    continue
+                if f.get("mimeType") == FOLDER_MIME:
+                    folders_map.setdefault(name, f["id"])
+                else:
+                    files_map.setdefault(name, f)
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return files_map, folders_map
+
+    def check_conflicts(self, local_paths: list[str], target_folder_id: str, account_email: str = "") -> dict[str, Any]:
+        """Pre-flight scan comparing local files/folders against existing Drive items for overwrite prompts."""
+        svc = self._svc_for(account_email)
+        if svc is None:
+            return {"ok": False, "error": "Chưa kết nối tài khoản Google Drive."}
+
+        total_files = 0
+        total_bytes = 0
+        conflict_count = 0
+        conflicts: list[dict[str, Any]] = []
+        matched_folders: list[str] = []
+
+        try:
+            root_files, root_folders = self._list_folder_entries(svc, target_folder_id or "root")
+            folder_entries_cache: dict[str, tuple[dict[str, dict[str, Any]], dict[str, str]]] = {}
+
+            def get_entries(fid: str) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+                if fid not in folder_entries_cache:
+                    folder_entries_cache[fid] = self._list_folder_entries(svc, fid)
+                return folder_entries_cache[fid]
+
+            def record_if_conflict(fpath: Path, rel: str, existing: Optional[dict[str, Any]]) -> None:
+                nonlocal conflict_count
+                if not existing:
+                    return
+                conflict_count += 1
+                if len(conflicts) >= 300:
+                    return
+                try:
+                    local_sz = fpath.stat().st_size
+                except OSError:
+                    local_sz = 0
+                remote_sz = int(existing.get("size") or 0)
+                remote_md5 = existing.get("md5Checksum") or ""
+                same_md5: Optional[bool] = None
+                if remote_md5 and local_sz == remote_sz and local_sz <= 128 * 1024 * 1024:
+                    try:
+                        same_md5 = compute_file_md5(fpath) == remote_md5
+                    except Exception:
+                        same_md5 = None
+                conflicts.append(
+                    {
+                        "name": fpath.name,
+                        "rel": rel.replace("\\", "/"),
+                        "local_size": local_sz,
+                        "remote_size": remote_sz,
+                        "same_size": local_sz == remote_sz,
+                        "same_md5": same_md5,
+                        "modified": existing.get("modifiedTime") or "",
+                    }
+                )
+
+            def walk_matching_dir(local_dir: Path, drive_folder_id: Optional[str], base_rel: str) -> None:
+                nonlocal total_files, total_bytes
+                cur_files: dict[str, dict[str, Any]] = {}
+                cur_folders: dict[str, str] = {}
+                if drive_folder_id:
+                    cur_files, cur_folders = get_entries(drive_folder_id)
+
+                try:
+                    entries = sorted(local_dir.iterdir(), key=lambda x: x.name.lower())
+                except OSError:
+                    return
+
+                for child in entries:
+                    child_rel = f"{base_rel}/{child.name}" if base_rel else child.name
+                    try:
+                        if child.is_file():
+                            total_files += 1
+                            total_bytes += child.stat().st_size
+                            if drive_folder_id:
+                                record_if_conflict(child, child_rel, cur_files.get(child.name))
+                        elif child.is_dir():
+                            sub_id = cur_folders.get(child.name) if drive_folder_id else None
+                            walk_matching_dir(child, sub_id, child_rel)
+                    except OSError:
+                        pass
+
+            for raw_p in local_paths:
+                p = Path(raw_p)
+                if not p.exists():
+                    continue
+                if p.is_file():
+                    total_files += 1
+                    try:
+                        total_bytes += p.stat().st_size
+                    except OSError:
+                        pass
+                    record_if_conflict(p, p.name, root_files.get(p.name))
+                elif p.is_dir():
+                    remote_sub_id = root_folders.get(p.name)
+                    if remote_sub_id:
+                        matched_folders.append(p.name)
+                    walk_matching_dir(p, remote_sub_id, p.name)
+
+            return {
+                "ok": True,
+                "total_files": total_files,
+                "total_bytes": total_bytes,
+                "conflict_count": conflict_count,
+                "matched_folders": matched_folders,
+                "conflicts": conflicts,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _process_job(self, job: UploadJob) -> None:
+        start_time = time.time()
+        prev_elapsed = job.elapsed_sec
+        svc = self._svc_for(job.account_email)
+        if svc is None:
+            raise RuntimeError("Chưa kết nối tài khoản Google Drive.")
+
+        if not job.tasks:
+            job.status = "preparing"
+            self._emit_jobs()
+            folder_cache: dict[tuple[str, str], str] = {}
+            tasks: list[UploadFileTask] = []
+
+            for raw_p in job.local_paths:
+                p = Path(raw_p)
+                if not p.exists() or self._is_stopped(job):
+                    continue
+                if p.is_file():
+                    tasks.append(
+                        UploadFileTask(
+                            local_path=p,
+                            name=p.name,
+                            size=p.stat().st_size,
+                            drive_parent_id=job.target_folder_id,
+                            relative_path=p.name,
+                        )
+                    )
+                elif p.is_dir():
+                    root_drive_id = self._ensure_drive_folder(
+                        svc, job.target_folder_id, p.name, folder_cache, account_email=job.account_email
+                    )
+                    for dirpath, _, filenames in os.walk(p):
+                        if self._is_stopped(job):
+                            break
+                        cur_dir = Path(dirpath)
+                        rel_parts = cur_dir.relative_to(p).parts
+                        parent_drive_id = root_drive_id
+                        for part in rel_parts:
+                            parent_drive_id = self._ensure_drive_folder(
+                                svc, parent_drive_id, part, folder_cache, account_email=job.account_email
+                            )
+                        for fname in filenames:
+                            fpath = cur_dir / fname
+                            if fpath.is_file():
+                                tasks.append(
+                                    UploadFileTask(
+                                        local_path=fpath,
+                                        name=fname,
+                                        size=fpath.stat().st_size,
+                                        drive_parent_id=parent_drive_id,
+                                        relative_path=str(fpath.relative_to(p.parent)),
+                                    )
+                                )
+
+            if self._is_stopped(job):
+                job.status = "paused" if job.pause_event.is_set() else "cancelled"
+                self._emit_jobs()
+                return
+
+            job.tasks = tasks
+            job.total_files = len(tasks)
+            job.total_bytes = sum(t.size for t in tasks)
+            job.completed_files = 0
+            job.skipped_files = 0
+            job.failed_files = 0
+            job.uploaded_bytes = 0
+
+        if not job.tasks:
+            job.status = "done"
+            self._emit_jobs()
+            return
+
+        # Reconcile uploaded_bytes & pending list accurately (important when resuming after restart)
+        pending = [t for t in job.tasks if not t.completed]
+        for t in pending:
+            t.status = "pending"
+            t.error_message = ""
+            t.live_offset = t.uploaded_offset
+        job.total_files = len(job.tasks)
+        job.completed_files = sum(1 for t in job.tasks if t.completed and t.status != "skipped")
+        job.skipped_files = sum(1 for t in job.tasks if t.status == "skipped")
+        job.failed_files = 0
+        job.uploaded_bytes = sum(t.size if t.completed else t.uploaded_offset for t in job.tasks)
+
+        if not pending:
+            job.status = "done"
+            self._emit_jobs()
+            return
+
+        # Pre-check existing files only for Drive folders still having pending uploads
+        existing_by_folder: dict[str, dict[str, dict[str, Any]]] = {}
+        for t in pending:
+            if t.drive_parent_id not in existing_by_folder:
+                existing_by_folder[t.drive_parent_id] = self._list_existing_children(
+                    svc, t.drive_parent_id
+                )
+
+        job.status = "uploading"
+        self._log("info", f"Bắt đầu tải lên '{job.title}': {len(pending)}/{len(job.tasks)} file còn lại ({job.upload_workers} luồng).")
+        self._emit_jobs()
+
+        progress_lock = threading.Lock()
+        transfer_start = time.time()
+        last_emit = [transfer_start]
+        speed_window = [transfer_start, 0]
+        session_bytes = [0]
+        ema_speed = [0.0]
+
+        def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
+            with progress_lock:
+                job.uploaded_bytes = max(0, job.uploaded_bytes + nbytes)
+                if counted_for_speed and nbytes > 0:
+                    speed_window[1] += nbytes
+                    session_bytes[0] += nbytes
+                now = time.time()
+                dt = now - speed_window[0]
+                if dt >= 0.5:
+                    inst = speed_window[1] / dt
+                    if inst > 0:
+                        ema_speed[0] = inst if ema_speed[0] <= 0 else (0.3 * inst + 0.7 * ema_speed[0])
+                    elif ema_speed[0] > 0:
+                        ema_speed[0] *= 0.85
+                    job.speed_bps = ema_speed[0]
+                    speed_window[0] = now
+                    speed_window[1] = 0
+                remaining = max(0, job.total_bytes - job.uploaded_bytes)
+                job.eta_sec = estimate_eta_seconds(
+                    remaining, ema_speed[0], session_bytes[0], now - transfer_start
+                )
+                job.elapsed_sec = prev_elapsed + (now - start_time)
+                if now - last_emit[0] >= 0.2:
+                    last_emit[0] = now
+                    self._emit_jobs(force_save=False)
+
+        max_pool_workers = 12
+        pending_idx = 0
+        total_pending = len(pending)
+        active_futures: dict[Any, UploadFileTask] = {}
+
+        def _on_future_done(_fut: Any) -> None:
+            with self._workers_cond:
+                self._workers_cond.notify_all()
+
+        with ThreadPoolExecutor(max_workers=max_pool_workers) as pool:
+            try:
+                while True:
+                    done_batch: list[tuple[Any, UploadFileTask]] = []
+                    with self._workers_cond:
+                        while not self._is_stopped(job):
+                            limit = max(1, min(max_pool_workers, int(job.upload_workers or 4)))
+                            if pending_idx >= total_pending or len(active_futures) >= limit:
+                                break
+                            t = pending[pending_idx]
+                            pending_idx += 1
+                            fut = pool.submit(
+                                self._upload_one,
+                                job,
+                                t,
+                                existing_by_folder.get(t.drive_parent_id, {}),
+                                on_chunk,
+                            )
+                            active_futures[fut] = t
+                            fut.add_done_callback(_on_future_done)
+
+                        for f in list(active_futures.keys()):
+                            if f.done():
+                                done_batch.append((f, active_futures.pop(f)))
+
+                        should_stop = self._is_stopped(job)
+                        finished_all = pending_idx >= total_pending and not active_futures
+                        if not done_batch and not should_stop and not finished_all:
+                            self._workers_cond.wait(timeout=0.5)
+
+                    for fut, task in done_batch:
+                        try:
+                            status, err = fut.result()
+                        except Exception as exc:
+                            status, err = "error", str(exc)
+                        with progress_lock:
+                            if status == "ok":
+                                job.completed_files += 1
+                                task.status = "done"
+                                task.error_message = ""
+                            elif status == "skipped":
+                                job.skipped_files += 1
+                                task.status = "skipped"
+                                task.error_message = ""
+                            elif status == "stopped":
+                                task.status = "cancelled" if job.cancel_event.is_set() else "paused"
+                            else:
+                                job.failed_files += 1
+                                task.status = "error"
+                                task.error_message = err or f"Lỗi tải lên '{task.name}'"
+                                if err:
+                                    self._log("error", err)
+                            job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+
+                    if done_batch:
+                        self._emit_jobs(force_save=False)
+
+                    if self._is_stopped(job) or (pending_idx >= total_pending and not active_futures):
+                        break
+            finally:
+                for f in list(active_futures.keys()):
+                    f.cancel()
+
+        job.speed_bps = 0.0
+        job.eta_sec = 0.0
+        job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+
+        if job.cancel_event.is_set():
+            job.status = "cancelled"
+            self._emit_jobs()
+            return
+        if job.pause_event.is_set():
+            job.status = "paused"
+            self._emit_jobs()
+            return
+
+        if job.failed_files > 0 and job.completed_files == 0:
+            job.status = "error"
+            job.error_message = f"Thất bại {job.failed_files}/{job.total_files} file"
+        else:
+            job.status = "done"
+            done_total = job.completed_files + job.skipped_files
+            msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
+            self._log("success", msg)
+            if job.notify_on_done:
+                notify_desktop("DriveFlow — Tải lên xong", msg)
+        self._emit_jobs()
+
+    def _emit_uploaded_item(
+        self,
+        task: UploadFileTask,
+        resp: Any,
+        mime_type: str,
+        overwrite_id: Optional[str] = None,
+        account_email: str = "",
+    ) -> None:
+        """Emit complete Drive item payload to Explorer right as each uploaded file completes."""
+        meta: dict[str, Any] = {}
+        try:
+            parsed = resp.json() if resp is not None else None
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            meta = {}
+        file_id = meta.get("id") or overwrite_id or ""
+        if not file_id:
+            return
+        self.on_event(
+            "explorer_item_added",
+            {
+                "account_email": account_email,
+                "parent_id": task.drive_parent_id,
+                "item": {
+                    "id": file_id,
+                    "name": meta.get("name") or task.name,
+                    "mimeType": meta.get("mimeType") or mime_type,
+                    "is_folder": False,
+                    "size": int(meta.get("size") or task.size or 0),
+                    "modifiedTime": (meta.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                    "webViewLink": meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view",
+                    "shared": False,
+                    "thumbnailLink": meta.get("thumbnailLink") or "",
+                    "hasThumbnail": bool(meta.get("hasThumbnail", False)),
+                },
+            },
+        )
+
+    def _upload_one(
+        self,
+        job: UploadJob,
+        task: UploadFileTask,
+        existing_files: dict[str, dict[str, Any]],
+        on_chunk: Callable[..., None],
+    ) -> tuple[str, str]:
+        task.status = "uploading"
+        task.error_message = ""
+        task.live_offset = task.uploaded_offset
+
+        def on_task_chunk(delta: int, counted_for_speed: bool = True) -> None:
+            task.live_offset = max(0, min(task.size, task.live_offset + delta) if task.size > 0 else max(0, task.live_offset + delta))
+            on_chunk(delta, counted_for_speed=counted_for_speed)
+
+        existing = existing_files.get(task.name)
+        overwrite_id: Optional[str] = None
+        if not task.local_path.exists():
+            err = f"Không tìm thấy file nguồn '{task.local_path}' để tiếp tục tải lên."
+            task.status = "error"
+            task.error_message = err
+            return "error", err
+        if existing:
+            if job.conflict_mode == "skip_all":
+                delta = task.size - task.uploaded_offset
+                if delta:
+                    on_task_chunk(delta, counted_for_speed=False)
+                task.uploaded_offset = task.size
+                task.live_offset = task.size
+                task.completed = True
+                task.status = "skipped"
+                return "skipped", ""
+            elif job.conflict_mode == "skip_same":
+                if int(existing.get("size") or -1) == task.size:
+                    remote_md5 = existing.get("md5Checksum")
+                    if not remote_md5 or compute_file_md5(task.local_path) == remote_md5:
+                        delta = task.size - task.uploaded_offset
+                        if delta:
+                            on_task_chunk(delta, counted_for_speed=False)
+                        task.uploaded_offset = task.size
+                        task.live_offset = task.size
+                        task.completed = True
+                        task.status = "skipped"
+                        return "skipped", ""
+            elif job.conflict_mode == "overwrite":
+                overwrite_id = existing["id"]
+
+        sess = self._get_http_session()
+        mime_type = mimetypes.guess_type(str(task.local_path))[0] or "application/octet-stream"
+
+        def reconcile_offset(new_offset: int) -> None:
+            clamped = max(0, min(task.size, new_offset))
+            delta = clamped - task.uploaded_offset
+            if delta:
+                on_task_chunk(delta, counted_for_speed=False)
+            task.uploaded_offset = clamped
+            task.live_offset = clamped
+
+        consecutive_errors = 0
+        needs_offset_sync = bool(task.session_uri)
+
+        while consecutive_errors < 5:
+            if self._is_stopped(job):
+                return "stopped", ""
+            try:
+                token = self._token_for(job.account_email)
+                if not token:
+                    raise RuntimeError("Mất kết nối OAuth token.")
+
+                # Sync exact committed offset with Google when resuming or after a network hiccup
+                if task.session_uri and needs_offset_sync and task.size > 0:
+                    state, next_off = self._query_resume_offset(sess, task, token=token)
+                    if state == "ok":
+                        reconcile_offset(task.size)
+                        task.completed = True
+                        task.status = "done"
+                        return "ok", ""
+                    if state == "resume":
+                        reconcile_offset(next_off)
+                        needs_offset_sync = False
+                    elif state == "expired":
+                        reconcile_offset(0)
+                        task.session_uri = None
+                        needs_offset_sync = False
+                    else:
+                        raise RuntimeError("Không thể đồng bộ vị trí upload với Google Drive")
+
+                if not task.session_uri:
+                    headers = {
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json; charset=UTF-8",
+                        "X-Upload-Content-Type": mime_type,
+                        "X-Upload-Content-Length": str(task.size),
+                    }
+                    if overwrite_id:
+                        init_url = (
+                            f"https://www.googleapis.com/upload/drive/v3/files/{overwrite_id}"
+                            "?uploadType=resumable&supportsAllDrives=true"
+                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail"
+                        )
+                        init_resp = sess.patch(
+                            init_url,
+                            headers=headers,
+                            data=json.dumps({"name": task.name}),
+                            timeout=30,
+                        )
+                    else:
+                        init_url = (
+                            "https://www.googleapis.com/upload/drive/v3/files"
+                            "?uploadType=resumable&supportsAllDrives=true"
+                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail"
+                        )
+                        init_resp = sess.post(
+                            init_url,
+                            headers=headers,
+                            data=json.dumps({"name": task.name, "parents": [task.drive_parent_id]}),
+                            timeout=30,
+                        )
+                    if init_resp.status_code == 401:
+                        self._refresh_for(job.account_email)
+                        raise RuntimeError("HTTP 401 (đang làm mới token)")
+                    init_resp.raise_for_status()
+                    task.session_uri = init_resp.headers["Location"]
+                    reconcile_offset(0)
+                    needs_offset_sync = False
+
+                # Handle 0-byte file
+                if task.size == 0:
+                    put_resp = sess.put(
+                        task.session_uri,
+                        headers={"Content-Length": "0"},
+                        data=b"",
+                        timeout=30,
+                    )
+                    if put_resp.status_code == 401:
+                        task.session_uri = None
+                        self._refresh_for(job.account_email)
+                        raise RuntimeError("HTTP 401 (đang làm mới token)")
+                    put_resp.raise_for_status()
+                    task.completed = True
+                    task.status = "done"
+                    task.overwritten = bool(overwrite_id)
+                    self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                    return "ok", ""
+
+                with open(task.local_path, "rb") as f:
+                    while task.uploaded_offset < task.size:
+                        if self._is_stopped(job):
+                            task.status = "cancelled" if job.cancel_event.is_set() else "paused"
+                            return "stopped", ""
+                        remaining = task.size - task.uploaded_offset
+                        chunk_len = self.choose_chunk_size(job.speed_bps, remaining)
+                        if chunk_len <= 0:
+                            break
+                        slice_size = (
+                            65536
+                            if (0 < self.limiter.rate < 2 * 1024 * 1024)
+                            else self.STREAM_SLICE_SIZE
+                        )
+                        start_offset = task.uploaded_offset
+                        end_byte = start_offset + chunk_len - 1
+                        stream = _ChunkUploadStream(
+                            file_obj=f,
+                            start_offset=start_offset,
+                            length=chunk_len,
+                            slice_size=slice_size,
+                            limiter=self.limiter,
+                            is_stopped=lambda: self._is_stopped(job),
+                            on_progress=on_task_chunk,
+                        )
+                        put_headers = {
+                            "Content-Length": str(chunk_len),
+                            "Content-Range": f"bytes {start_offset}-{end_byte}/{task.size}",
+                        }
+                        try:
+                            put_resp = sess.put(
+                                task.session_uri,
+                                headers=put_headers,
+                                data=stream,
+                                timeout=(12, 120),
+                            )
+                        except _UploadStoppedError:
+                            if stream.bytes_reported:
+                                on_task_chunk(-stream.bytes_reported, counted_for_speed=False)
+                            task.status = "cancelled" if job.cancel_event.is_set() else "paused"
+                            return "stopped", ""
+                        except Exception:
+                            if stream.bytes_reported:
+                                on_task_chunk(-stream.bytes_reported, counted_for_speed=False)
+                            needs_offset_sync = True
+                            raise
+
+                        if put_resp.status_code in (200, 201):
+                            delta = (task.size - start_offset) - stream.bytes_reported
+                            if delta:
+                                on_task_chunk(delta, counted_for_speed=False)
+                            task.uploaded_offset = task.size
+                            task.live_offset = task.size
+                            task.completed = True
+                            task.status = "done"
+                            task.overwritten = bool(overwrite_id)
+                            consecutive_errors = 0
+                            self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                            return "ok", ""
+
+                        if put_resp.status_code == 308:
+                            parsed_next = self._parse_range_next_offset(put_resp.headers.get("Range"))
+                            confirmed_offset = (
+                                parsed_next
+                                if parsed_next is not None
+                                else (start_offset + chunk_len)
+                            )
+                            delta = (confirmed_offset - start_offset) - stream.bytes_reported
+                            if delta:
+                                on_task_chunk(delta, counted_for_speed=False)
+                            if confirmed_offset > task.uploaded_offset:
+                                consecutive_errors = 0
+                            task.uploaded_offset = confirmed_offset
+                            task.live_offset = confirmed_offset
+                            continue
+
+                        # Non-success status: roll back unconfirmed streamed bytes before handling
+                        if stream.bytes_reported:
+                            on_task_chunk(-stream.bytes_reported, counted_for_speed=False)
+
+                        if put_resp.status_code == 401:
+                            self._refresh_for(job.account_email)
+                            needs_offset_sync = True
+                            raise RuntimeError("HTTP 401 (đang làm mới token và tiếp tục)")
+                        if put_resp.status_code in (404, 410):
+                            reconcile_offset(0)
+                            task.session_uri = None
+                            needs_offset_sync = False
+                            raise RuntimeError(f"HTTP {put_resp.status_code} (khởi tạo lại phiên upload)")
+                        if put_resp.status_code in (429, 500, 502, 503, 504):
+                            needs_offset_sync = True
+                            raise RuntimeError(f"HTTP {put_resp.status_code}")
+                        put_resp.raise_for_status()
+
+                task.completed = True
+                task.status = "done"
+                task.overwritten = bool(overwrite_id)
+                task.live_offset = task.size
+                return "ok", ""
+            except Exception as exc:
+                if self._is_stopped(job):
+                    task.status = "cancelled" if job.cancel_event.is_set() else "paused"
+                    return "stopped", ""
+                if maybe_enable_ipv4_fallback(exc):
+                    self._log(
+                        "warn",
+                        "Phát hiện kết nối IPv6 không phản hồi (WinError 10060) — tự động chuyển sang IPv4 ổn định.",
+                    )
+                consecutive_errors += 1
+                if consecutive_errors < 5:
+                    time.sleep(min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5)))
+                    continue
+                err_msg = f"Lỗi tải lên '{task.name}': {format_network_error_vi(exc)}"
+                task.status = "error"
+                task.error_message = err_msg
+                return "error", err_msg
+
+        return "error", f"Lỗi tải lên '{task.name}'"

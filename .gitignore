@@ -1,0 +1,23 @@
+# Secrets & local runtime state (NEVER commit)
+credentials.json
+token.json
+settings.json
+history.json
+app.log
+
+# Python & PyInstaller artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/DriveDownloader/
+build/DriveFlow/
+*.spec
+assets/icon.icns
+assets/icon.iconset/
+.DS_Store
+Thumbs.db
+node_modules/
+.wrangler/

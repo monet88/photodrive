@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DriveFlow — Tải nguyên thư mục</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="dropZone">
+    <!-- Header -->
+    <header class="header">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <rect x="4" y="6" width="11" height="5" rx="2.2" fill="#ffffff" fill-opacity="0.95" />
+            <rect x="4" y="9" width="24" height="17" rx="4" fill="#ffffff" fill-opacity="0.22" stroke="#ffffff" stroke-width="2" />
+            <path d="M16 13v8m0 0-3.5-3.5M16 21l3.5-3.5" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>DriveFlow</h1>
+            <span class="version-badge" id="versionBadge">v2.7.11</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button class="pill-btn" id="clipWatchBtn" title="Tự động bắt link Drive khi bạn Copy">
+          <span class="clip-dot" id="clipDot"></span>
+          <span>Bắt Clipboard</span>
+        </button>
+        <div class="auth-menu-wrap" id="authMenuWrap">
+          <button class="pill-btn status-pill" id="authStatusBtn" title="Kết nối / Chuyển tài khoản Google Drive">
+            <span class="status-dot" id="authDot"></span>
+            <span id="authStatusText">Chế độ Link công khai</span>
+            <span class="auth-caret">▾</span>
+          </button>
+          <div class="auth-dropdown hidden" id="authDropdown">
+            <div class="auth-dd-header">Tài khoản Google Drive đã lưu</div>
+            <div class="auth-dd-list" id="authAccountList"></div>
+            <div class="exp-menu-sep"></div>
+            <button class="auth-dd-add" id="authAddAccountBtn">+ Thêm tài khoản Google Drive</button>
+          </div>
+        </div>
+        <button class="pill-btn" id="settingsBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="icon-sm">
+            <line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" />
+            <line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" />
+            <line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" />
+            <line x1="1" y1="14" x2="7" y2="14" /><line x1="9" y1="8" x2="15" y2="8" />
+            <line x1="17" y1="16" x2="23" y2="16" />
+          </svg>
+          <span>Tuỳ chọn</span>
+        </button>
+        <button class="pill-btn icon-only-pill" id="trayBtn" title="Thu nhỏ xuống khay hệ thống (System Tray)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="icon-sm">
+            <path d="M19 14l-7 7-7-7" />
+            <path d="M5 3h14" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Update Available Banner -->
+    <div class="update-banner hidden" id="updateBanner">
+      <span id="updateBannerText">✨ Đã có phiên bản DriveFlow mới!</span>
+      <div class="update-banner-actions">
+        <button class="btn-primary btn-sm" id="updateDownloadBtn">Tải bản mới</button>
+        <button class="btn-mini" id="updateWebBtn">Trang tải</button>
+        <button class="icon-close" id="updateDismissBtn" style="font-size:18px;">×</button>
+      </div>
+    </div>
+
+    <!-- Mode Tabs -->
+    <nav class="mode-tabs">
+      <button class="mode-tab active" data-tab="download">↓ Tải xuống từ Drive</button>
+      <button class="mode-tab" data-tab="explorer">↑ Tải lên &amp; Quản lý Drive (Explorer)</button>
+      <button class="mode-tab" data-tab="cleaner">🧹 Dọn dẹp &amp; Dung lượng</button>
+    </nav>
+
+    <div id="tabDownload" class="tab-panel">
+    <!-- Input Card -->
+    <section class="card hero-card">
+      <div class="field-label">LINK GOOGLE DRIVE (HỖ TRỢ DÁN HOẶC KÉO THẢ)</div>
+      <div class="link-input-row">
+        <input
+          type="text"
+          id="linkInput"
+          class="text-input"
+          placeholder="Dán một hoặc nhiều link thư mục / file Google Drive..."
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button class="btn-secondary" id="pasteBtn">Dán</button>
+        <button class="btn-primary" id="addBtn">+ Thêm &amp; tải</button>
+      </div>
+      <p class="helper-text">
+        Dán thêm link bất cứ lúc nào kể cả khi đang tải. Tốc độ được tự động tối ưu để không nghẽn mạng các ứng dụng khác.
+      </p>
+
+      <div class="options-grid">
+        <div class="option-col">
+          <div class="field-label">LƯU VÀO (ĐÃ LƯU GẦN ĐÂY)</div>
+          <div class="path-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="icon-sm muted-icon">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+            <select id="recentDirsSelect" class="path-select" title="Chọn nhanh thư mục đã lưu"></select>
+            <button class="btn-mini" id="chooseDirBtn">Chọn...</button>
+          </div>
+        </div>
+
+        <div class="option-col">
+          <div class="field-label">SAU KHI TẢI XONG</div>
+          <div class="path-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="icon-sm muted-icon">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+              <line x1="12" y1="2" x2="12" y2="12" />
+            </svg>
+            <select id="autoShutdownSelect" class="path-select">
+              <option value="off">Không làm gì</option>
+              <option value="sleep">Ngủ máy (Sleep)</option>
+              <option value="shutdown">Tắt máy sau 15 giây</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download List Card -->
+    <section class="card queue-card flex-fill">
+      <div class="card-header">
+        <div class="card-title-group">
+          <h2>Danh sách tải</h2>
+          <span class="muted-count" id="doneCountText">· 0 xong</span>
+        </div>
+        <button class="btn-secondary btn-sm" id="clearDoneBtn">Xoá mục đã xong</button>
+      </div>
+
+      <div class="job-list" id="jobList">
+        <div class="empty-state" id="emptyState">
+          Chưa có link nào. Dán hoặc kéo thả link Google Drive ở trên để bắt đầu tải nguyên cấu trúc thư mục.
+        </div>
+      </div>
+    </section>
+    </div>
+
+    <!-- Explorer & Upload Tab -->
+    <div id="tabExplorer" class="tab-panel hidden">
+      <section class="card explorer-card" id="explorerCard">
+        <div class="explorer-topbar">
+          <div class="explorer-cloud-left">
+            <div class="explorer-cloud-title">☁ GOOGLE DRIVE (ĐÁM MÂY)</div>
+            <div class="exp-layout-toggle" id="expLayoutToggle">
+              <button class="exp-layout-btn active" data-layout="single" title="Hiển thị 1 tài khoản (Cây thư mục + Lưới ảnh)">1 Tài khoản</button>
+              <button class="exp-layout-btn" data-layout="dual" title="Hiển thị 2 tài khoản song song 2 bên & Chuyển dữ liệu nhanh">⇄ 2 Khung song song</button>
+            </div>
+          </div>
+          <div class="explorer-quota" id="expQuotaText">Đang tải thông tin...</div>
+        </div>
+
+        <div id="expSingleView" class="exp-single-view">
+        <div class="explorer-nav">
+          <button class="btn-mini" id="expHomeBtn" title="Về My Drive">My Drive</button>
+          <button class="btn-mini" id="expUpBtn" title="Lên 1 cấp">↑ Lên</button>
+          <div class="breadcrumbs" id="expBreadcrumbs"></div>
+          <div class="exp-search-wrap">
+            <input type="text" id="expSearchInput" class="text-input exp-search" placeholder="Tìm nhanh trong bản quét tạm hoặc dán link..." />
+            <button class="exp-search-clear hidden" id="expSearchClearBtn" title="Xoá tìm kiếm">✕</button>
+          </div>
+          <button class="btn-mini" id="expSearchBtn" title="Tìm kiếm ngay">🔍</button>
+          <button class="btn-mini" id="expRefreshBtn" title="Làm mới (F5)">↻</button>
+        </div>
+
+        <div class="explorer-toolbar">
+          <button class="btn-secondary btn-sm" id="expMkdirBtn">+ Tạo thư mục</button>
+          <button class="btn-primary btn-sm" id="expUploadFilesBtn">↑ Tải file lên</button>
+          <button class="btn-primary btn-sm" id="expUploadFolderBtn">📁 Tải thư mục lên</button>
+          <button class="btn-secondary btn-sm" id="expShareCurrentBtn">🔗 Lấy link share thư mục này</button>
+
+          <div class="exp-cmd-spacer"></div>
+
+          <!-- Windows 11 Sort Dropdown -->
+          <div class="exp-dropdown-wrap">
+            <button class="btn-secondary btn-sm" id="expSortBtn">⇅ Sắp xếp ▾</button>
+            <div class="exp-menu hidden" id="expSortMenu">
+              <button class="exp-menu-item" data-sort-by="name"><span class="menu-dot"></span><span>Tên (Name)</span></button>
+              <button class="exp-menu-item" data-sort-by="modified"><span class="menu-dot"></span><span>Ngày sửa (Date modified)</span></button>
+              <button class="exp-menu-item" data-sort-by="type"><span class="menu-dot"></span><span>Loại (Type)</span></button>
+              <button class="exp-menu-item" data-sort-by="size"><span class="menu-dot"></span><span>Kích thước (Size)</span></button>
+              <div class="exp-menu-sep"></div>
+              <button class="exp-menu-item" data-sort-dir="asc"><span class="menu-dot"></span><span>Tăng dần (Ascending)</span></button>
+              <button class="exp-menu-item" data-sort-dir="desc"><span class="menu-dot"></span><span>Giảm dần (Descending)</span></button>
+            </div>
+          </div>
+
+          <!-- Windows 11 View Dropdown -->
+          <div class="exp-dropdown-wrap">
+            <button class="btn-secondary btn-sm" id="expViewBtn">⊞ Hiển thị ▾</button>
+            <div class="exp-menu hidden" id="expViewMenu">
+              <button class="exp-menu-item" data-view="xl"><span class="menu-dot"></span><span>Biểu tượng rất lớn (Extra large)</span></button>
+              <button class="exp-menu-item" data-view="lg"><span class="menu-dot"></span><span>Biểu tượng lớn (Large)</span></button>
+              <button class="exp-menu-item" data-view="md"><span class="menu-dot"></span><span>Biểu tượng vừa (Medium)</span></button>
+              <button class="exp-menu-item" data-view="sm"><span class="menu-dot"></span><span>Biểu tượng nhỏ (Small)</span></button>
+              <button class="exp-menu-item" data-view="list"><span class="menu-dot"></span><span>Danh sách (List)</span></button>
+              <button class="exp-menu-item" data-view="details"><span class="menu-dot"></span><span>Chi tiết (Details)</span></button>
+              <button class="exp-menu-item" data-view="tiles"><span class="menu-dot"></span><span>Ô xếp ngang (Tiles)</span></button>
+              <button class="exp-menu-item" data-view="content"><span class="menu-dot"></span><span>Nội dung (Content)</span></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="explorer-split">
+          <!-- Left Folder Tree -->
+          <aside class="explorer-tree-pane">
+            <div class="tree-pane-header">📁 Cây thư mục</div>
+            <div class="tree-scroll" id="explorerTree">
+              <div class="tree-loading">Đang tải cây thư mục...</div>
+            </div>
+          </aside>
+
+          <!-- Right Main Content (Dropzone + Context Menu) -->
+          <div class="explorer-main-pane" id="expMainPane">
+            <div class="exp-drop-hint hidden" id="expDropHint">
+              <div>↑ Thả file hoặc thư mục vào đây để tải lên Drive</div>
+            </div>
+            <div class="exp-search-banner hidden" id="expSearchBanner"></div>
+            <div class="explorer-content view-md" id="explorerList">
+              <div class="empty-state">Bấm vào tab này sau khi kết nối Google Drive để duyệt và tải file lên.</div>
+            </div>
+            <div class="exp-op-banner hidden" id="expOpBanner">Đang xử lý...</div>
+          </div>
+        </div>
+        </div>
+
+        <!-- Dual-Pane Parallel Accounts View -->
+        <div id="expDualView" class="exp-dual-view hidden">
+          <div class="dual-pane" id="dualPaneLeft" data-pane="left">
+            <div class="dual-pane-top">
+              <select class="select-input dual-acct-select" id="dualLeftAccountSelect"></select>
+              <span class="dual-quota" id="dualLeftQuota">—</span>
+            </div>
+            <div class="dual-pane-nav">
+              <button class="btn-mini" id="dualLeftHomeBtn" title="My Drive">My Drive</button>
+              <button class="btn-mini" id="dualLeftUpBtn" title="Lên 1 cấp">↑</button>
+              <div class="breadcrumbs" id="dualLeftCrumbs"></div>
+              <input type="text" id="dualLeftSearch" class="text-input dual-search" placeholder="Lọc nhanh..." />
+              <button class="btn-mini" id="dualLeftMkdirBtn" title="Tạo thư mục">+📁</button>
+              <button class="btn-mini" id="dualLeftUploadBtn" title="Tải file lên khung Trái">↑</button>
+              <button class="btn-mini" id="dualLeftRefreshBtn" title="Làm mới">↻</button>
+            </div>
+            <div class="explorer-content view-list dual-list" id="dualLeftList"></div>
+          </div>
+
+          <div class="exp-dual-bridge">
+            <div class="bridge-title">Chuyển nhanh Drive</div>
+            <div class="bridge-hint" title="Kéo file hoặc thư mục từ khung này thả sang khung kia (hoặc thả thẳng vào thư mục con). Giữ phím Shift để Chuyển hẳn.">↕ Kéo thả Trái ↔ Phải<br/><span>Giữ Shift = Chuyển</span></div>
+            <button class="btn-primary btn-sm bridge-btn" id="dualCopyL2RBtn" title="Sao chép mục đã chọn bên Trái sang bên Phải (không xoá bên Trái)">→ Chép sang phải</button>
+            <button class="btn-warn btn-sm bridge-btn" id="dualMoveL2RBtn" title="Chuyển hẳn bên Trái sang bên Phải (chép xong đưa bản cũ vào Thùng rác)">⇉ Chuyển sang phải</button>
+            <div class="bridge-sep"></div>
+            <button class="btn-primary btn-sm bridge-btn" id="dualCopyR2LBtn" title="Sao chép mục đã chọn bên Phải sang bên Trái">← Chép sang trái</button>
+            <button class="btn-warn btn-sm bridge-btn" id="dualMoveR2LBtn" title="Chuyển hẳn bên Phải sang bên Trái">⇇ Chuyển sang trái</button>
+            <div class="bridge-sep"></div>
+            <select class="select-input bridge-conflict" id="dualConflictSelect" title="Xử lý khi trùng tên bên đích">
+              <option value="skip">Trùng tên: Bỏ qua</option>
+              <option value="rename">Trùng tên: Giữ cả hai</option>
+              <option value="overwrite">Trùng tên: Ghi đè</option>
+            </select>
+            <button class="btn-secondary btn-sm bridge-btn" id="dualViewModeBtn" title="Đổi kiểu hiển thị Danh sách / Lưới ảnh">⊞ Dạng lưới</button>
+            <button class="btn-secondary btn-sm bridge-btn" id="dualSwapBtn" title="Đổi chỗ 2 tài khoản Trái ↔ Phải">⇄ Đổi 2 bên</button>
+          </div>
+
+          <div class="dual-pane" id="dualPaneRight" data-pane="right">
+            <div class="dual-pane-top">
+              <select class="select-input dual-acct-select" id="dualRightAccountSelect"></select>
+              <span class="dual-quota" id="dualRightQuota">—</span>
+            </div>
+            <div class="dual-pane-nav">
+              <button class="btn-mini" id="dualRightHomeBtn" title="My Drive">My Drive</button>
+              <button class="btn-mini" id="dualRightUpBtn" title="Lên 1 cấp">↑</button>
+              <div class="breadcrumbs" id="dualRightCrumbs"></div>
+              <input type="text" id="dualRightSearch" class="text-input dual-search" placeholder="Lọc nhanh..." />
+              <button class="btn-mini" id="dualRightMkdirBtn" title="Tạo thư mục">+📁</button>
+              <button class="btn-mini" id="dualRightUploadBtn" title="Tải file lên khung Phải">↑</button>
+              <button class="btn-mini" id="dualRightRefreshBtn" title="Làm mới">↻</button>
+            </div>
+            <div class="explorer-content view-list dual-list" id="dualRightList"></div>
+          </div>
+        </div>
+      </section>
+
+      <div class="panel-resizer" id="uploadPanelResizer" title="Kéo lên / xuống để chỉnh kích thước Danh sách tải lên">
+        <span class="resizer-grip"></span>
+      </div>
+
+      <section class="card upload-queue-card" id="uploadQueueCard">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2>Danh sách tải lên</h2>
+            <span class="muted-count" id="uploadDoneCountText">· 0 xong</span>
+          </div>
+          <div class="card-header-actions">
+            <button class="btn-secondary btn-sm" id="toggleExpandUploadBtn" title="Mở rộng toàn khung Danh sách tải lên">⤢ Mở rộng</button>
+            <button class="btn-secondary btn-sm" id="clearUploadDoneBtn">Xoá mục đã xong</button>
+          </div>
+        </div>
+        <div id="transferQueueWrap" class="transfer-queue-wrap hidden">
+          <div class="transfer-queue-head">
+            <span>⇄ Chuyển dữ liệu giữa 2 Drive</span>
+            <button class="btn-mini" id="clearTransferDoneBtn">Xoá đã xong</button>
+          </div>
+          <div class="job-list" id="transferJobList"></div>
+        </div>
+        <div class="job-list" id="uploadJobList">
+          <div class="empty-state" id="uploadEmptyState">
+            Chưa có tác vụ tải lên nào. Chọn file hoặc thư mục ở trên để tải lên thư mục Drive đang mở.
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Storage Cleaner Tab -->
+    <div id="tabCleaner" class="tab-panel hidden">
+      <section class="card cleaner-top-card">
+        <div class="cleaner-header">
+          <div>
+            <div class="explorer-cloud-title">🧹 PHÂN TÍCH DUNG LƯỢNG &amp; TÌM FILE TRÙNG LẶP</div>
+            <div class="cleaner-sub" id="cleanerStatusText">
+              Quét trực tiếp trên Google Drive (không tốn băng thông tải về) để tìm file trùng MD5 và file chiếm nhiều dung lượng nhất.
+            </div>
+          </div>
+          <div class="cleaner-header-actions">
+            <button class="btn-secondary btn-sm hidden" id="cleanerCancelBtn">Huỷ quét</button>
+            <button class="btn-secondary btn-sm hidden" id="cleanerFullScanBtn" title="Quét mới lại toàn bộ từ đầu (chạy đa luồng)">↻ Quét lại toàn bộ</button>
+            <button class="btn-primary btn-sm" id="cleanerScanBtn">🔍 Quét dung lượng Drive</button>
+          </div>
+        </div>
+
+        <div class="cleaner-quota-wrap hidden" id="cleanerQuotaWrap">
+          <div class="cleaner-quota-row">
+            <span id="cleanerQuotaLabel">Đã dùng: —</span>
+            <span id="cleanerQuotaDetail">—</span>
+          </div>
+          <div class="cleaner-bar-track">
+            <div class="cleaner-bar-fill" id="cleanerQuotaFill" style="width:0%"></div>
+          </div>
+          <div class="cleaner-stats-grid" id="cleanerStatsGrid"></div>
+        </div>
+      </section>
+
+      <section class="card cleaner-body-card">
+        <div class="cleaner-toolbar">
+          <div class="cleaner-subtabs">
+            <button class="cleaner-subtab active" data-cview="duplicates" id="cTabDup">👯 File trùng lặp (<span id="cDupCount">0</span>)</button>
+            <button class="cleaner-subtab" data-cview="files" id="cTabFiles">📦 File nặng nhất (<span id="cFilesCount">0</span>)</button>
+            <button class="cleaner-subtab" data-cview="folders" id="cTabFolders">📁 Thư mục nặng nhất (<span id="cFoldersCount">0</span>)</button>
+          </div>
+          <div class="cleaner-actions" id="cleanerSelectionBar">
+            <button class="btn-secondary btn-sm" id="cleanerAutoSelectBtn" title="Giữ lại 1 bản gốc cũ nhất, tự tick chọn các bản sao thừa">⚡ Chọn tự động bản thừa</button>
+            <button class="btn-secondary btn-sm" id="cleanerClearSelBtn">Bỏ chọn</button>
+            <button class="btn-danger btn-sm" id="cleanerTrashSelBtn" disabled>🗑 Chuyển vào Thùng rác (0)</button>
+            <button class="btn-secondary btn-sm hidden" id="cleanerEmptyTrashBtn">🔥 Dọn sạch Thùng rác</button>
+          </div>
+        </div>
+
+        <div class="cleaner-list" id="cleanerList">
+          <div class="empty-state">
+            Bấm <b>"🔍 Quét dung lượng Drive"</b> ở trên để thống kê dung lượng từng nhóm file, thư mục nặng nhất và tìm file trùng lặp (theo MD5).
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Logs Card -->
+    <section class="card log-card">
+      <div class="log-header-row">
+        <button class="log-toggle" id="logToggleBtn" aria-expanded="false">
+          <span class="chevron" id="logChevron">›</span>
+          <span>Nhật ký</span>
+          <span class="log-count" id="logCount">0</span>
+        </button>
+        <div class="log-header-actions">
+          <button class="btn-mini" id="exportLogBtn" title="Lưu nhật ký ra file .txt">Lưu file...</button>
+          <button class="btn-mini" id="clearLogBtn" title="Xoá nhật ký đã lưu">Xoá log</button>
+        </div>
+      </div>
+      <div class="log-body hidden" id="logBody">
+        <div class="log-entries" id="logEntries"></div>
+      </div>
+    </section>
+
+    <!-- Footer -->
+    <footer class="footer" id="footerText">
+      DriveFlow v2.7.11 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+    </footer>
+  </div>
+
+  <!-- Preview & Pre-download Check Modal -->
+  <div class="modal-backdrop hidden" id="previewModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="previewTitle">Kiểm tra trước khi tải</h3>
+        <button class="icon-close" id="closePreviewBtn">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="preview-stats-grid hidden" id="previewStatsGrid"></div>
+        <div class="preview-summary" id="previewSummary">Đang quét cấu trúc Google Drive...</div>
+        <div class="preview-tools-row hidden" id="previewToolsRow">
+          <input type="text" id="previewSearchInput" class="text-input preview-search" placeholder="Tìm tên file hoặc thư mục con..." />
+        </div>
+        <div class="ext-chips" id="extChips"></div>
+        <div class="preview-list" id="previewList"></div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;">
+        <span class="preview-dest-hint" id="previewDestHint"></span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn-secondary btn-sm hidden" id="previewDirectBtn">⚡ Tải ngay không chờ quét</button>
+          <button class="btn-secondary btn-sm" id="previewSelectAllBtn">Bỏ chọn / Chọn tất cả</button>
+          <button class="btn-primary btn-sm" id="previewDownloadBtn">⬇️ Bắt đầu tải</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Tuỳ chọn DriveFlow</h3>
+        <button class="icon-close" id="closeSettingsBtn">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-section">
+          <div class="field-label">KẾT NỐI GOOGLE DRIVE (OAUTH 2.0)</div>
+          <p class="modal-desc" id="oauthDesc">
+            Kết nối tài khoản Google Drive để tải file riêng tư, thư mục lớn không giới hạn 50 file và không bị sót file.
+          </p>
+          <div class="modal-btn-row">
+            <button class="btn-primary btn-sm" id="connectOauthBtn">Kết nối Google Drive</button>
+            <button class="btn-secondary btn-sm hidden" id="disconnectOauthBtn">Ngắt kết nối</button>
+            <button class="btn-secondary btn-sm" id="importCredsBtn">Chọn credentials.json...</button>
+            <button class="btn-secondary btn-sm" id="showLoginGuideBtn">Hướng dẫn đăng nhập</button>
+          </div>
+          <div class="cred-hint" id="credStatusHint"></div>
+        </div>
+
+        <div class="modal-section">
+          <div class="field-label">CHẾ ĐỘ TỐC ĐỘ TẢI</div>
+          <select id="speedModeSelect" class="text-input">
+            <option value="auto">Tự động — Tự đo mạng &amp; chừa băng thông cho app khác</option>
+            <option value="standard">Tiêu chuẩn (3 luồng)</option>
+            <option value="fast">Nhanh (6 luồng)</option>
+            <option value="max">Tối đa (12 luồng)</option>
+            <option value="custom">Tuỳ chỉnh chi tiết bên dưới</option>
+          </select>
+        </div>
+
+        <div class="modal-section speed-detail-grid">
+          <div>
+            <div class="field-label">LUỒNG TẢI XUỐNG (1–16)</div>
+            <input type="number" id="customWorkersInput" class="text-input" min="1" max="16" value="6" />
+          </div>
+          <div>
+            <div class="field-label">LUỒNG TẢI LÊN (1–12)</div>
+            <input type="number" id="uploadWorkersInput" class="text-input" min="1" max="12" value="4" />
+          </div>
+          <div>
+            <div class="field-label">GIỚI HẠN (MB/s, 0=MAX)</div>
+            <input type="number" id="maxSpeedInput" class="text-input" min="0" step="1" value="0" />
+          </div>
+        </div>
+
+        <div class="modal-section speed-detail-grid-2">
+          <div>
+            <div class="field-label">CHỪA BĂNG THÔNG (%)</div>
+            <input type="number" id="reservePctInput" class="text-input" min="0" max="60" step="5" value="20" />
+          </div>
+          <div>
+            <div class="field-label">TRÙNG TÊN KHI TẢI LÊN</div>
+            <select id="uploadConflictSelect" class="text-input">
+              <option value="ask">Hỏi chọn (Ghi đè / Bỏ qua / Giữ cả hai) khi trùng tên</option>
+              <option value="skip_same">Tự động bỏ qua nếu giống nhau (MD5)</option>
+              <option value="skip_all">Tự động bỏ qua mọi file trùng tên</option>
+              <option value="overwrite">Tự động ghi đè bản mới</option>
+              <option value="keep_both">Tự động giữ cả hai (tạo file mới)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="field-label">XỬ LÝ FILE TRÙNG TÊN / ĐỒNG BỘ</div>
+          <select id="duplicateModeSelect" class="text-input">
+            <option value="rename">Lưu thêm hậu tố "... (1)" (Không sót file trùng tên)</option>
+            <option value="smart_sync">Smart Sync — Bỏ qua nếu file đã tải đủ (chỉ tải file mới)</option>
+            <option value="skip">Bỏ qua file đã tồn tại</option>
+            <option value="overwrite">Ghi đè file cũ</option>
+          </select>
+        </div>
+
+        <div class="modal-section">
+          <div class="field-label">GOOGLE API KEY (TUỲ CHỌN CHO LINK CÔNG KHAI)</div>
+          <input type="password" id="apiKeyInput" class="text-input" placeholder="Dán Google Drive API Key (không bắt buộc)..." />
+        </div>
+
+        <div class="modal-section checkbox-col">
+          <label class="checkbox-label">
+            <input type="checkbox" id="autostartCheck" checked />
+            <span>Khởi động ẩn cùng hệ thống (chạy ngầm dưới khay hệ thống)</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="autoResumeCheck" checked />
+            <span>Tự động tiếp tục tải xuống / tải lên các mục đang dở khi mở lại app</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="minimizeTrayCheck" checked />
+            <span>Thu nhỏ xuống System Tray khi bấm nút đóng (X)</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="exportDocsCheck" checked />
+            <span>Tự động xuất Google Docs / Sheets / Slides sang .docx / .xlsx / .pptx</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="verifyMd5Check" checked />
+            <span>Kiểm tra toàn vẹn MD5 sau khi tải xong</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="notifyDoneCheck" checked />
+            <span>Hiện thông báo hệ thống khi tải hoàn tất</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button class="btn-secondary btn-sm" id="checkUpdateBtn">↻ Kiểm tra cập nhật</button>
+        <button class="btn-primary" id="saveSettingsBtn">Lưu cài đặt</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Login Guide Modal -->
+  <div class="modal-backdrop hidden" id="loginGuideModal">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <h3>Hướng dẫn đăng nhập Google Drive (3 bước)</h3>
+        <button class="icon-close" id="closeGuideBtn">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Khi hiện thông báo "Google chưa xác minh ứng dụng này", bạn làm theo 3 bước bên dưới (chỉ cần 1 lần đầu):
+        </p>
+        <img id="loginGuideImg" class="guide-img" alt="Hướng dẫn đăng nhập Google Drive 3 bước" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Context Menu -->
+  <div class="exp-context-menu hidden" id="expContextMenu"></div>
+
+  <!-- Upload Conflict Prompt Modal -->
+  <div class="modal-backdrop hidden" id="uploadConflictModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>⚠️ Phát hiện file trùng tên khi tải lên</h3>
+        <button class="icon-close" id="closeUpConflictBtn">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc" id="upConflictSummary">
+          Một số file trùng tên đã tồn tại trên Google Drive. Vui lòng chọn cách xử lý:
+        </p>
+        <div class="up-conflict-list" id="upConflictList"></div>
+        <label class="checkbox-label" style="margin-top:4px;">
+          <input type="checkbox" id="upConflictRememberCheck" />
+          <span>Ghi nhớ lựa chọn này cho các lần tải lên sau (đổi lại trong Tuỳ chọn)</span>
+        </label>
+      </div>
+      <div class="modal-footer up-conflict-footer">
+        <button class="btn-secondary" id="upConflictCancelBtn">Huỷ</button>
+        <div class="up-conflict-choices">
+          <button class="btn-secondary" id="upConflictSkipBtn" title="Giữ file cũ trên Drive, không tải lên các file trùng">⏭ Bỏ qua</button>
+          <button class="btn-secondary" id="upConflictKeepBtn" title="Tải lên thành file mới nằm cạnh file cũ">📄 Giữ cả hai</button>
+          <button class="btn-warn" id="upConflictOverwriteBtn" title="Thay nội dung file cũ trên Drive (giữ nguyên link share)">↻ Ghi đè</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explorer Create Folder / Rename Modal -->
+  <div class="modal-backdrop hidden" id="expNameModal">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h3 id="expNameTitle">Tạo thư mục mới</h3>
+        <button class="icon-close" id="closeExpNameBtn">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="expNameInput" id="expNameLabel">Tên mục:</label>
+        <input type="text" id="expNameInput" class="text-input" autocomplete="off" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="expNameCancelBtn">Huỷ</button>
+        <button class="btn-primary" id="expNameConfirmBtn">Xác nhận</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Studio Lightbox Image Viewer Modal -->
+  <div class="modal-backdrop hidden" id="lightboxModal">
+    <div class="modal modal-studio">
+      <div class="modal-header studio-lb-header">
+        <div class="studio-lb-title-wrap">
+          <h3 id="lightboxTitle">Xem trước ảnh</h3>
+          <span class="studio-lb-meta" id="lightboxMeta"></span>
+        </div>
+        <div class="studio-lb-tools">
+          <button class="btn-mini" id="lbZoomOutBtn" title="Thu nhỏ (-)">−</button>
+          <span class="studio-lb-zoom" id="lightboxZoomText">100%</span>
+          <button class="btn-mini" id="lbZoomInBtn" title="Phóng to (+)">+</button>
+          <button class="btn-mini" id="lbZoomResetBtn" title="Vừa khung (0)">1:1</button>
+          <span class="studio-lb-sep"></span>
+          <button class="btn-mini" id="lbDownloadBtn" title="Tải ảnh này về máy">↓ Tải về</button>
+          <button class="btn-mini" id="lbShareBtn" title="Lấy link share">🔗 Share</button>
+          <button class="btn-mini" id="lbRenameBtn" title="Đổi tên (F2)">✎ Đổi tên</button>
+          <button class="btn-mini btn-mini-danger" id="lbTrashBtn" title="Xoá vào thùng rác (Del)">🗑 Xoá</button>
+          <button class="icon-close" id="closeLightboxBtn" title="Đóng (Esc / Space)">×</button>
+        </div>
+      </div>
+      <div class="modal-body studio-lb-stage">
+        <button class="studio-nav-btn prev" id="lbPrevBtn" title="Ảnh trước (←)">‹</button>
+        <div class="studio-lb-viewport" id="lightboxViewport">
+          <img id="lightboxImg" class="lightbox-img" referrerpolicy="no-referrer" alt="Thumbnail" draggable="false" />
+        </div>
+        <button class="studio-nav-btn next" id="lbNextBtn" title="Ảnh kế tiếp (→)">›</button>
+      </div>
+      <div class="studio-lb-footer">
+        ← / → Chuyển ảnh · Cuộn chuột hoặc +/- để Zoom · Kéo chuột soi chi tiết · Del Xoá · Esc / Space Đóng
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

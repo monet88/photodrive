@@ -1,0 +1,1095 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DriveFlow — Tải & Quản lý Google Drive tốc độ cao (Windows & macOS)</title>
+  <meta name="description" content="Ứng dụng tải xuống và quản lý Google Drive tốc độ cao cho Windows và macOS. Không chia ZIP, không sót file, Explorer 2 khung." />
+  <link rel="icon" type="image/png" href="assets/icon.png" />
+  <style>
+    :root {
+      --bg-top: #0e1024;
+      --bg-bottom: #070811;
+      --card: rgba(20, 23, 38, 0.78);
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f4f6fb;
+      --muted: #939bb3;
+      --grad: linear-gradient(135deg, #6366f1 0%, #38bdf8 100%);
+      --green: #34d399;
+      --sky: #7dd3fc;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background:
+        radial-gradient(circle at 18% 0%, rgba(99, 102, 241, 0.24) 0%, transparent 42%),
+        radial-gradient(circle at 85% 15%, rgba(56, 189, 248, 0.16) 0%, transparent 38%),
+        linear-gradient(180deg, var(--bg-top) 0%, var(--bg-bottom) 100%);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.6;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 28px 22px 64px;
+    }
+
+    /* Top Nav */
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 54px;
+    }
+
+    .nav-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 800;
+      font-size: 20px;
+      letter-spacing: -0.02em;
+    }
+
+    .nav-brand img {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      box-shadow: 0 6px 20px rgba(99, 102, 241, 0.4);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 18px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .nav-links a:hover { color: #fff; }
+
+    .nav-support {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 13px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #e0f2fe !important;
+      font-weight: 600;
+      font-size: 13px;
+      transition: background 0.15s, border-color 0.15s, transform 0.15s;
+    }
+
+    .nav-support:hover {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: rgba(125, 211, 252, 0.65);
+      transform: translateY(-1px);
+    }
+
+    /* Hero */
+    .hero {
+      text-align: center;
+      max-width: 780px;
+      margin: 0 auto 42px;
+    }
+
+    .hero-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(99, 102, 241, 0.14);
+      border: 1px solid rgba(125, 211, 252, 0.28);
+      color: #c7d2fe;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 20px;
+    }
+
+    .hero-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px rgba(52, 211, 153, 0.7);
+    }
+
+    .hero h1 {
+      font-size: clamp(32px, 5vw, 52px);
+      font-weight: 800;
+      line-height: 1.15;
+      letter-spacing: -0.03em;
+      margin-bottom: 16px;
+    }
+
+    .hero h1 span {
+      background: var(--grad);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero p {
+      font-size: 16.5px;
+      color: var(--muted);
+      margin-bottom: 28px;
+    }
+
+    .hero-cta-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 26px;
+      border-radius: 13px;
+      background: var(--grad);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 700;
+      box-shadow: 0 10px 28px rgba(99, 102, 241, 0.42);
+      transition: transform 0.15s, opacity 0.15s;
+    }
+
+    .btn-primary:hover { transform: translateY(-1px); opacity: 0.95; }
+
+    .btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 22px;
+      border-radius: 13px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 14.5px;
+      font-weight: 600;
+      transition: background 0.15s;
+    }
+
+    .btn-ghost:hover { background: rgba(255, 255, 255, 0.1); }
+
+    /* Stats Strip */
+    .stats-strip {
+      display: inline-flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 24px;
+      padding: 12px 24px;
+      border-radius: 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+    }
+
+    .stat-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-width: 110px;
+    }
+
+    .stat-value {
+      font-size: 22px;
+      font-weight: 800;
+      color: #fff;
+      line-height: 1.2;
+    }
+
+    .stat-value.accent { color: var(--green); }
+    .stat-label { font-size: 12px; color: var(--muted); }
+
+    /* Section Headings */
+    .section {
+      margin-top: 56px;
+    }
+
+    .section-title {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+      text-align: center;
+    }
+
+    .section-sub {
+      font-size: 14.5px;
+      color: var(--muted);
+      text-align: center;
+      margin-bottom: 24px;
+    }
+
+    /* Download Cards */
+    .dl-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+      align-items: start;
+    }
+
+    .dl-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: relative;
+      transition: border-color 0.2s, transform 0.15s;
+    }
+
+    .dl-card:hover {
+      border-color: rgba(125, 211, 252, 0.42);
+      transform: translateY(-2px);
+    }
+
+    .dl-card.recommended {
+      border-color: rgba(99, 102, 241, 0.65);
+      box-shadow: 0 12px 34px rgba(99, 102, 241, 0.2);
+    }
+
+    .rec-tag {
+      position: absolute;
+      top: -12px;
+      right: 16px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: #1a1f3d;
+      color: #c7d2fe;
+      border: 1px solid rgba(125, 211, 252, 0.5);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+      white-space: nowrap;
+    }
+
+    .dl-os {
+      font-size: 17px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .dl-file {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      color: var(--sky);
+    }
+
+    .dl-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .dl-btn {
+      margin-top: 4px;
+      text-align: center;
+      padding: 11px 16px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--border);
+      font-weight: 700;
+      font-size: 14px;
+      transition: background 0.15s;
+    }
+
+    .dl-card.recommended .dl-btn {
+      background: var(--grad);
+      border: none;
+      color: #fff;
+    }
+
+    .dl-portable-box {
+      margin-top: 2px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(56, 189, 248, 0.06);
+      border: 1px dashed rgba(125, 211, 252, 0.3);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .dl-portable-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .dl-portable-meta .dl-file {
+      font-size: 12px;
+    }
+
+    .dl-btn-secondary {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-align: center;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.13);
+      border: 1px solid rgba(125, 211, 252, 0.38);
+      color: #e0f2fe;
+      font-weight: 700;
+      font-size: 13px;
+      transition: background 0.15s, border-color 0.15s, transform 0.15s;
+    }
+
+    .dl-btn-secondary:hover {
+      background: rgba(56, 189, 248, 0.24);
+      border-color: rgba(125, 211, 252, 0.68);
+      transform: translateY(-1px);
+    }
+
+    .dl-btn:hover { background: rgba(255, 255, 255, 0.14); }
+    .dl-card.recommended .dl-btn:hover { opacity: 0.94; }
+
+    /* Features */
+    .feat-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+    }
+
+    .feat-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+    }
+
+    .feat-icon {
+      font-size: 24px;
+      margin-bottom: 10px;
+    }
+
+    .feat-card h3 {
+      font-size: 15.5px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    .feat-card p {
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    /* Guide */
+    .guide-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px;
+    }
+
+    .steps-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .step-pill {
+      background: rgba(11, 13, 24, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 13.5px;
+    }
+
+    .step-pill strong { color: var(--sky); }
+
+    .guide-img {
+      width: 100%;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      cursor: zoom-in;
+    }
+
+    .mac-note {
+      margin-top: 14px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      font-size: 13px;
+      color: #cfe9ff;
+    }
+
+    .mac-note code {
+      background: rgba(0, 0, 0, 0.35);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 12px;
+    }
+
+    .usage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .usage-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+    }
+
+    .usage-card h3 {
+      font-size: 15.5px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: #fff;
+    }
+
+    .usage-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .usage-list li {
+      padding-left: 14px;
+      position: relative;
+    }
+
+    .usage-list li::before {
+      content: "•";
+      position: absolute;
+      left: 0;
+      color: var(--sky);
+      font-weight: 700;
+    }
+
+    .usage-list strong { color: #e2e8f0; }
+
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: #e2e8f0;
+    }
+
+    .guide-sub-heading {
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 12px;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Support Card */
+    .support-banner {
+      margin-top: 24px;
+      background: linear-gradient(135deg, rgba(59, 130, 246, 0.14), rgba(99, 102, 241, 0.16));
+      border: 1px solid rgba(125, 211, 252, 0.32);
+      border-radius: 18px;
+      padding: 22px 26px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .support-info h3 {
+      font-size: 17px;
+      font-weight: 700;
+      color: #fff;
+      margin-bottom: 4px;
+    }
+
+    .support-info p {
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .btn-fb {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 12px 22px;
+      border-radius: 12px;
+      background: #1877f2;
+      color: #fff;
+      font-size: 14.5px;
+      font-weight: 700;
+      box-shadow: 0 8px 22px rgba(24, 119, 242, 0.35);
+      transition: transform 0.15s, background 0.15s;
+      white-space: nowrap;
+    }
+
+    .btn-fb:hover {
+      background: #166fe5;
+      transform: translateY(-1px);
+    }
+
+    /* Shopee Sponsor Banner */
+    .shopee-banner {
+      margin-top: 22px;
+      background: linear-gradient(135deg, rgba(238, 77, 45, 0.14), rgba(249, 115, 22, 0.12));
+      border: 1px solid rgba(251, 146, 60, 0.35);
+      border-radius: 18px;
+      padding: 20px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .shopee-info {
+      flex: 1 1 460px;
+    }
+
+    .shopee-info h3 {
+      font-size: 16.5px;
+      font-weight: 700;
+      color: #fff;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .shopee-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: rgba(238, 77, 45, 0.22);
+      border: 1px solid rgba(251, 146, 60, 0.45);
+      color: #fed7aa;
+    }
+
+    .shopee-info p {
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .btn-shopee {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #ee4d2d 0%, #f97316 100%);
+      color: #fff;
+      font-size: 14.5px;
+      font-weight: 700;
+      box-shadow: 0 8px 22px rgba(238, 77, 45, 0.34);
+      transition: transform 0.15s, opacity 0.15s;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .btn-shopee:hover {
+      opacity: 0.94;
+      transform: translateY(-1px);
+    }
+
+    .hero p.dl-sponsor-note {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: -12px;
+      margin-bottom: 22px;
+    }
+
+    /* Footer */
+    .footer {
+      margin-top: 56px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      padding-top: 24px;
+    }
+
+    /* Zoom modal */
+    .zoom-modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 6, 12, 0.88);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 100;
+      cursor: zoom-out;
+    }
+    .zoom-modal.open { display: flex; }
+    .zoom-modal img { max-width: 96vw; max-height: 92vh; border-radius: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <nav class="nav">
+      <div class="nav-brand">
+        <img src="assets/icon.png" alt="DriveFlow" />
+        <span>DriveFlow</span>
+      </div>
+      <div class="nav-links">
+        <a href="#download">Tải về</a>
+        <a href="#features">Tính năng</a>
+        <a href="#guide">Hướng dẫn</a>
+        <a href="https://github.com/hoangdiep99/DriveFlow/releases" target="_blank" rel="noopener">Phiên bản</a>
+        <a class="nav-support" href="https://www.facebook.com/HoangdiepLN" target="_blank" rel="noopener noreferrer">💬 Liên hệ hỗ trợ</a>
+      </div>
+    </nav>
+
+    <header class="hero">
+      <div class="hero-pill">
+        <span class="hero-dot"></span>
+        <span id="versionPill">Phiên bản mới nhất v2.7.11 · Miễn phí 100%</span>
+      </div>
+      <h1>Tải &amp; Quản lý Google Drive <span>siêu tốc, không sót file</span></h1>
+      <p>
+        Tải nguyên cấu trúc thư mục không bị nén chia ZIP, quản lý đa tài khoản Gmail với Explorer 2 khung kéo thả,
+        chuyển dữ liệu trực tiếp giữa 2 Drive trên server Google và trình xem ảnh Studio tích hợp sẵn.
+      </p>
+
+      <div class="hero-cta-row">
+        <a class="btn-primary" id="primaryDlBtn" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-Setup.exe">
+          ⬇️ <span id="primaryDlText">Tải bộ cài DriveFlow cho Windows</span>
+        </a>
+        <a class="btn-ghost" href="#download">Xem tất cả bản cài Win &amp; Mac</a>
+      </div>
+      <p class="dl-sponsor-note">💡 DriveFlow miễn phí 100% — khi bấm tải có thể mở kèm trang đối tác Shopee để duy trì dự án.</p>
+
+      <div class="stats-strip">
+        <div class="stat-item">
+          <div class="stat-value accent" id="totalDownloads">—</div>
+          <div class="stat-label">Tổng lượt tải</div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-value" id="latestVersion">v2.7.11</div>
+          <div class="stat-label">Phiên bản hiện tại</div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-value">Win &amp; Mac</div>
+          <div class="stat-label">Hỗ trợ đa nền tảng</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Download Section -->
+    <section class="section" id="download">
+      <h2 class="section-title">Chọn bản cài đặt phù hợp với máy của bạn</h2>
+      <p class="section-sub">Chạy hoàn toàn trên máy cá nhân · Tải tốc độ cao qua Cloudflare CDN (APAC)</p>
+
+      <div class="dl-grid">
+        <div class="dl-card" id="cardWin">
+          <div class="dl-os">🪟 Windows 10 / 11 (64-bit)</div>
+          <div class="dl-file">DriveFlow-Setup.exe</div>
+          <div class="dl-meta">
+            <span id="sizeWin">~26.6 MB · Tự cập nhật 1 chạm</span>
+            <span id="dlWin">Lượt tải: —</span>
+          </div>
+          <a class="dl-btn" id="linkWin" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-Setup.exe">
+            ⬇️ Tải bộ cài Windows
+          </a>
+          <div class="dl-portable-box">
+            <div class="dl-portable-meta">
+              <span class="dl-file">DriveFlow.exe</span>
+              <span id="sizeWinPortable">41.8 MB · Không cần cài</span>
+            </div>
+            <a class="dl-btn-secondary" id="linkWinPortable" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow.exe">
+              ⚡ Tải bản chạy ngay (không cần cài)
+            </a>
+          </div>
+        </div>
+
+        <div class="dl-card" id="cardMacArm">
+          <div class="dl-os">🍎 macOS Apple Silicon (M1–M4)</div>
+          <div class="dl-file">DriveFlow-macOS-arm64.dmg</div>
+          <div class="dl-meta">
+            <span id="sizeMacArm">~52.9 MB</span>
+            <span id="dlMacArm">Lượt tải: —</span>
+          </div>
+          <a class="dl-btn" id="linkMacArm" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-macOS-arm64.dmg">
+            ⬇️ Tải cho Mac M1 / M2 / M3 / M4
+          </a>
+        </div>
+
+        <div class="dl-card" id="cardMacIntel">
+          <div class="dl-os">💻 macOS Intel (x86_64)</div>
+          <div class="dl-file">DriveFlow-macOS-x86_64.dmg</div>
+          <div class="dl-meta">
+            <span id="sizeMacIntel">~51.7 MB</span>
+            <span id="dlMacIntel">Lượt tải: —</span>
+          </div>
+          <a class="dl-btn" id="linkMacIntel" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-macOS-x86_64.dmg">
+            ⬇️ Tải cho Mac Intel
+          </a>
+        </div>
+      </div>
+
+      <div class="shopee-banner">
+        <div class="shopee-info">
+          <h3>
+            🛒 Ủng hộ DriveFlow miễn phí · Phụ kiện PC giá tốt trên Shopee
+            <span class="shopee-badge">Đối tác Shopee</span>
+          </h3>
+          <p>
+            Săn deal SSD, USB, Hub Type-C &amp; phụ kiện máy tính chính hãng — mỗi lượt mở và mua sắm qua link giúp DriveFlow duy trì máy chủ hoàn toàn miễn phí.
+          </p>
+        </div>
+        <a class="btn-shopee" id="shopeeBannerBtn" href="https://s.shopee.vn/907CUfetCw" target="_blank" rel="noopener noreferrer">
+          🔥 Xem deal PC trên Shopee
+        </a>
+      </div>
+    </section>
+
+    <!-- Features Section -->
+    <section class="section" id="features">
+      <h2 class="section-title">Tại sao nên dùng DriveFlow?</h2>
+      <p class="section-sub">Giải quyết triệt để mọi giới hạn khó chịu khi tải, tìm kiếm &amp; quản lý Google Drive trên trình duyệt web</p>
+
+      <div class="feat-grid">
+        <div class="feat-card">
+          <div class="feat-icon">📁</div>
+          <h3>Không chia ZIP, giữ nguyên thư mục</h3>
+          <p>Duyệt đệ quy mọi thư mục con và tải trực tiếp từng file, không bị Drive web nén tách thành nhiều file .zip 2 GB.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">✅</div>
+          <h3>Không sót file &amp; Kiểm tra MD5</h3>
+          <p>Tự đánh số file trùng tên "... (1)", kiểm tra kích thước &amp; MD5, tự động nối tiếp (Resume .part) khi tạm dừng hoặc rớt mạng.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">🔎</div>
+          <h3>Kiểm tra trước khi tải &amp; Mở từng file</h3>
+          <p>Xem trước số lượng file, dung lượng theo từng đuôi (.NEF, .MP4...) trước khi tải và mở rộng hàng đợi để xem, mở từng file tải xong.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">⚡</div>
+          <h3>Tối ưu băng thông &amp; Huỷ tức thì</h3>
+          <p>Tự đo mạng và chừa sẵn 20% băng thông cho ứng dụng khác không bị lag, huỷ tức thì không để lại file rác.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">🗂️</div>
+          <h3>Explorer trực quan &amp; Tìm kiếm tức thì</h3>
+          <p>Quản lý Drive chuẩn Windows 11 với chế độ xem ảnh RAW/JPG, nhận diện thư mục đang chia sẻ (👥), tự lập chỉ mục tìm hàng trăm nghìn file không dấu.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">⬆️</div>
+          <h3>Kéo thả, Ctrl+V &amp; Nối tiếp khi tắt máy</h3>
+          <p>Kéo thả hoặc dán file/thư mục để tải lên 32–64 MiB/chunk, cập nhật hiển thị tức thì và tự lưu hàng đợi để Tiếp tục sau khi mở lại máy.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">🧹</div>
+          <h3>Quét đa luồng &amp; Đồng bộ thay đổi</h3>
+          <p>Quét dung lượng đa luồng siêu tốc 100.000+ file, chỉ đồng bộ thay đổi ở các lần sau, tìm chuẩn file trùng MD5 và dọn Thùng rác 1 chạm.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">📍</div>
+          <h3>Nhảy thẳng tới thư mục &amp; Lấy link</h3>
+          <p>Chuột phải bất kỳ kết quả tìm kiếm nào để mở ngay thư mục chứa file đó, hoặc bật chia sẻ &amp; copy link trong 1 chạm.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">🌙</div>
+          <h3>Chạy nền, Hẹn giờ &amp; Tự dọn bộ cài</h3>
+          <p>Thu nhỏ xuống System Tray / Dock, tự làm mới token chạy qua đêm, hẹn giờ Sleep / Tắt máy và tự động xoá bộ cài bản cũ sau khi cập nhật.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">👥</div>
+          <h3>Đa tài khoản &amp; 2 Khung song song</h3>
+          <p>Đăng nhập nhiều tài khoản Google Drive cùng lúc, chuyển đổi nhanh 1 chạm hoặc bật chế độ 2 Khung song song Trái ↔ Phải xem dung lượng trống trực tiếp.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">⚡</div>
+          <h3>Chuyển 2 Drive siêu tốc &amp; Kéo thả</h3>
+          <p>Kéo thả file/thư mục từ khung này qua khung kia (thả thẳng vào thư mục con, giữ Shift để Chuyển hẳn) — copy thẳng trên server Google 150–300+ MB/s.</p>
+        </div>
+        <div class="feat-card">
+          <div class="feat-icon">🖼️</div>
+          <h3>Xem ảnh Studio &amp; Ưu tiên tức thời</h3>
+          <p>Lightbox hỗ trợ Zoom/Xoay/Kéo ảnh &amp; phím ←/→ cho nhiếp ảnh; ưu tiên job Lên đầu và chỉnh số luồng chạy áp dụng tức thì không cần dừng tải.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Usage & Login Guide -->
+    <section class="section" id="guide">
+      <h2 class="section-title">Hướng dẫn cài đặt &amp; sử dụng nhanh</h2>
+      <p class="section-sub">Chỉ mất 1 phút làm quen — đăng nhập Google Drive 1 lần duy nhất, các lần sau tự động kết nối</p>
+
+      <div class="usage-grid">
+        <div class="usage-card">
+          <h3>1️⃣ Cài đặt &amp; Khởi động</h3>
+          <ul class="usage-list">
+            <li><strong>Windows:</strong> Chạy <code>DriveFlow-Setup.exe</code> → <strong>Next → Install</strong> (hoặc mở thẳng file Portable <code>DriveFlow.exe</code> nếu muốn chạy ngay không cần cài đặt).</li>
+            <li><strong>macOS:</strong> Mở file <code>.dmg</code> đúng chip (M1–M4 chọn <code>arm64</code>, máy cũ chọn <code>x86_64</code>) rồi kéo <strong>DriveFlow</strong> vào <strong>Applications</strong>.</li>
+            <li><strong>Cập nhật 1 chạm (Win):</strong> Khi có bản mới, bấm <strong>⚡ Cập nhật ngay</strong> trên thanh thông báo — app tự tải, đóng bản cũ, cài đặt và mở lại.</li>
+          </ul>
+        </div>
+
+        <div class="usage-card">
+          <h3>2️⃣ Tải xuống từ Google Drive</h3>
+          <ul class="usage-list">
+            <li>Chọn thư mục lưu ở mục <strong>Lưu vào</strong> (tự nhớ các thư mục gần đây) và bấm <strong>Mở thư mục</strong> bất cứ lúc nào.</li>
+            <li>Dán 1 hoặc nhiều link Drive (hoặc bật <strong>Bắt Clipboard</strong>) → bấm <strong>🔍 Kiểm tra</strong> để xem dung lượng từng đuôi file rồi chọn lọc tải về.</li>
+            <li>Bấm trực tiếp vào thẻ tác vụ đang tải để mở ngăn <strong>Danh sách file</strong>, tìm nhanh hoặc bấm <strong>Mở</strong> từng file ngay khi tải xong.</li>
+            <li>File lớn (≥ 32 MB) tự tải đa luồng 4–8 kết nối; hỗ trợ <strong>Tạm dừng / Tiếp tục</strong>, kiểm tra MD5 và hẹn giờ <strong>Ngủ / Tắt máy</strong> qua đêm.</li>
+          </ul>
+        </div>
+
+        <div class="usage-card">
+          <h3>3️⃣ Đa tài khoản, Kéo thả &amp; Chuyển 2 Drive</h3>
+          <ul class="usage-list">
+            <li><strong>Nhiều tài khoản &amp; 2 Khung song song:</strong> Thêm nhiều Gmail ở nút tài khoản góc trên phải, sau đó bấm <strong>⇄ 2 Khung song song</strong> để mở 2 Drive cạnh nhau.</li>
+            <li><strong>Ném thả &amp; Chuyển siêu tốc:</strong> Kéo thả file/thư mục từ khung Trái sang khung Phải (thả vào đúng thư mục con; giữ <span class="kbd">Shift</span> để Chuyển hẳn) — chạy thẳng trên server Google không tốn băng thông máy.</li>
+            <li><strong>Tìm kiếm &amp; Tải lên tức thì:</strong> Gõ tên không dấu để tìm toàn Drive; kéo thả, nhấn <span class="kbd">Ctrl+C</span>/<span class="kbd">Ctrl+V</span> từ Windows để tải lên và tự hiện ngay trong Explorer.</li>
+          </ul>
+        </div>
+
+        <div class="usage-card">
+          <h3>4️⃣ Xem ảnh Studio, Phím tắt &amp; Điều phối luồng</h3>
+          <ul class="usage-list">
+            <li><strong>Trình xem ảnh Studio:</strong> Bấm đúp ảnh trong Explorer để mở Lightbox, cuộn chuột để Zoom, kéo giữ để di chuyển ảnh, bấm <span class="kbd">←</span>/<span class="kbd">→</span> duyệt nhanh.</li>
+            <li><strong>Phím tắt &amp; Ưu tiên hàng đợi:</strong> <span class="kbd">Ctrl/⌘+C</span>/<span class="kbd">X</span>/<span class="kbd">V</span> · <span class="kbd">F2</span> Đổi tên · <span class="kbd">Del</span> Xoá · <span class="kbd">F5</span> Làm mới; bấm <strong>↑ Lên đầu</strong> để ưu tiên job gấp và chỉnh luồng trong <strong>Tuỳ chọn</strong> áp dụng ngay lập tức.</li>
+            <li><strong>Chạy ẩn &amp; Hẹn giờ:</strong> Bấm dấu <strong>X</strong> để thu gọn xuống System Tray; hẹn giờ Sleep/Tắt máy khi xong và tự dọn sạch bộ cài cũ sau mỗi lần cập nhật.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="guide-box">
+        <div class="guide-sub-heading">🔐 Hướng dẫn đăng nhập Google Drive lần đầu (3 bước)</div>
+        <div class="steps-row">
+          <div class="step-pill"><strong>Bước 1:</strong> Bấm <b>Kết nối Google Drive</b>, khi hiện cảnh báo Google chưa xác minh thì bấm <b>Nâng cao</b>.</div>
+          <div class="step-pill"><strong>Bước 2:</strong> Bấm <b>Đi tới DriveMaster Pro (không an toàn)</b>.</div>
+          <div class="step-pill"><strong>Bước 3:</strong> Bấm <b>Tiếp tục</b> để hoàn tất cấp quyền Google Drive (chỉ cần làm 1 lần).</div>
+        </div>
+        <img src="assets/huong_dan_dang_nhap.png" alt="Hướng dẫn đăng nhập 3 bước" class="guide-img" id="guideImg" />
+        <div class="mac-note">
+          <strong>Lưu ý cho người dùng macOS:</strong> Kéo <code>DriveFlow.app</code> từ file <code>.dmg</code> vào thư mục <b>Applications</b>. Nếu lần đầu mở macOS báo nhà phát triển chưa xác minh, bấm chuột phải vào app → chọn <b>Open</b> (hoặc chạy <code>xattr -cr /Applications/DriveFlow.app</code> trong Terminal).
+        </div>
+      </div>
+
+      <div class="support-banner" id="support">
+        <div class="support-info">
+          <h3>💬 Cần hỗ trợ cài đặt, góp ý hoặc báo lỗi?</h3>
+          <p>Nhắn trực tiếp qua Facebook của tác giả để được hỗ trợ nhanh nhất trong quá trình sử dụng DriveFlow.</p>
+        </div>
+        <a class="btn-fb" href="https://www.facebook.com/HoangdiepLN" target="_blank" rel="noopener noreferrer">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M22.675 0h-21.35C.597 0 0 .597 0 1.326v21.348C0 23.403.597 24 1.326 24h11.495v-9.294H9.691v-3.622h3.13V8.413c0-3.1 1.893-4.788 4.659-4.788 1.325 0 2.463.099 2.795.143v3.24l-1.918.001c-1.504 0-1.795.715-1.795 1.763v2.313h3.587l-.467 3.622h-3.12V24h6.116C23.403 24 24 23.403 24 22.674V1.326C24 .597 23.403 0 22.675 0z"/>
+          </svg>
+          <span>Liên hệ hỗ trợ (Facebook)</span>
+        </a>
+      </div>
+    </section>
+
+    <footer class="footer">
+      DriveFlow · Chạy hoàn toàn trên máy của bạn ·
+      <a href="https://github.com/hoangdiep99/DriveFlow/releases" target="_blank" rel="noopener" style="color: var(--sky);">Xem tất cả bản phát hành</a> ·
+      <a href="https://www.facebook.com/HoangdiepLN" target="_blank" rel="noopener noreferrer" style="color: var(--sky);">Liên hệ hỗ trợ (Facebook)</a>
+    </footer>
+  </div>
+
+  <div class="zoom-modal" id="zoomModal">
+    <img src="assets/huong_dan_dang_nhap.png" alt="Phóng to hướng dẫn" />
+  </div>
+
+  <script>
+    // Auto-detect OS to highlight recommended download
+    const ua = navigator.userAgent || "";
+    const isMac = /Mac/i.test(ua);
+    const primaryBtn = document.getElementById("primaryDlBtn");
+    const primaryText = document.getElementById("primaryDlText");
+
+    function markRecommended(cardId) {
+      const el = document.getElementById(cardId);
+      if (!el) return;
+      el.classList.add("recommended");
+      const tag = document.createElement("span");
+      tag.className = "rec-tag";
+      tag.textContent = "Khuyên dùng cho máy bạn";
+      el.appendChild(tag);
+    }
+
+    const R2_BASE = "https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev";
+    const COUNTER_BASE = "https://driveflow-counter.diephoang1295-801.workers.dev";
+
+    if (isMac) {
+      markRecommended("cardMacArm");
+      primaryBtn.href = `${COUNTER_BASE}/dl/DriveFlow-macOS-arm64.dmg`;
+      primaryText.textContent = "Tải DriveFlow cho macOS (M1–M4)";
+    } else {
+      markRecommended("cardWin");
+      primaryBtn.href = `${COUNTER_BASE}/dl/DriveFlow-Setup.exe`;
+      primaryText.textContent = "Tải bộ cài DriveFlow cho Windows";
+    }
+
+    // Lightbox zoom for guide image
+    const zoomModal = document.getElementById("zoomModal");
+    document.getElementById("guideImg").addEventListener("click", () => zoomModal.classList.add("open"));
+    zoomModal.addEventListener("click", () => zoomModal.classList.remove("open"));
+
+    // Live fetch download counts from Worker & release metadata from R2/GitHub
+    async function refreshDownloadCounts() {
+      try {
+        const res = await fetch(`${COUNTER_BASE}/stats`, { cache: "no-store" });
+        if (!res.ok) return;
+        const stats = await res.json();
+        document.getElementById("totalDownloads").textContent = (stats.total || 0).toLocaleString("vi-VN");
+        document.getElementById("dlWin").textContent = `Lượt tải: ${(stats.win || 0).toLocaleString("vi-VN")}`;
+        document.getElementById("dlMacArm").textContent = `Lượt tải: ${(stats.mac_arm || 0).toLocaleString("vi-VN")}`;
+        document.getElementById("dlMacIntel").textContent = `Lượt tải: ${(stats.mac_intel || 0).toLocaleString("vi-VN")}`;
+      } catch (_) {}
+    }
+
+    async function loadReleaseStats() {
+      try {
+        const [, meta] = await Promise.all([
+          refreshDownloadCounts(),
+          (async () => {
+            try {
+              const r2Res = await fetch(`${R2_BASE}/latest/version.json`, { cache: "no-store" });
+              if (r2Res.ok) {
+                const d = await r2Res.json();
+                if (d && d.tag && Array.isArray(d.assets) && d.assets.length) {
+                  return { tag: d.tag, assets: d.assets };
+                }
+              }
+            } catch (_) {}
+            const ghRes = await fetch("https://api.github.com/repos/hoangdiep99/DriveFlow/releases?per_page=1");
+            if (!ghRes.ok) return null;
+            const releases = await ghRes.json();
+            if (!Array.isArray(releases) || !releases.length) return null;
+            return { tag: releases[0].tag_name, assets: releases[0].assets || [] };
+          })(),
+        ]);
+
+        if (!meta) return;
+        const tag = meta.tag || "v2.6.6";
+        document.getElementById("latestVersion").textContent = tag;
+        document.getElementById("versionPill").textContent = `Phiên bản mới nhất ${tag} · Miễn phí 100%`;
+
+        const fmtMB = (bytes) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+        const assetMap = {};
+        (meta.assets || []).forEach((a) => { assetMap[a.name] = a; });
+
+        const winSetup = assetMap["DriveFlow-Setup.exe"];
+        const winPort = assetMap["DriveFlow.exe"];
+        const winPrimary = winSetup || winPort;
+        if (winPrimary) {
+          document.getElementById("sizeWin").textContent = `${fmtMB(winPrimary.size)}${winSetup ? " · Tự cập nhật 1 chạm" : ""}`;
+          document.getElementById("linkWin").href = `${COUNTER_BASE}/dl/${winPrimary.name}?v=${encodeURIComponent(tag)}`;
+          if (!isMac) primaryBtn.href = `${COUNTER_BASE}/dl/${winPrimary.name}?v=${encodeURIComponent(tag)}`;
+        }
+        if (winPort && document.getElementById("linkWinPortable")) {
+          document.getElementById("linkWinPortable").href = `${COUNTER_BASE}/dl/DriveFlow.exe?v=${encodeURIComponent(tag)}`;
+          const portSizeEl = document.getElementById("sizeWinPortable");
+          if (portSizeEl) portSizeEl.textContent = `${fmtMB(winPort.size)} · Không cần cài`;
+        }
+        if (assetMap["DriveFlow-macOS-arm64.dmg"]) {
+          const a = assetMap["DriveFlow-macOS-arm64.dmg"];
+          document.getElementById("sizeMacArm").textContent = fmtMB(a.size);
+          document.getElementById("linkMacArm").href = `${COUNTER_BASE}/dl/DriveFlow-macOS-arm64.dmg?v=${encodeURIComponent(tag)}`;
+          if (isMac) primaryBtn.href = `${COUNTER_BASE}/dl/DriveFlow-macOS-arm64.dmg?v=${encodeURIComponent(tag)}`;
+        }
+        if (assetMap["DriveFlow-macOS-x86_64.dmg"]) {
+          const a = assetMap["DriveFlow-macOS-x86_64.dmg"];
+          document.getElementById("sizeMacIntel").textContent = fmtMB(a.size);
+          document.getElementById("linkMacIntel").href = `${COUNTER_BASE}/dl/DriveFlow-macOS-x86_64.dmg?v=${encodeURIComponent(tag)}`;
+        }
+      } catch (_) {}
+    }
+
+    const SHOPEE_AFFILIATE_LINKS = [
+      "https://s.shopee.vn/907CUfetCw",
+      "https://s.shopee.vn/9zzjgXkJN5",
+      "https://s.shopee.vn/7pvF6b8SOt",
+      "https://s.shopee.vn/1qe1xgkl3F",
+      "https://s.shopee.vn/7KyyVq7hE5",
+      "https://s.shopee.vn/5qAAj6dOuB",
+      "https://s.shopee.vn/4Ven8gL7Vk",
+      "https://s.shopee.vn/1LhlMuaugu",
+      "https://s.shopee.vn/5fqkXTq51U",
+      "https://s.shopee.vn/5qAAjmpRgX",
+      "https://s.shopee.vn/5LDu8rrLhS",
+      "https://s.shopee.vn/5VXKLAqiMV",
+      "https://s.shopee.vn/6L6RKhnXfg",
+      "https://s.shopee.vn/LpEBlMauz",
+      "https://s.shopee.vn/BVnzSNEFy",
+      "https://s.shopee.vn/1CNn9Nrax",
+      "https://s.shopee.vn/AKca68kWcy",
+    ];
+
+    function pickRandomShopeeLink() {
+      let idx = Math.floor(Math.random() * SHOPEE_AFFILIATE_LINKS.length);
+      try {
+        const raw = sessionStorage.getItem("df_last_aff_idx");
+        const lastIdx = raw === null ? -1 : Number(raw);
+        if (SHOPEE_AFFILIATE_LINKS.length > 1 && idx === lastIdx) {
+          idx = (idx + 1 + Math.floor(Math.random() * (SHOPEE_AFFILIATE_LINKS.length - 1))) % SHOPEE_AFFILIATE_LINKS.length;
+        }
+        sessionStorage.setItem("df_last_aff_idx", String(idx));
+      } catch (_) {}
+      return SHOPEE_AFFILIATE_LINKS[idx];
+    }
+
+    const shopeeBannerBtn = document.getElementById("shopeeBannerBtn");
+    if (shopeeBannerBtn) {
+      shopeeBannerBtn.href = pickRandomShopeeLink();
+      shopeeBannerBtn.addEventListener("click", () => {
+        setTimeout(() => {
+          shopeeBannerBtn.href = pickRandomShopeeLink();
+        }, 100);
+      });
+    }
+
+    document.querySelectorAll("#primaryDlBtn, .dl-btn, #linkWinPortable").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+          try {
+            window.open(pickRandomShopeeLink(), "_blank", "noopener,noreferrer");
+          } catch (_) {}
+        }
+        setTimeout(refreshDownloadCounts, 2000);
+      });
+    });
+    loadReleaseStats();
+  </script>
+</body>
+</html>
