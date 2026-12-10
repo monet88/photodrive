@@ -865,6 +865,8 @@ window.cancelJob = async (jobId) => window.pywebview.api.cancel_job(jobId);
 window.removeJob = async (jobId) => window.pywebview.api.remove_job(jobId);
 window.openFolder = async (path) => window.pywebview.api.open_folder(path);
 
+let _clipPollInFlight = false;
+
 function updateClipboardWatcher(enabled) {
   $("clipDot").classList.toggle("active", enabled);
   if (clipTimer) {
@@ -873,8 +875,10 @@ function updateClipboardWatcher(enabled) {
   }
   if (enabled) {
     clipTimer = setInterval(async () => {
+      if (_clipPollInFlight) return;
+      _clipPollInFlight = true;
       try {
-        const text = await window.pywebview.api.read_clipboard();
+        const text = await window.pywebview.api.read_clipboard(true);
         if (
           text &&
           text !== lastClipText &&
@@ -888,7 +892,10 @@ function updateClipboardWatcher(enabled) {
             message: "Đã tự động bắt link Drive từ Clipboard.",
           });
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        _clipPollInFlight = false;
+      }
     }, 1500);
   }
 }
@@ -1123,6 +1130,10 @@ async function init() {
     renderLogs();
   }
 
+  try {
+    const initialClip = await window.pywebview.api.read_clipboard(true);
+    if (initialClip) lastClipText = initialClip;
+  } catch (_) {}
   updateClipboardWatcher(currentSettings.clipboard_watch !== false);
   lastAuthEmail =
     state.auth && (state.auth.connected === "true" || state.auth.connected === true)
@@ -2186,7 +2197,8 @@ async function pasteHere() {
     return;
   }
   // Fallback: check Windows Explorer CF_HDROP clipboard to upload local files!
-  const osRes = await window.pywebview.api.explorer_paste_os_files(cur.id, cur.name);
+  const autoShare = window.PhotoDriveGallery?.getAutoCopyShareNext?.() ?? (currentSettings.auto_copy_share_link !== false);
+  const osRes = await window.pywebview.api.explorer_paste_os_files(cur.id, cur.name, autoShare);
   if (osRes && osRes.ok) {
     appendLog({
       ts: new Date().toTimeString().slice(0, 8),
@@ -3307,13 +3319,15 @@ $("expShareCurrentBtn").addEventListener("click", async () => {
 
 $("expUploadFilesBtn").addEventListener("click", async () => {
   const cur = expStack[expStack.length - 1];
-  const res = await window.pywebview.api.upload_pick_files(cur.id, cur.name);
+  const autoShare = window.PhotoDriveGallery?.getAutoCopyShareNext?.() ?? (currentSettings.auto_copy_share_link !== false);
+  const res = await window.pywebview.api.upload_pick_files(cur.id, cur.name, "", autoShare);
   if (res && !res.ok && res.error) alert(res.error);
 });
 
 $("expUploadFolderBtn").addEventListener("click", async () => {
   const cur = expStack[expStack.length - 1];
-  const res = await window.pywebview.api.upload_pick_folder(cur.id, cur.name);
+  const autoShare = window.PhotoDriveGallery?.getAutoCopyShareNext?.() ?? (currentSettings.auto_copy_share_link !== false);
+  const res = await window.pywebview.api.upload_pick_folder(cur.id, cur.name, "", autoShare);
   if (res && !res.ok && res.error) alert(res.error);
 });
 
@@ -3761,13 +3775,18 @@ async function resolveUploadConflictChoice(choice) {
     currentSettings.upload_conflict_mode = choice;
     if ($("uploadConflictSelect")) $("uploadConflictSelect").value = choice;
   }
+  const autoShare =
+    data.auto_copy_share_link !== undefined
+      ? Boolean(data.auto_copy_share_link)
+      : window.PhotoDriveGallery?.getAutoCopyShareNext?.() ?? (currentSettings.auto_copy_share_link !== false);
   await window.pywebview.api.upload_confirm_conflict(
     data.paths,
     data.target_folder_id || "root",
     data.target_folder_name || "My Drive",
     choice,
     remember,
-    data.account_email || ""
+    data.account_email || "",
+    autoShare
   );
 }
 
@@ -4566,9 +4585,10 @@ async function dualUploadFilesToPane(side, isFolder = false) {
   }
   const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
   const api = window.pywebview.api;
+  const autoShare = window.PhotoDriveGallery?.getAutoCopyShareNext?.() ?? (currentSettings.auto_copy_share_link !== false);
   const res = isFolder
-    ? await api.upload_pick_folder(cur.id, cur.name, st.email)
-    : await api.upload_pick_files(cur.id, cur.name, st.email);
+    ? await api.upload_pick_folder(cur.id, cur.name, st.email, autoShare)
+    : await api.upload_pick_files(cur.id, cur.name, st.email, autoShare);
   if (res && !res.ok && res.error) alert(res.error);
 }
 

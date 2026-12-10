@@ -49,7 +49,11 @@ def get_resource_base() -> Path:
 class AppBridge(GalleryBridgeMixin):
     """JavaScript <-> Python API bridge exposed to pywebview (internal attrs prefixed with _)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        clipboard_copy: Optional[Callable[[str], None]] = None,
+        clipboard_paste: Optional[Callable[[], str]] = None,
+    ) -> None:
         self._project_root = get_resource_base()
         self._settings = load_settings()
         self._auth = DriveAuthManager(project_root=self._project_root)
@@ -84,6 +88,10 @@ class AppBridge(GalleryBridgeMixin):
         self._current_exp_folder_id = "root"
         self._current_exp_folder_name = "My Drive"
         self._os_drop_target: dict[str, str] = {}
+        self._clipboard_copy: Callable[[str], None] = clipboard_copy or pyperclip.copy
+        self._clipboard_paste: Callable[[], str] = clipboard_paste or pyperclip.paste
+        self._ignored_clipboard_text: Optional[str] = None
+        self._auto_copy_share_next: bool = bool(self._settings.get("auto_copy_share_link", True))
         self._notified_update_tag = ""
         self._last_update_check_ts = 0.0
         self._update_check_lock = threading.Lock()
@@ -105,6 +113,11 @@ class AppBridge(GalleryBridgeMixin):
                 pass
             self._instance_sock = None
 
+    def _copy_clipboard_ignored(self, text: str) -> None:
+        # Store ignored text before writing so the 1.5s watcher never self-captures it.
+        self._ignored_clipboard_text = text
+        self._clipboard_copy(text)
+
     def _emit_to_ui(self, event_type: str, payload: Any) -> None:
         if event_type == "queue_idle" and payload.get("status") == "done":
             power_mode = self._settings.get("auto_shutdown_mode", "off")
@@ -113,6 +126,20 @@ class AppBridge(GalleryBridgeMixin):
                 # Reset to off after triggering once
                 self._settings["auto_shutdown_mode"] = "off"
                 save_settings(self._settings)
+
+        if event_type == "upload_auto_shared" and isinstance(payload, dict) and payload.get("ok") and payload.get("text"):
+            try:
+                self._copy_clipboard_ignored(str(payload["text"]))
+            except Exception:
+                pass
+            if self._settings.get("notify_on_done", True):
+                count = int(payload.get("count") or 1)
+                msg = (
+                    f"Đã copy link chia sẻ ({count} mục) vào Clipboard."
+                    if count > 1
+                    else f"Đã copy link chia sẻ '{payload.get('title') or ''}' vào Clipboard."
+                )
+                notify_desktop("PhotoDrive — Đã copy Client Share Link", msg)
 
         if not self._window:
             return
@@ -157,11 +184,18 @@ class AppBridge(GalleryBridgeMixin):
             "login_guide_url": guide_file.as_uri() if guide_file.exists() else "",
         }
 
-    def read_clipboard(self) -> str:
+    def read_clipboard(self, for_watcher: bool = False) -> str:
         try:
-            return pyperclip.paste() or ""
+            text = self._clipboard_paste() or ""
         except Exception:
             return ""
+        if for_watcher and self._ignored_clipboard_text is not None and text == self._ignored_clipboard_text:
+            return ""
+        return text
+
+    def gallery_set_auto_share_opt_out(self, enabled: bool) -> dict[str, Any]:
+        self._auto_copy_share_next = bool(enabled)
+        return {"ok": True, "auto_copy_share_link": self._auto_copy_share_next}
 
     def _push_recent_dir(self, path: str) -> list[str]:
         recents = [p for p in (self._settings.get("recent_dirs") or []) if p != path]
@@ -303,6 +337,7 @@ class AppBridge(GalleryBridgeMixin):
             cleaned["local_editor_mode"] = mode if mode in ("default", "path", "bundle_id") else "default"
         if "auto_copy_share_link" in cleaned:
             cleaned["auto_copy_share_link"] = bool(cleaned["auto_copy_share_link"])
+            self._auto_copy_share_next = cleaned["auto_copy_share_link"]
         if "hide_legacy_cross_copy_controls" in cleaned:
             cleaned["hide_legacy_cross_copy_controls"] = bool(cleaned["hide_legacy_cross_copy_controls"])
         self._settings.update(cleaned)
@@ -607,6 +642,7 @@ class AppBridge(GalleryBridgeMixin):
         folder_id: str = "",
         folder_name: str = "",
         account_email: str = "",
+        auto_copy_share_link: Optional[bool] = None,
     ) -> dict[str, Any]:
         target_id = folder_id or self._current_exp_folder_id or "root"
         if target_id in VIRTUAL_ROOTS:
@@ -619,6 +655,10 @@ class AppBridge(GalleryBridgeMixin):
         mode = str(self._settings.get("upload_conflict_mode", "ask") or "ask")
         workers = int(self._settings.get("upload_workers", 4) or 4)
         notify = bool(self._settings.get("notify_on_done", True))
+        effective_account = account_email or self._auth.get_active_email() or ""
+        effective_auto_share = (
+            self._auto_copy_share_next if auto_copy_share_link is None else bool(auto_copy_share_link)
+        )
 
         if mode != "ask":
             self._uploader.enqueue(
@@ -628,7 +668,8 @@ class AppBridge(GalleryBridgeMixin):
                 upload_workers=workers,
                 conflict_mode=mode,
                 notify_on_done=notify,
-                account_email=account_email or "",
+                account_email=effective_account,
+                auto_copy_share_link=effective_auto_share,
             )
             return {"ok": True, "count": len(valid)}
 
@@ -638,7 +679,7 @@ class AppBridge(GalleryBridgeMixin):
                 {"busy": True, "message": "🔍 Đang kiểm tra trùng tên trên Google Drive..."},
             )
             try:
-                res = self._uploader.check_conflicts(valid, target_id, account_email=account_email or "")
+                res = self._uploader.check_conflicts(valid, target_id, account_email=effective_account)
             finally:
                 self._emit_to_ui("explorer_op", {"busy": False})
 
@@ -649,7 +690,8 @@ class AppBridge(GalleryBridgeMixin):
                         "paths": valid,
                         "target_folder_id": target_id,
                         "target_folder_name": target_name,
-                        "account_email": account_email or "",
+                        "account_email": effective_account,
+                        "auto_copy_share_link": effective_auto_share,
                         **res,
                     },
                 )
@@ -661,7 +703,8 @@ class AppBridge(GalleryBridgeMixin):
                     upload_workers=workers,
                     conflict_mode="skip_same",
                     notify_on_done=notify,
-                    account_email=account_email or "",
+                    account_email=effective_account,
+                    auto_copy_share_link=effective_auto_share,
                 )
 
         threading.Thread(target=_check_and_prompt, daemon=True).start()
@@ -675,6 +718,7 @@ class AppBridge(GalleryBridgeMixin):
         choice: str,
         remember: bool = False,
         account_email: str = "",
+        auto_copy_share_link: Optional[bool] = None,
     ) -> dict[str, Any]:
         valid_choices = ("overwrite", "skip_all", "skip_same", "keep_both")
         chosen = choice if choice in valid_choices else "skip_all"
@@ -684,6 +728,10 @@ class AppBridge(GalleryBridgeMixin):
         if remember:
             self._settings["upload_conflict_mode"] = chosen
             save_settings(self._settings)
+        effective_account = account_email or self._auth.get_active_email() or ""
+        effective_auto_share = (
+            self._auto_copy_share_next if auto_copy_share_link is None else bool(auto_copy_share_link)
+        )
         self._uploader.enqueue(
             local_paths=valid,
             target_folder_id=target_folder_id or "root",
@@ -691,7 +739,8 @@ class AppBridge(GalleryBridgeMixin):
             upload_workers=int(self._settings.get("upload_workers", 4) or 4),
             conflict_mode=chosen,
             notify_on_done=bool(self._settings.get("notify_on_done", True)),
-            account_email=account_email or "",
+            account_email=effective_account,
+            auto_copy_share_link=effective_auto_share,
         )
         return {"ok": True, "choice": chosen, "remembered": bool(remember)}
 
@@ -721,9 +770,14 @@ class AppBridge(GalleryBridgeMixin):
 
     def explorer_share(self, file_id: str, account_email: str = "") -> dict[str, Any]:
         try:
-            link = self._explorer.get_or_create_share_link(file_id, account_email=account_email)
-            pyperclip.copy(link)
-            return {"ok": True, "link": link}
+            detail = self._explorer.get_or_create_share_link_detail(file_id, account_email=account_email)
+            link = detail["link"]
+            self._copy_clipboard_ignored(link)
+            return {
+                "ok": True,
+                "link": link,
+                "permission_warning": bool(detail.get("permission_warning", False)),
+            }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -811,7 +865,12 @@ class AppBridge(GalleryBridgeMixin):
         threading.Thread(target=_run, daemon=True).start()
         return {"ok": True, "async": True}
 
-    def explorer_paste_os_files(self, folder_id: str = "", folder_name: str = "") -> dict[str, Any]:
+    def explorer_paste_os_files(
+        self,
+        folder_id: str = "",
+        folder_name: str = "",
+        auto_copy_share_link: Optional[bool] = None,
+    ) -> dict[str, Any]:
         """Read copied files/folders from Windows Explorer (CF_HDROP) or macOS Finder (NSPasteboard) and upload them."""
         system = platform.system()
         if system == "Darwin":
@@ -821,7 +880,12 @@ class AppBridge(GalleryBridgeMixin):
                 pb = NSPasteboard.generalPasteboard()
                 paths = pb.propertyListForType_(NSFilenamesPboardType)
                 if paths:
-                    return self.explorer_upload_paths(list(paths), folder_id, folder_name)
+                    return self.explorer_upload_paths(
+                        list(paths),
+                        folder_id,
+                        folder_name,
+                        auto_copy_share_link=auto_copy_share_link,
+                    )
                 return {"ok": False, "error": "Clipboard không có file/thư mục."}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
@@ -840,7 +904,12 @@ class AppBridge(GalleryBridgeMixin):
             finally:
                 win32clipboard.CloseClipboard()
             if paths:
-                return self.explorer_upload_paths(paths, folder_id, folder_name)
+                return self.explorer_upload_paths(
+                    paths,
+                    folder_id,
+                    folder_name,
+                    auto_copy_share_link=auto_copy_share_link,
+                )
             return {"ok": False}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1095,7 +1164,13 @@ class AppBridge(GalleryBridgeMixin):
         threading.Thread(target=_run, daemon=True).start()
         return {"ok": True, "async": True}
 
-    def upload_pick_files(self, folder_id: str, folder_name: str, account_email: str = "") -> dict[str, Any]:
+    def upload_pick_files(
+        self,
+        folder_id: str,
+        folder_name: str,
+        account_email: str = "",
+        auto_copy_share_link: Optional[bool] = None,
+    ) -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
         if (folder_id or "root") in VIRTUAL_ROOTS:
@@ -1103,9 +1178,21 @@ class AppBridge(GalleryBridgeMixin):
         paths = open_file_dialog(self._window, "open", allow_multiple=True)
         if not paths:
             return {"ok": False}
-        return self.explorer_upload_paths(paths, folder_id, folder_name, account_email=account_email)
+        return self.explorer_upload_paths(
+            paths,
+            folder_id,
+            folder_name,
+            account_email=account_email,
+            auto_copy_share_link=auto_copy_share_link,
+        )
 
-    def upload_pick_folder(self, folder_id: str, folder_name: str, account_email: str = "") -> dict[str, Any]:
+    def upload_pick_folder(
+        self,
+        folder_id: str,
+        folder_name: str,
+        account_email: str = "",
+        auto_copy_share_link: Optional[bool] = None,
+    ) -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
         if (folder_id or "root") in VIRTUAL_ROOTS:
@@ -1113,7 +1200,38 @@ class AppBridge(GalleryBridgeMixin):
         paths = open_file_dialog(self._window, "folder")
         if not paths:
             return {"ok": False}
-        return self.explorer_upload_paths(paths, folder_id, folder_name, account_email=account_email)
+        return self.explorer_upload_paths(
+            paths,
+            folder_id,
+            folder_name,
+            account_email=account_email,
+            auto_copy_share_link=auto_copy_share_link,
+        )
+
+    def _handle_os_drop(self, paths: list[str]) -> dict[str, Any]:
+        if not paths:
+            return {"ok": False}
+        if self._settings.get("active_tab", "download") != "explorer":
+            self._os_drop_target = {}
+            return {"ok": False, "ignored": "not_explorer_tab"}
+        dt = getattr(self, "_os_drop_target", None) or {}
+        self._os_drop_target = {}
+        if dt.get("layout") == "dual" and dt.get("folder_id"):
+            res = self.explorer_upload_paths(
+                paths,
+                folder_id=dt.get("folder_id", "root"),
+                folder_name=dt.get("folder_name", "My Drive"),
+                account_email=dt.get("account_email", ""),
+                auto_copy_share_link=self._auto_copy_share_next,
+            )
+        else:
+            res = self.explorer_upload_paths(
+                paths,
+                auto_copy_share_link=self._auto_copy_share_next,
+            )
+        if res.get("ok"):
+            self._emit_to_ui("explorer_dropped", {"count": len(paths)})
+        return res
 
     def upload_pause(self, job_id: str) -> bool:
         return self._uploader.pause_job(job_id)
@@ -1399,17 +1517,7 @@ def main() -> None:
             files = (e.get("dataTransfer") or {}).get("files") or []
             paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
             if paths:
-                dt = getattr(bridge, "_os_drop_target", None) or {}
-                if dt.get("layout") == "dual" and dt.get("folder_id"):
-                    bridge.explorer_upload_paths(
-                        paths,
-                        folder_id=dt.get("folder_id", "root"),
-                        folder_name=dt.get("folder_name", "My Drive"),
-                        account_email=dt.get("account_email", ""),
-                    )
-                else:
-                    bridge.explorer_upload_paths(paths)
-                bridge._emit_to_ui("explorer_dropped", {"count": len(paths)})
+                bridge._handle_os_drop(paths)
 
         try:
             window.dom.document.events.dragover += DOMEventHandler(on_dragover, True, True)
