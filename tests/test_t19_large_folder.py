@@ -250,6 +250,7 @@ def _harness_for_items(items: list[dict], **setting_overrides: Any) -> PhotoDriv
     return PhotoDriveBrowserHarness(initial_state=state, api_responses=api_responses)
 
 
+@pytest.mark.browser
 def test_gallery_mode_10k_virtualized_scrolling_and_img_cleanup():
     items = _make_stub_items(10000)
     with _harness_for_items(
@@ -295,6 +296,7 @@ def test_gallery_mode_10k_virtualized_scrolling_and_img_cleanup():
         assert after_scroll["clearedPrev"] is True
 
 
+@pytest.mark.browser
 def test_gallery_mode_trailing_page_append_anchors_scroll():
     page0 = _make_stub_items(1000, prefix="P0")
     page1 = [
@@ -374,6 +376,7 @@ def test_gallery_mode_trailing_page_append_anchors_scroll():
         assert res["sameFirstRow"] is True
 
 
+@pytest.mark.browser
 def test_gallery_mode_arrow_navigation_to_unmounted_items():
     items = _make_stub_items(10000)
     with _harness_for_items(items, gallery_mode=True, gallery_thumb_size=200) as h:
@@ -409,6 +412,7 @@ def test_gallery_mode_arrow_navigation_to_unmounted_items():
         assert next_state["scrollTop"] > 0
 
 
+@pytest.mark.browser
 def test_gallery_mode_raf_marquee_and_ctrl_a_under_50ms():
     items = _make_stub_items(10000)
     state = default_initial_state()
@@ -471,6 +475,7 @@ def test_gallery_mode_raf_marquee_and_ctrl_a_under_50ms():
         assert sel_after_marquee >= 1
 
 
+@pytest.mark.browser
 def test_inline_card_button_excluded_from_selection_and_cross_account_root_guard():
     items = _make_stub_items(5)
     with _harness_for_items(items, gallery_mode=True, gallery_thumb_size=200) as h:

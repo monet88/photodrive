@@ -148,14 +148,14 @@ def test_build_yml_gates_packaging_with_python_and_browser_tests():
     assert 'python-version: "3.13"' in tp
     assert "requirements.txt" in tp
     assert "pytest" in tp
-    assert '-k "not browser"' in tp
+    assert '-m "not browser"' in tp
 
     # test-browser job (Python playwright, zero Node tooling)
     assert "test-browser" in job_blocks
     tb = job_blocks["test-browser"]
     assert "playwright" in tb
     assert "playwright install chromium" in tb
-    assert '-k "browser"' in tb
+    assert '-m "browser"' in tb
     for forbidden_node in ("setup-node", "npm ", "npx ", "package.json", "node-version"):
         assert forbidden_node not in tb
 

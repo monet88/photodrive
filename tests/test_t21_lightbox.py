@@ -13,6 +13,8 @@ import pytest
 
 from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 
+pytestmark = pytest.mark.browser
+
 # 1x1 transparent PNG bytes
 _TINY_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="

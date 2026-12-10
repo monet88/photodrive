@@ -203,21 +203,30 @@ def load_settings() -> dict[str, Any]:
     return defaults
 
 
+def atomic_write_json(path: Path, data: Any, indent: int | None = 2) -> None:
+    """Write JSON data to path atomically via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
+    kwargs: dict[str, Any] = {"ensure_ascii": False}
+    if indent is None:
+        kwargs["separators"] = (",", ":")
+    else:
+        kwargs["indent"] = indent
+    try:
+        with tmp_file.open("w", encoding="utf-8") as f:
+            json.dump(data, f, **kwargs)
+            f.flush()
+        os.replace(tmp_file, path)
+    except Exception:
+        tmp_file.unlink(missing_ok=True)
+        raise
+
+
 def save_settings(settings: dict[str, Any]) -> None:
     """Persist settings to disk atomically and thread-safely."""
     with _SETTINGS_LOCK:
         snapshot = dict(settings)
-        cfg_file = get_config_dir() / "settings.json"
-        cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = cfg_file.with_name(f"settings.json.tmp.{uuid.uuid4().hex}")
-        try:
-            with tmp_file.open("w", encoding="utf-8") as f:
-                json.dump(snapshot, f, indent=2, ensure_ascii=False)
-                f.flush()
-            os.replace(tmp_file, cfg_file)
-        except Exception:
-            tmp_file.unlink(missing_ok=True)
-            raise
+        atomic_write_json(get_config_dir() / "settings.json", snapshot, indent=2)
 
 
 def estimate_eta_seconds(

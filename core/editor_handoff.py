@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 import requests
 
-from core.config import FOLDER_MIME, SHORTCUT_MIME, get_default_edit_cache_dir
+from core.config import FOLDER_MIME, SHORTCUT_MIME, atomic_write_json, get_default_edit_cache_dir
 from core.retry import RetryPolicy, execute_with_retry
 
 logger = logging.getLogger(__name__)
@@ -292,15 +292,7 @@ class EditCacheIndex:
             self._entries = {}
 
     def _save_locked(self) -> None:
-        self._root.mkdir(parents=True, exist_ok=True)
-        tmp = self._root / f"{_INDEX_FILENAME}.tmp.{uuid.uuid4().hex}"
-        payload = {"version": 1, "entries": self._entries}
-        try:
-            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self.index_path)
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
+        atomic_write_json(self.index_path, {"version": 1, "entries": self._entries}, indent=2)
 
     def get(self, account_email: str, file_id: str) -> dict[str, Any] | None:
         with self._lock:

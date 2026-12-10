@@ -316,6 +316,7 @@ def test_enriched_drive_metadata_in_uploader_and_cleaner(tmp_path: Path):
     assert c_item["imageMediaMetadata"] == {"width": 8192, "height": 5464}
 
 
+@pytest.mark.browser
 def test_browser_init_order_and_no_updater_ui():
     from tests.browser_harness import PhotoDriveBrowserHarness
 
@@ -367,6 +368,7 @@ def test_browser_init_order_and_no_updater_ui():
         assert h.api_calls("start_auto_update") == []
 
 
+@pytest.mark.browser
 def test_browser_non_clobbering_settings_sync():
     from tests.browser_harness import PhotoDriveBrowserHarness
 
@@ -386,6 +388,7 @@ def test_browser_non_clobbering_settings_sync():
             assert sent["pixel_cache_max_mb"] == 185
 
 
+@pytest.mark.browser
 def test_browser_platform_helpers_and_modal_visibility_gating():
     from tests.browser_harness import PhotoDriveBrowserHarness
 

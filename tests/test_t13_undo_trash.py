@@ -244,6 +244,7 @@ def _make_gallery_items(count: int = 40) -> list[dict[str, Any]]:
     return items
 
 
+@pytest.mark.browser
 def test_browser_scroll_preserving_trash_and_undo_toast_restore():
     from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 
@@ -365,6 +366,7 @@ def test_browser_scroll_preserving_trash_and_undo_toast_restore():
         assert restore_calls[0]["args"][1] == "photodrive@example.com"
 
 
+@pytest.mark.browser
 def test_browser_undo_above_lightbox_mod_z_and_cross_folder_confirmation():
     from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 
@@ -465,6 +467,7 @@ def test_browser_undo_above_lightbox_mod_z_and_cross_folder_confirmation():
         assert "other@example.com" in toast_text
 
 
+@pytest.mark.browser
 def test_browser_permanent_delete_dismisses_undo_toast():
     from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 

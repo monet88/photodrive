@@ -203,6 +203,7 @@ def _sample_items() -> list[dict[str, Any]]:
     ]
 
 
+@pytest.mark.browser
 def test_browser_legacy_dual_controls_hidden_by_default_and_toggleable():
     from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 
@@ -293,6 +294,7 @@ def test_browser_legacy_dual_controls_hidden_by_default_and_toggleable():
         assert page.locator("#ctxDualMoveOther").count() == 1
 
 
+@pytest.mark.browser
 def test_browser_drivelink_launcher_windows_only():
     from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 
@@ -316,6 +318,7 @@ def test_browser_drivelink_launcher_windows_only():
         assert not page.locator("#dualOpenDriveLinkBtn").is_visible()
 
 
+@pytest.mark.browser
 def test_browser_explorer_shortcuts_windows_and_macos_parity_and_guards():
     from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 

@@ -315,6 +315,7 @@ def test_app_bridge_pixel_cache_lifecycle_and_settings(
         bridge.shutdown()
 
 
+@pytest.mark.browser
 def test_seam3_proxy_urls_no_crossorigin_and_settings_controls(tmp_path: Path) -> None:
     from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 

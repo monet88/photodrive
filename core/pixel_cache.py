@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
 import requests
 
-from core.config import get_pixel_cache_dir
+from core.config import atomic_write_json, get_pixel_cache_dir
 from core.pacer import AdaptivePacer
 from core.retry import RetryEvent, RetryPolicy, execute_with_retry
 
@@ -145,11 +145,6 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
         raise
 
 
-def _atomic_write_json(target: Path, payload: Any) -> None:
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    _atomic_write_bytes(target, raw)
-
-
 class PixelCacheStore:
     """Partitioned disk LRU cache (1/3 grid =s400, 2/3 lightbox =s2048) with atomic persistence."""
 
@@ -252,7 +247,7 @@ class PixelCacheStore:
 
     def _persist_index_locked(self) -> None:
         entries = list(self._pools["grid"].values()) + list(self._pools["lightbox"].values())
-        _atomic_write_json(self._index_path, {"version": 1, "entries": entries})
+        atomic_write_json(self._index_path, {"version": 1, "entries": entries}, indent=None)
 
     def _evict_pool_locked(self, pool: str) -> bool:
         cap = self._cap_for_pool(pool)

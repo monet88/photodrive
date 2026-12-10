@@ -493,6 +493,7 @@ def test_pixel_cache_429_aimd_and_503_transient_status(tmp_path: Path) -> None:
         server.shutdown()
 
 
+@pytest.mark.browser
 def test_seam3_503_transient_error_retry_tile_vs_no_thumb_placeholder(tmp_path: Path) -> None:
     import io
     from PIL import Image

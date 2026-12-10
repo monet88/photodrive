@@ -6,6 +6,8 @@ import pytest
 
 from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 
+pytestmark = pytest.mark.browser
+
 
 def test_canonical_media_taxonomy_exports_and_classification():
     with PhotoDriveBrowserHarness() as h:

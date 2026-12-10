@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install -r requirements.txt pytest
-      - run: python -m pytest -q -k "not browser"
+      - run: python -m pytest -q -m "not browser"
 
   test-browser:
     runs-on: ubuntu-latest
@@ -35,7 +35,7 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install -r requirements.txt pytest playwright
       - run: python -m playwright install chromium --with-deps
-      - run: python -m pytest -q tests/test_t*.py -k "browser"
+      - run: python -m pytest -q -m "browser"
 
   build-windows:
     needs: [test-python, test-browser]

@@ -1281,12 +1281,16 @@ async function init() {
       open: Boolean($("lightboxModal") && !$("lightboxModal").classList.contains("hidden")),
       items: lbItems,
       index: lbIndex,
+      zoom: lbZoom,
+      renderSeq: lbRenderSeq,
+      imageLoaded: lbImageLoaded,
       accountEmail: lbAccountEmail,
     }),
     setLightboxItems: (items, index) => {
       lbItems = Array.isArray(items) ? items : [];
       if (typeof index === "number") lbIndex = index;
     },
+    setLightboxZoom: (z) => setLightboxZoom(z),
     renderStudioLightboxCurrent: () => renderStudioLightboxCurrent(),
     closeStudioLightbox: () => closeStudioLightbox(),
     invalidateCleanerResult: () => {
@@ -2787,7 +2791,7 @@ window.addEventListener(
       } else if (key === " ") {
         e.preventDefault();
         e.stopPropagation();
-        toggleLightboxSlideshow();
+        window.PhotoDriveHooks?.toggleLightboxSlideshow?.();
       } else if (key === "ArrowLeft") {
         e.preventDefault();
         e.stopPropagation();
@@ -2980,140 +2984,8 @@ let lbPanX = 0;
 let lbPanY = 0;
 let lbAccountEmail = "";
 let lbRenderSeq = 0;
-let lbPrefetchTimer = null;
-let lbPrefetchImgs = [];
 let lbImageLoaded = false;
 let lbDragActive = false;
-let lbSlideshowPlaying = false;
-let lbSlideshowTimer = null;
-let lbSlideshowSec = 3;
-const lbNoThumbIds = new Set();
-
-function syncSlideshowUi() {
-  const btn = $("lbSlideshowBtn");
-  if (btn) {
-    btn.setAttribute("aria-pressed", lbSlideshowPlaying ? "true" : "false");
-    btn.classList.toggle("pd-lb-slideshow-active", lbSlideshowPlaying);
-    btn.textContent = lbSlideshowPlaying ? "⏸ Tạm dừng" : "▶ Trình chiếu";
-  }
-  const sel = $("lbSlideshowSec");
-  if (sel && String(sel.value) !== String(lbSlideshowSec)) {
-    sel.value = String(lbSlideshowSec);
-  }
-}
-
-function stopLightboxSlideshow() {
-  if (lbSlideshowTimer) {
-    clearTimeout(lbSlideshowTimer);
-    lbSlideshowTimer = null;
-  }
-  if (lbSlideshowPlaying) {
-    lbSlideshowPlaying = false;
-    syncSlideshowUi();
-  }
-}
-
-function isPreviewableLightboxItem(item) {
-  if (!item) return false;
-  if (lbNoThumbIds.has(item.id)) return false;
-  return Boolean(item.thumbnailLink || item.from_cache);
-}
-
-function findNextSlideshowIndex(fromIdx) {
-  if (!lbItems.length) return -1;
-  for (let off = 1; off <= lbItems.length; off++) {
-    const idx = (fromIdx + off) % lbItems.length;
-    if (isPreviewableLightboxItem(lbItems[idx])) return idx;
-  }
-  return -1;
-}
-
-function scheduleLightboxSlideshowStep() {
-  if (lbSlideshowTimer) {
-    clearTimeout(lbSlideshowTimer);
-    lbSlideshowTimer = null;
-  }
-  if (!lbSlideshowPlaying || !lbImageLoaded) return;
-  if ($("lightboxModal")?.classList.contains("hidden")) return;
-  lbSlideshowTimer = setTimeout(() => {
-    lbSlideshowTimer = null;
-    if (!lbSlideshowPlaying || $("lightboxModal")?.classList.contains("hidden")) return;
-    const nextIdx = findNextSlideshowIndex(lbIndex);
-    if (nextIdx < 0) {
-      stopLightboxSlideshow();
-      window.PhotoDriveHooks?.showToast?.("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
-      return;
-    }
-    lbIndex = nextIdx;
-    renderStudioLightboxCurrent();
-  }, Math.max(2, lbSlideshowSec) * 1000);
-}
-
-function toggleLightboxSlideshow() {
-  if (lbSlideshowPlaying) {
-    stopLightboxSlideshow();
-    return;
-  }
-  const nextIdx = findNextSlideshowIndex(lbIndex);
-  if (nextIdx < 0) {
-    stopLightboxSlideshow();
-    window.PhotoDriveHooks?.showToast?.("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
-    return;
-  }
-  if (lbZoom > 1.01) setLightboxZoom(1);
-  lbSlideshowPlaying = true;
-  syncSlideshowUi();
-  const cur = lbItems[lbIndex];
-  if (!isPreviewableLightboxItem(cur)) {
-    lbIndex = nextIdx;
-    renderStudioLightboxCurrent();
-  } else {
-    scheduleLightboxSlideshowStep();
-  }
-}
-
-function hideLightboxRawPlaceholder() {
-  const card = $("lbRawPlaceholder");
-  if (card) {
-    card.classList.add("hidden");
-    card.innerHTML = "";
-  }
-}
-
-function showLightboxRawPlaceholder(cur) {
-  const img = $("lightboxImg");
-  if (img) {
-    img.classList.remove("pd-lb-blurup");
-    img.removeAttribute("src");
-    img.style.display = "none";
-  }
-  const card = $("lbRawPlaceholder");
-  if (!card || !cur) return;
-  const badge = window.PhotoDriveHooks?.getFormatBadge?.(cur) || "RAW";
-  const ts = cur.imageMediaMetadata?.time || cur.modifiedTimeRaw || cur.modifiedTime || "";
-  const metaParts = [];
-  if (cur.size) metaParts.push(formatBytes(cur.size));
-  if (ts) metaParts.push(ts);
-  card.innerHTML = `
-    <span class="pd-lb-raw-badge">${escapeHtml(badge)}</span>
-    <div class="pd-lb-raw-name">${escapeHtml(cur.name || "")}</div>
-    <div class="pd-lb-raw-meta">${escapeHtml(metaParts.join(" · ") || "RAW Asset")}</div>
-    <div class="pd-lb-raw-actions">
-      <button type="button" class="btn-primary" id="lbRawEditorBtn">🎨 Mở trong Editor</button>
-      <button type="button" class="btn-secondary" id="lbRawDownloadBtn">↓ Tải về</button>
-      <button type="button" class="btn-secondary" id="lbRawRevealBtn">📂 Hiện trong Explorer/Finder</button>
-    </div>
-  `;
-  card.classList.remove("hidden");
-  $("lbRawEditorBtn")?.addEventListener("click", () => {
-    stopLightboxSlideshow();
-    window.PhotoDriveHooks?.openInEditor?.([cur], lbAccountEmail || lastAuthEmail);
-  });
-  $("lbRawDownloadBtn")?.addEventListener("click", () => $("lbDownloadBtn")?.click());
-  $("lbRawRevealBtn")?.addEventListener("click", () => {
-    window.PhotoDriveHooks?.revealEditFile?.(cur, lbAccountEmail || lastAuthEmail);
-  });
-}
 
 function getLightboxPreviewUrl(item, size = 2048) {
   if (!item) return "";
@@ -3122,43 +2994,6 @@ function getLightboxPreviewUrl(item, size = 2048) {
   }
   const raw = item.thumbnailLink || "";
   return raw ? raw.replace(/=s\d+/, `=s${size}`) : "";
-}
-
-function cancelLightboxPrefetches() {
-  if (lbPrefetchTimer) {
-    clearTimeout(lbPrefetchTimer);
-    lbPrefetchTimer = null;
-  }
-  for (const pre of lbPrefetchImgs) {
-    pre.onload = null;
-    pre.onerror = null;
-    pre.src = "";
-  }
-  lbPrefetchImgs = [];
-}
-
-function scheduleLightboxPrefetch(seq) {
-  cancelLightboxPrefetches();
-  if (lbItems.length <= 1) return;
-  lbPrefetchTimer = setTimeout(() => {
-    lbPrefetchTimer = null;
-    if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
-    const offsets = [1, 2, -1];
-    const seen = new Set();
-    for (const off of offsets) {
-      const idx = (lbIndex + off + lbItems.length) % lbItems.length;
-      const target = lbItems[idx];
-      if (!target || seen.has(target.id)) continue;
-      if (!target.thumbnailLink && !target.from_cache) continue;
-      seen.add(target.id);
-      const url = getLightboxPreviewUrl(target, 2048);
-      if (!url) continue;
-      const pre = new Image();
-      pre.referrerPolicy = "no-referrer";
-      pre.src = url;
-      lbPrefetchImgs.push(pre);
-    }
-  }, 150);
 }
 
 function applyLightboxTransform() {
@@ -3177,7 +3012,7 @@ function applyLightboxTransform() {
 
 function setLightboxZoom(nextZoom) {
   lbZoom = Math.max(1, Math.min(5, Number(nextZoom) || 1));
-  if (lbZoom > 1.01) stopLightboxSlideshow();
+  if (lbZoom > 1.01) window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
   applyLightboxTransform();
 }
 
@@ -3186,11 +3021,8 @@ function renderStudioLightboxCurrent() {
   if (!cur) return;
   lbRenderSeq++;
   const seq = lbRenderSeq;
-  cancelLightboxPrefetches();
-  if (lbSlideshowTimer) {
-    clearTimeout(lbSlideshowTimer);
-    lbSlideshowTimer = null;
-  }
+  window.PhotoDriveHooks?.abortLightboxPrefetch?.();
+  window.PhotoDriveHooks?.clearLightboxSlideshowTimer?.();
   lbImageLoaded = false;
 
   $("lightboxTitle").textContent = cur.name || "Xem trước ảnh";
@@ -3211,34 +3043,26 @@ function renderStudioLightboxCurrent() {
     }
     if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
     if (status === "no_thumb") {
-      lbNoThumbIds.add(cur.id);
-      showLightboxRawPlaceholder(cur);
       lbImageLoaded = true;
-      if (lbSlideshowPlaying) {
-        const nextIdx = findNextSlideshowIndex(lbIndex);
-        if (nextIdx < 0) {
-          stopLightboxSlideshow();
-          window.PhotoDriveHooks?.showToast?.("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
-        } else {
-          lbIndex = nextIdx;
-          renderStudioLightboxCurrent();
-        }
-      }
+      window.PhotoDriveHooks?.handleLightboxNoThumb?.(cur);
       return;
     }
     $("lightboxImg")?.classList.remove("pd-lb-blurup");
     lbImageLoaded = true;
-    scheduleLightboxSlideshowStep();
+    window.PhotoDriveHooks?.scheduleLightboxSlideshowStep?.();
   };
 
   const img = $("lightboxImg");
   if (img) {
-    if (!isPreviewableLightboxItem(cur)) {
-      showLightboxRawPlaceholder(cur);
+    const previewable = window.PhotoDriveHooks?.isPreviewableLightboxItem
+      ? window.PhotoDriveHooks.isPreviewableLightboxItem(cur)
+      : Boolean(cur.thumbnailLink || cur.from_cache);
+    if (!previewable) {
+      window.PhotoDriveHooks?.showLightboxRawPlaceholder?.(cur);
       lbImageLoaded = true;
-      scheduleLightboxSlideshowStep();
+      window.PhotoDriveHooks?.scheduleLightboxSlideshowStep?.();
     } else {
-      hideLightboxRawPlaceholder();
+      window.PhotoDriveHooks?.hideLightboxRawPlaceholder?.();
       const s400Url = getLightboxPreviewUrl(cur, 400);
       const s2048Url = getLightboxPreviewUrl(cur, 2048);
       img.style.display = "";
@@ -3257,7 +3081,7 @@ function renderStudioLightboxCurrent() {
         img.src = s2048Url;
         img.classList.remove("pd-lb-blurup");
         lbImageLoaded = true;
-        scheduleLightboxSlideshowStep();
+        window.PhotoDriveHooks?.scheduleLightboxSlideshowStep?.();
       };
       hi.onerror = () => {
         if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
@@ -3269,18 +3093,14 @@ function renderStudioLightboxCurrent() {
   setLightboxZoom(1);
   if ($("lbPrevBtn")) $("lbPrevBtn").disabled = lbItems.length <= 1;
   if ($("lbNextBtn")) $("lbNextBtn").disabled = lbItems.length <= 1;
-  scheduleLightboxPrefetch(seq);
+  window.PhotoDriveHooks?.scheduleLightboxPrefetch?.(seq);
 }
 
 function openStudioLightbox(item, customList = null, accountEmail = "") {
   if (!item || !window.PhotoDriveHooks?.isLightboxInspectable?.(item)) return;
   const srcList = Array.isArray(customList) ? customList : expSortedCache;
   lbAccountEmail = accountEmail || "";
-  lbNoThumbIds.clear();
-  stopLightboxSlideshow();
-  const savedSec = Number(currentSettings?.lb_slideshow_sec);
-  lbSlideshowSec = [2, 3, 5, 10].includes(savedSec) ? savedSec : 3;
-  syncSlideshowUi();
+  window.PhotoDriveHooks?.initLightboxSlideshow?.(currentSettings?.lb_slideshow_sec);
   lbItems = (srcList || []).filter((x) => !x.is_folder && window.PhotoDriveHooks?.isLightboxInspectable?.(x));
   lbIndex = lbItems.findIndex((x) => x.id === item.id);
   if (lbIndex < 0) {
@@ -3293,9 +3113,9 @@ function openStudioLightbox(item, customList = null, accountEmail = "") {
 
 function closeStudioLightbox() {
   lbRenderSeq++;
-  cancelLightboxPrefetches();
-  stopLightboxSlideshow();
-  hideLightboxRawPlaceholder();
+  window.PhotoDriveHooks?.abortLightboxPrefetch?.();
+  window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
+  window.PhotoDriveHooks?.hideLightboxRawPlaceholder?.();
   $("lightboxModal")?.classList.add("hidden");
   const img = $("lightboxImg");
   if (img) {
@@ -3322,19 +3142,17 @@ function stepLightbox(delta) {
 $("closeLightboxBtn").addEventListener("click", closeStudioLightbox);
 $("lbPrevBtn")?.addEventListener("click", () => stepLightbox(-1));
 $("lbNextBtn")?.addEventListener("click", () => stepLightbox(1));
-$("lbSlideshowBtn")?.addEventListener("click", toggleLightboxSlideshow);
+$("lbSlideshowBtn")?.addEventListener("click", () => window.PhotoDriveHooks?.toggleLightboxSlideshow?.());
 $("lbSlideshowSec")?.addEventListener("change", (e) => {
-  const sec = Number(e.target.value);
-  lbSlideshowSec = [2, 3, 5, 10].includes(sec) ? sec : 3;
-  if (currentSettings) currentSettings.lb_slideshow_sec = lbSlideshowSec;
-  window.PhotoDriveGallery?.syncSettings?.({ lb_slideshow_sec: lbSlideshowSec });
-  window.pywebview?.api?.save_ui_state?.({ lb_slideshow_sec: lbSlideshowSec })?.catch?.(() => {});
-  if (lbSlideshowPlaying) scheduleLightboxSlideshowStep();
+  const savedSec = window.PhotoDriveHooks?.setLightboxSlideshowSec?.(e.target.value) ?? 3;
+  if (currentSettings) currentSettings.lb_slideshow_sec = savedSec;
+  window.PhotoDriveGallery?.syncSettings?.({ lb_slideshow_sec: savedSec });
+  window.pywebview?.api?.save_ui_state?.({ lb_slideshow_sec: savedSec })?.catch?.(() => {});
 });
 $("lbEditorBtn")?.addEventListener("click", () => {
   const cur = lbItems[lbIndex];
   if (!cur) return;
-  stopLightboxSlideshow();
+  window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
   window.PhotoDriveHooks?.openInEditor?.([cur], lbAccountEmail || lastAuthEmail);
 });
 $("lbRevealBtn")?.addEventListener("click", () => {
@@ -3374,7 +3192,7 @@ $("lbShareBtn")?.addEventListener("click", async () => {
 $("lbRenameBtn")?.addEventListener("click", async () => {
   const cur = lbItems[lbIndex];
   if (!cur) return;
-  stopLightboxSlideshow();
+  window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
   const next = await openExpNameModal({
     title: "Đổi tên",
     label: "Nhập tên mới:",
@@ -3402,7 +3220,7 @@ $("lbRenameBtn")?.addEventListener("click", async () => {
 $("lbTrashBtn")?.addEventListener("click", async () => {
   const cur = lbItems[lbIndex];
   if (!cur) return;
-  stopLightboxSlideshow();
+  window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
   if (!confirm(`Chuyển '${cur.name}' vào thùng rác Drive?`)) return;
   const res = lbAccountEmail
     ? await window.pywebview.api.explorer_trash(cur.id, lbAccountEmail)
@@ -3437,7 +3255,7 @@ $("lbTrashBtn")?.addEventListener("click", async () => {
   });
   vp.addEventListener("mousedown", (e) => {
     if (e.button !== 0 || lbZoom <= 1.01) return;
-    stopLightboxSlideshow();
+    window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
     lbDragActive = true;
     sx = e.clientX;
     sy = e.clientY;
@@ -4071,11 +3889,6 @@ $("updateDownloadBtn")?.addEventListener("click", async () => {
     );
     if (res && !res.ok && res.error) alert(res.error);
   }
-});
-$("updateWebBtn")?.addEventListener("click", () => {
-  window.pywebview.api.open_external_url(
-    pendingUpdateInfo?.page_url || "https://hoangdiep99.github.io/DriveFlow/"
-  );
 });
 $("updateDismissBtn")?.addEventListener("click", () => {
   if (pendingUpdateInfo?.tag) dismissedUpdateTag = pendingUpdateInfo.tag;

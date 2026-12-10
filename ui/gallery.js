@@ -1763,6 +1763,225 @@
     }
   }
 
+  // --- Lightbox Slideshow, RAW Placeholder & Prefetch (ADR-0001) ---
+  let _lbPrefetchTimer = null;
+  let _lbPrefetchImgs = [];
+  let _lbSlideshowPlaying = false;
+  let _lbSlideshowTimer = null;
+  let _lbSlideshowSec = 3;
+  const _lbNoThumbIds = new Set();
+
+  function syncSlideshowUi() {
+    const btn = document.getElementById("lbSlideshowBtn");
+    if (btn) {
+      btn.setAttribute("aria-pressed", _lbSlideshowPlaying ? "true" : "false");
+      btn.classList.toggle("pd-lb-slideshow-active", _lbSlideshowPlaying);
+      btn.textContent = _lbSlideshowPlaying ? "⏸ Tạm dừng" : "▶ Trình chiếu";
+    }
+    const sel = document.getElementById("lbSlideshowSec");
+    if (sel && String(sel.value) !== String(_lbSlideshowSec)) {
+      sel.value = String(_lbSlideshowSec);
+    }
+  }
+
+  function clearLightboxSlideshowTimer() {
+    if (_lbSlideshowTimer) {
+      clearTimeout(_lbSlideshowTimer);
+      _lbSlideshowTimer = null;
+    }
+  }
+
+  function pauseLightboxSlideshow() {
+    clearLightboxSlideshowTimer();
+    if (_lbSlideshowPlaying) {
+      _lbSlideshowPlaying = false;
+      syncSlideshowUi();
+    }
+  }
+
+  function isPreviewableLightboxItem(item) {
+    if (!item) return false;
+    if (_lbNoThumbIds.has(item.id)) return false;
+    return Boolean(item.thumbnailLink || item.from_cache);
+  }
+
+  function findNextSlideshowIndex(items, fromIdx) {
+    if (!Array.isArray(items) || !items.length) return -1;
+    for (let off = 1; off <= items.length; off++) {
+      const idx = (fromIdx + off) % items.length;
+      if (isPreviewableLightboxItem(items[idx])) return idx;
+    }
+    return -1;
+  }
+
+  function scheduleLightboxSlideshowStep() {
+    clearLightboxSlideshowTimer();
+    const lb = _ctx?.getLightboxState?.();
+    if (!_lbSlideshowPlaying || !lb?.imageLoaded || !lb?.open) return;
+    _lbSlideshowTimer = setTimeout(() => {
+      _lbSlideshowTimer = null;
+      const curLb = _ctx?.getLightboxState?.();
+      if (!_lbSlideshowPlaying || !curLb?.open) return;
+      const items = curLb.items || [];
+      const nextIdx = findNextSlideshowIndex(items, curLb.index);
+      if (nextIdx < 0) {
+        pauseLightboxSlideshow();
+        showToast("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
+        return;
+      }
+      _ctx?.setLightboxItems?.(items, nextIdx);
+      _ctx?.renderStudioLightboxCurrent?.();
+    }, Math.max(2, _lbSlideshowSec) * 1000);
+  }
+
+  function toggleLightboxSlideshow() {
+    if (_lbSlideshowPlaying) {
+      pauseLightboxSlideshow();
+      return;
+    }
+    const lb = _ctx?.getLightboxState?.();
+    const items = lb?.items || [];
+    const idx = typeof lb?.index === "number" ? lb.index : 0;
+    const nextIdx = findNextSlideshowIndex(items, idx);
+    if (nextIdx < 0) {
+      pauseLightboxSlideshow();
+      showToast("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
+      return;
+    }
+    if ((lb?.zoom || 1) > 1.01) _ctx?.setLightboxZoom?.(1);
+    _lbSlideshowPlaying = true;
+    syncSlideshowUi();
+    const cur = items[idx];
+    if (!isPreviewableLightboxItem(cur)) {
+      _ctx?.setLightboxItems?.(items, nextIdx);
+      _ctx?.renderStudioLightboxCurrent?.();
+    } else {
+      scheduleLightboxSlideshowStep();
+    }
+  }
+
+  function initLightboxSlideshow(savedSec) {
+    _lbNoThumbIds.clear();
+    pauseLightboxSlideshow();
+    const sec = Number(savedSec);
+    _lbSlideshowSec = [2, 3, 5, 10].includes(sec) ? sec : 3;
+    syncSlideshowUi();
+  }
+
+  function setLightboxSlideshowSec(sec) {
+    const parsed = Number(sec);
+    _lbSlideshowSec = [2, 3, 5, 10].includes(parsed) ? parsed : 3;
+    if (_lbSlideshowPlaying) scheduleLightboxSlideshowStep();
+    return _lbSlideshowSec;
+  }
+
+  function handleLightboxNoThumb(cur) {
+    if (cur?.id) _lbNoThumbIds.add(cur.id);
+    showLightboxRawPlaceholder(cur);
+    if (_lbSlideshowPlaying) {
+      const lb = _ctx?.getLightboxState?.();
+      const items = lb?.items || [];
+      const nextIdx = findNextSlideshowIndex(items, lb?.index ?? 0);
+      if (nextIdx < 0) {
+        pauseLightboxSlideshow();
+        showToast("Không có ảnh xem trước nào trong thư mục để trình chiếu.", "info");
+      } else {
+        _ctx?.setLightboxItems?.(items, nextIdx);
+        _ctx?.renderStudioLightboxCurrent?.();
+      }
+    }
+  }
+
+  function hideLightboxRawPlaceholder() {
+    const card = document.getElementById("lbRawPlaceholder");
+    if (card) {
+      card.classList.add("hidden");
+      card.innerHTML = "";
+    }
+  }
+
+  function showLightboxRawPlaceholder(cur) {
+    const img = document.getElementById("lightboxImg");
+    if (img) {
+      img.classList.remove("pd-lb-blurup");
+      img.removeAttribute("src");
+      img.style.display = "none";
+    }
+    const card = document.getElementById("lbRawPlaceholder");
+    if (!card || !cur) return;
+    const badge = getFormatBadge(cur) || "RAW";
+    const ts = cur.imageMediaMetadata?.time || cur.modifiedTimeRaw || cur.modifiedTime || "";
+    const metaParts = [];
+    if (cur.size) {
+      metaParts.push(_ctx?.formatBytes ? _ctx.formatBytes(cur.size) : `${cur.size} B`);
+    }
+    if (ts) metaParts.push(ts);
+    card.innerHTML = `
+      <span class="pd-lb-raw-badge">${escapeHtml(badge)}</span>
+      <div class="pd-lb-raw-name">${escapeHtml(cur.name || "")}</div>
+      <div class="pd-lb-raw-meta">${escapeHtml(metaParts.join(" · ") || "RAW Asset")}</div>
+      <div class="pd-lb-raw-actions">
+        <button type="button" class="btn-primary" id="lbRawEditorBtn">🎨 Mở trong Editor</button>
+        <button type="button" class="btn-secondary" id="lbRawDownloadBtn">↓ Tải về</button>
+        <button type="button" class="btn-secondary" id="lbRawRevealBtn">📂 Hiện trong Explorer/Finder</button>
+      </div>
+    `;
+    card.classList.remove("hidden");
+    const acct = _ctx?.getLightboxState?.()?.accountEmail || _ctx?.getLastAuthEmail?.() || "";
+    document.getElementById("lbRawEditorBtn")?.addEventListener("click", () => {
+      pauseLightboxSlideshow();
+      openInEditor([cur], acct);
+    });
+    document.getElementById("lbRawDownloadBtn")?.addEventListener("click", () => {
+      document.getElementById("lbDownloadBtn")?.click();
+    });
+    document.getElementById("lbRawRevealBtn")?.addEventListener("click", () => {
+      revealEditFile(cur, acct);
+    });
+  }
+
+  function abortLightboxPrefetch() {
+    if (_lbPrefetchTimer) {
+      clearTimeout(_lbPrefetchTimer);
+      _lbPrefetchTimer = null;
+    }
+    for (const pre of _lbPrefetchImgs) {
+      pre.onload = null;
+      pre.onerror = null;
+      pre.src = "";
+    }
+    _lbPrefetchImgs = [];
+  }
+
+  function scheduleLightboxPrefetch(seq) {
+    abortLightboxPrefetch();
+    const lb = _ctx?.getLightboxState?.();
+    const items = lb?.items || [];
+    if (items.length <= 1) return;
+    _lbPrefetchTimer = setTimeout(() => {
+      _lbPrefetchTimer = null;
+      const curLb = _ctx?.getLightboxState?.();
+      if (!curLb?.open || seq !== curLb.renderSeq) return;
+      const curItems = curLb.items || [];
+      if (curItems.length <= 1) return;
+      const offsets = [1, 2, -1];
+      const seen = new Set();
+      for (const off of offsets) {
+        const idx = (curLb.index + off + curItems.length) % curItems.length;
+        const target = curItems[idx];
+        if (!target || seen.has(target.id)) continue;
+        if (!target.thumbnailLink && !target.from_cache) continue;
+        seen.add(target.id);
+        const url = buildProxyImageUrl(target, 2048, curLb.accountEmail);
+        if (!url) continue;
+        const pre = new Image();
+        pre.referrerPolicy = "no-referrer";
+        pre.src = url;
+        _lbPrefetchImgs.push(pre);
+      }
+    }, 150);
+  }
+
   // --- 3. Public Extension Contracts ---
   window.PhotoDriveHooks = {
     onInit,
@@ -1796,6 +2015,19 @@
     classifyMedia,
     getFormatBadge,
     isLightboxInspectable,
+    syncSlideshowUi,
+    toggleLightboxSlideshow,
+    scheduleLightboxSlideshowStep,
+    clearLightboxSlideshowTimer,
+    pauseLightboxSlideshow,
+    isPreviewableLightboxItem,
+    initLightboxSlideshow,
+    setLightboxSlideshowSec,
+    handleLightboxNoThumb,
+    showLightboxRawPlaceholder,
+    hideLightboxRawPlaceholder,
+    scheduleLightboxPrefetch,
+    abortLightboxPrefetch,
   };
 
   window.PhotoDriveGallery = {

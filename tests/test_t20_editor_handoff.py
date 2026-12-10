@@ -573,6 +573,7 @@ class TestEditorHandoffManager:
         assert list(edit_cache.rglob("*.part.*")) == []
 
 
+@pytest.mark.browser
 class TestEditorHandoffUI:
     """Seam 3: Playwright tests for Mod+E guards, conflict modals, and Settings controls."""
 

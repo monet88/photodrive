@@ -418,6 +418,7 @@ def test_clipboard_suppression_watcher_vs_manual_paste(tmp_path: Path, monkeypat
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.browser
 def test_seam3_auto_share_ui_watcher_and_toasts():
     state = default_initial_state()
     state["settings"]["clipboard_watch"] = True
