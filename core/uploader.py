@@ -260,26 +260,46 @@ class DriveExplorer:
         )
         return created
 
-    def get_or_create_share_link(self, file_id: str, account_email: str = "") -> str:
+    @staticmethod
+    def _is_http_403(exc: Exception) -> bool:
+        resp = getattr(exc, "resp", None)
+        if getattr(resp, "status", None) == 403:
+            return True
+        if getattr(exc, "status_code", None) == 403:
+            return True
+        return False
+
+    def get_or_create_share_link_detail(self, file_id: str, account_email: str = "") -> dict[str, Any]:
         svc = self._require_service(account_email)
-        perms = (
-            svc.permissions()
-            .list(fileId=file_id, fields="permissions(id,type,role)", supportsAllDrives=True)
-            .execute()
-        )
-        has_anyone = any(p.get("type") == "anyone" for p in perms.get("permissions", []))
-        if not has_anyone:
-            svc.permissions().create(
-                fileId=file_id,
-                body={"type": "anyone", "role": "reader"},
-                supportsAllDrives=True,
-            ).execute()
+        permission_warning = False
+        try:
+            perms = (
+                svc.permissions()
+                .list(fileId=file_id, fields="permissions(id,type,role)", supportsAllDrives=True)
+                .execute()
+            )
+            has_anyone = any(p.get("type") == "anyone" for p in perms.get("permissions", []))
+            if not has_anyone:
+                svc.permissions().create(
+                    fileId=file_id,
+                    body={"type": "anyone", "role": "reader"},
+                    supportsAllDrives=True,
+                ).execute()
+        except Exception as exc:
+            if self._is_http_403(exc):
+                permission_warning = True
+            else:
+                raise
         meta = (
             svc.files()
             .get(fileId=file_id, fields="webViewLink", supportsAllDrives=True)
             .execute()
         )
-        return meta.get("webViewLink") or f"https://drive.google.com/open?id={file_id}"
+        link = meta.get("webViewLink") or f"https://drive.google.com/open?id={file_id}"
+        return {"link": link, "permission_warning": permission_warning}
+
+    def get_or_create_share_link(self, file_id: str, account_email: str = "") -> str:
+        return self.get_or_create_share_link_detail(file_id, account_email=account_email)["link"]
 
     def rename_item(self, file_id: str, new_name: str, account_email: str = "") -> None:
         svc = self._require_service(account_email)
@@ -477,6 +497,8 @@ class UploadJob:
     error_message: str = ""
     interrupted_by_shutdown: bool = field(default=False, repr=False)
     account_email: str = ""
+    top_level_ids: list[dict[str, str]] = field(default_factory=list)
+    auto_copy_share_link: bool = True
     tasks: list[UploadFileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -512,12 +534,14 @@ class UploadJob:
             "upload_workers": self.upload_workers,
             "conflict_mode": self.conflict_mode,
             "account_email": self.account_email,
+            "top_level_ids": list(self.top_level_ids),
+            "auto_copy_share_link": bool(self.auto_copy_share_link),
         }
 
     def to_history_dict(self) -> dict[str, Any]:
         d = self.to_dict()
-        # Only persist per-file resumable task state while job is unfinished/resumable
-        if self.status in ("queued", "preparing", "uploading", "paused", "error") and self.tasks:
+        # Persist resumable task state for unfinished jobs or partial failures
+        if (self.status in ("queued", "preparing", "uploading", "paused", "error") or self.failed_files > 0) and self.tasks:
             d["tasks"] = [t.to_dict() for t in self.tasks]
         return d
 
@@ -572,6 +596,12 @@ class UploadManager:
             return "unknown", task.uploaded_offset
 
         if resp.status_code in (200, 201):
+            try:
+                meta = resp.json()
+                if isinstance(meta, dict) and meta.get("id"):
+                    setattr(task, "_resumed_file_id", str(meta["id"]))
+            except Exception:
+                pass
             return "ok", task.size
         if resp.status_code == 308:
             next_off = self._parse_range_next_offset(resp.headers.get("Range"))
@@ -674,6 +704,12 @@ class UploadManager:
                     error_message=item.get("error_message") or "",
                     interrupted_by_shutdown=interrupted,
                     account_email=item.get("account_email") or "",
+                    top_level_ids=[
+                        {"id": str(x["id"]), "name": str(x.get("name") or "")}
+                        for x in (item.get("top_level_ids") or [])
+                        if isinstance(x, dict) and x.get("id")
+                    ],
+                    auto_copy_share_link=bool(item.get("auto_copy_share_link", True)),
                     tasks=tasks,
                 )
                 if job.status == "paused":
@@ -765,10 +801,12 @@ class UploadManager:
         conflict_mode: str = "skip_same",
         notify_on_done: bool = True,
         account_email: str = "",
+        auto_copy_share_link: bool = True,
     ) -> dict[str, Any]:
         jid = uuid.uuid4().hex[:10]
         first_name = Path(local_paths[0]).name if local_paths else "Upload"
         title = first_name if len(local_paths) == 1 else f"{first_name} (+{len(local_paths) - 1} mục)"
+        pinned_email = account_email or (self.auth.get_active_email() if hasattr(self.auth, "get_active_email") else "") or ""
         job = UploadJob(
             job_id=jid,
             local_paths=local_paths,
@@ -777,7 +815,8 @@ class UploadManager:
             upload_workers=max(1, min(12, int(upload_workers or 4))),
             conflict_mode=conflict_mode,
             notify_on_done=notify_on_done,
-            account_email=account_email or "",
+            account_email=pinned_email,
+            auto_copy_share_link=bool(auto_copy_share_link),
             title=title,
         )
         with self._queue_cond:
@@ -1331,6 +1370,7 @@ class UploadManager:
                     root_drive_id = self._ensure_drive_folder(
                         svc, job.target_folder_id, p.name, folder_cache, account_email=job.account_email
                     )
+                    self._record_top_level_id(job, root_drive_id, p.name)
                     for dirpath, _, filenames in os.walk(p):
                         if self._is_stopped(job):
                             break
@@ -1368,8 +1408,7 @@ class UploadManager:
             job.uploaded_bytes = 0
 
         if not job.tasks:
-            job.status = "done"
-            self._emit_jobs()
+            self._finalize_job(job, notify=False)
             return
 
         # Reconcile uploaded_bytes & pending list accurately (important when resuming after restart)
@@ -1385,8 +1424,9 @@ class UploadManager:
         job.uploaded_bytes = sum(t.size if t.completed else t.uploaded_offset for t in job.tasks)
 
         if not pending:
-            job.status = "done"
-            self._emit_jobs()
+            done_total = job.completed_files + job.skipped_files
+            msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file"
+            self._finalize_job(job, notify=bool(job.notify_on_done), log_message=msg)
             return
 
         # Pre-check existing files only for Drive folders still having pending uploads
@@ -1522,14 +1562,99 @@ class UploadManager:
         if job.failed_files > 0 and job.completed_files == 0:
             job.status = "error"
             job.error_message = f"Thất bại {job.failed_files}/{job.total_files} file"
+            self._emit_jobs()
+            if job.auto_copy_share_link:
+                self.on_event(
+                    "upload_auto_shared",
+                    {
+                        "ok": False,
+                        "skipped_partial": True,
+                        "job_id": job.job_id,
+                        "title": job.title,
+                        "failed_files": job.failed_files,
+                    },
+                )
         else:
-            job.status = "done"
             done_total = job.completed_files + job.skipped_files
             msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
-            self._log("success", msg)
-            if job.notify_on_done:
-                notify_desktop("DriveFlow — Tải lên xong", msg)
+            self._finalize_job(job, notify=bool(job.notify_on_done), log_message=msg)
+
+    def _record_top_level_id(self, job: UploadJob, file_id: str, name: str) -> None:
+        fid = str(file_id or "").strip()
+        if not fid:
+            return
+        with self._lock:
+            if any(item.get("id") == fid for item in job.top_level_ids):
+                return
+            job.top_level_ids.append({"id": fid, "name": str(name or "")})
+
+    def _auto_share_job(self, job: UploadJob) -> None:
+        try:
+            explorer = DriveExplorer(auth=self.auth)
+            links: list[dict[str, Any]] = []
+            permission_warning = False
+            for entry in list(job.top_level_ids):
+                fid = entry.get("id") or ""
+                name = entry.get("name") or fid
+                if not fid:
+                    continue
+                detail = explorer.get_or_create_share_link_detail(fid, account_email=job.account_email)
+                if detail.get("permission_warning"):
+                    permission_warning = True
+                links.append({"id": fid, "name": name, "link": detail["link"]})
+            if not links:
+                return
+            text = (
+                links[0]["link"]
+                if len(links) == 1
+                else "\n".join(f"{item['name']}: {item['link']}" for item in links)
+            )
+            self.on_event(
+                "upload_auto_shared",
+                {
+                    "ok": True,
+                    "job_id": job.job_id,
+                    "title": job.title,
+                    "text": text,
+                    "links": links,
+                    "count": len(links),
+                    "permission_warning": permission_warning,
+                },
+            )
+        except Exception as exc:
+            self.on_event(
+                "upload_auto_shared",
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "job_id": job.job_id,
+                    "title": job.title,
+                },
+            )
+
+    def _finalize_job(self, job: UploadJob, *, notify: bool = True, log_message: str = "") -> None:
+        job.status = "done"
+        if log_message:
+            self._log("success", log_message)
+        if notify and job.notify_on_done:
+            notify_desktop("DriveFlow — Tải lên xong", log_message or f"Tải lên hoàn tất '{job.title}'")
         self._emit_jobs()
+        if not job.auto_copy_share_link:
+            return
+        if job.failed_files > 0:
+            self.on_event(
+                "upload_auto_shared",
+                {
+                    "ok": False,
+                    "skipped_partial": True,
+                    "job_id": job.job_id,
+                    "title": job.title,
+                    "failed_files": job.failed_files,
+                },
+            )
+            return
+        if job.top_level_ids:
+            self._auto_share_job(job)
 
     def _emit_uploaded_item(
         self,
@@ -1538,7 +1663,7 @@ class UploadManager:
         mime_type: str,
         overwrite_id: Optional[str] = None,
         account_email: str = "",
-    ) -> None:
+    ) -> str:
         """Emit complete Drive item payload to Explorer right as each uploaded file completes."""
         meta: dict[str, Any] = {}
         try:
@@ -1549,7 +1674,7 @@ class UploadManager:
             meta = {}
         file_id = meta.get("id") or overwrite_id or ""
         if not file_id:
-            return
+            return ""
         mod_raw = meta.get("modifiedTime") or ""
         self.on_event(
             "explorer_item_added",
@@ -1572,6 +1697,7 @@ class UploadManager:
                 },
             },
         )
+        return str(file_id)
 
     def _upload_one(
         self,
@@ -1597,6 +1723,8 @@ class UploadManager:
             return "error", err
         if existing:
             if job.conflict_mode == "skip_all":
+                if task.drive_parent_id == job.target_folder_id and existing.get("id"):
+                    self._record_top_level_id(job, existing["id"], existing.get("name") or task.name)
                 delta = task.size - task.uploaded_offset
                 if delta:
                     on_task_chunk(delta, counted_for_speed=False)
@@ -1606,9 +1734,13 @@ class UploadManager:
                 task.status = "skipped"
                 return "skipped", ""
             elif job.conflict_mode == "skip_same":
-                if int(existing.get("size") or -1) == task.size:
+                raw_size = existing.get("size")
+                existing_size = int(raw_size) if raw_size is not None else -1
+                if existing_size == task.size:
                     remote_md5 = existing.get("md5Checksum")
                     if not remote_md5 or compute_file_md5(task.local_path) == remote_md5:
+                        if task.drive_parent_id == job.target_folder_id and existing.get("id"):
+                            self._record_top_level_id(job, existing["id"], existing.get("name") or task.name)
                         delta = task.size - task.uploaded_offset
                         if delta:
                             on_task_chunk(delta, counted_for_speed=False)
@@ -1646,6 +1778,9 @@ class UploadManager:
                 if task.session_uri and needs_offset_sync and task.size > 0:
                     state, next_off = self._query_resume_offset(sess, task, token=token)
                     if state == "ok":
+                        resumed_fid = getattr(task, "_resumed_file_id", "")
+                        if resumed_fid and task.drive_parent_id == job.target_folder_id:
+                            self._record_top_level_id(job, resumed_fid, task.name)
                         reconcile_offset(task.size)
                         task.completed = True
                         task.status = "done"
@@ -1715,7 +1850,9 @@ class UploadManager:
                     task.completed = True
                     task.status = "done"
                     task.overwritten = bool(overwrite_id)
-                    self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                    fid = self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                    if fid and task.drive_parent_id == job.target_folder_id:
+                        self._record_top_level_id(job, fid, task.name)
                     return "ok", ""
 
                 with open(task.local_path, "rb") as f:
@@ -1775,7 +1912,9 @@ class UploadManager:
                             task.status = "done"
                             task.overwritten = bool(overwrite_id)
                             consecutive_errors = 0
-                            self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                            fid = self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                            if fid and task.drive_parent_id == job.target_folder_id:
+                                self._record_top_level_id(job, fid, task.name)
                             return "ok", ""
 
                         if put_resp.status_code == 308:
