@@ -159,7 +159,7 @@ Name: "autostart"; Description: "Tự khởi động ẩn cùng Windows (chạy 
 Source: "{#MyAppSource}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\DriveFlow"; Filename: "{app}\DriveFlow.exe"
+Name: "{autoprograms}\DriveFlow"; Filename: "{app}\DriveFlow.exe"; AppUserModelID: "PhotoDrive.Gallery"
 Name: "{autoprograms}\Trang chủ DriveFlow"; Filename: "https://hoangdiep99.github.io/DriveFlow/"
 Name: "{autoprograms}\Gỡ cài đặt DriveFlow"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\DriveFlow"; Filename: "{app}\DriveFlow.exe"; Tasks: desktopicon
