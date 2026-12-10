@@ -306,7 +306,7 @@ class DriveCleaner:
         self._change_token: str = ""
         self._last_result: Optional[dict[str, Any]] = None
         self._search_dirty: bool = True
-        self._search_index: list[tuple[str, str, str, str, bool, int, str, str, str, str, str]] = []
+        self._search_index: list[tuple[Any, ...]] = []
         self._search_folders: dict[str, dict[str, Any]] = {}
         self._search_trail_cache: dict[str, tuple[str, list[dict[str, str]]]] = {}
         cfg_dir = getattr(auth, "config_dir", None) or get_config_dir()
@@ -767,6 +767,9 @@ class DriveCleaner:
                         "md5Checksum": f.get("md5Checksum") or "",
                         "parents": list(f.get("parents") or []),
                         "modifiedTime": f.get("modifiedTime") or "",
+                        "modifiedTimeRaw": f.get("modifiedTime") or "",
+                        "thumbnailVersion": f.get("thumbnailVersion") or "",
+                        "imageMediaMetadata": f.get("imageMediaMetadata") or {},
                     }
                 changes_applied += 1
 
@@ -976,7 +979,7 @@ class DriveCleaner:
             scanned_at = (self._last_result or {}).get("scanned_at") or ""
 
             folders: dict[str, dict[str, Any]] = {}
-            index: list[tuple[str, str, str, str, bool, int, str, str, str, str, str]] = []
+            index: list[tuple[Any, ...]] = []
             for it in raw_items:
                 if it.get("trashed"):
                     continue
@@ -993,9 +996,13 @@ class DriveCleaner:
                 if parent_id == root_id:
                     parent_id = "root"
                 size = int(it.get("size") or it.get("quotaBytesUsed") or 0)
-                mod_str = (it.get("modifiedTime") or "")[:16].replace("T", " ")
+                mod_raw = it.get("modifiedTimeRaw") or it.get("modifiedTime") or ""
+                mod_str = mod_raw[:16].replace("T", " ")
                 thumb = it.get("thumbnailLink") or ""
                 web_link = it.get("webViewLink") or f"https://drive.google.com/open?id={fid}"
+                md5 = it.get("md5Checksum") or ""
+                thumb_ver = it.get("thumbnailVersion") or ""
+                img_meta = it.get("imageMediaMetadata") or {}
                 index.append((
                     fid,
                     name,
@@ -1008,6 +1015,10 @@ class DriveCleaner:
                     parent_id or "root",
                     thumb,
                     web_link,
+                    mod_raw,
+                    md5,
+                    thumb_ver,
+                    img_meta,
                 ))
 
             self._search_index = index
@@ -1099,7 +1110,23 @@ class DriveCleaner:
         cap = max(1, limit)
         results: list[dict[str, Any]] = []
         for _, _, _, idx in scored[:cap]:
-            fid, name, _, _, is_folder, size, mod_str, mime, parent_id, thumb, web_link = index[idx]
+            (
+                fid,
+                name,
+                _,
+                _,
+                is_folder,
+                size,
+                mod_str,
+                mime,
+                parent_id,
+                thumb,
+                web_link,
+                mod_raw,
+                md5,
+                thumb_ver,
+                img_meta,
+            ) = index[idx]
             folder_path, breadcrumbs = resolve_location(parent_id)
             results.append(
                 {
@@ -1109,6 +1136,10 @@ class DriveCleaner:
                     "is_folder": is_folder,
                     "size": size,
                     "modifiedTime": mod_str,
+                    "modifiedTimeRaw": mod_raw,
+                    "md5Checksum": md5,
+                    "thumbnailVersion": thumb_ver,
+                    "imageMediaMetadata": img_meta,
                     "webViewLink": web_link,
                     "shared": False,
                     "thumbnailLink": thumb,

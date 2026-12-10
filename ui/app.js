@@ -1,4 +1,44 @@
 const $ = (id) => document.getElementById(id);
+const extraModalIds = new Set();
+
+function isMacPlatform() {
+  const plat = (typeof navigator !== "undefined" && navigator.platform) || "";
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  return /^Mac/i.test(plat) || /Macintosh|Mac OS X/i.test(ua);
+}
+
+function isModKey(e) {
+  if (!e) return false;
+  return isMacPlatform() ? Boolean(e.metaKey) : Boolean(e.ctrlKey);
+}
+
+function isExplorerVisible() {
+  const tab = $("tabExplorer");
+  const card = $("explorerCard");
+  if (!tab || tab.classList.contains("hidden")) return false;
+  if (!card || card.classList.contains("hidden")) return false;
+  return true;
+}
+
+function hasOpenModal() {
+  const baseIds = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "lightboxModal", "loginGuideModal"];
+  for (const id of baseIds) {
+    const el = $(id);
+    if (el && !el.classList.contains("hidden")) return true;
+  }
+  for (const id of extraModalIds) {
+    const el = $(id);
+    if (el && !el.classList.contains("hidden")) return true;
+  }
+  return false;
+}
+
+window.PhotoDriveHelpers = {
+  isMacPlatform,
+  isModKey,
+  isExplorerVisible,
+  hasOpenModal,
+};
 
 let currentSettings = {
   download_dir: "",
@@ -175,6 +215,7 @@ window.onBackendEvent = function (type, payload) {
     renderAuthStatus(payload);
     const newEmail = payload.connected === "true" || payload.connected === true ? (payload.email || "__connected__") : "";
     if (newEmail !== lastAuthEmail) {
+      const prevEmail = lastAuthEmail;
       lastAuthEmail = newEmail;
       expTreeLoaded = false;
       treeChildrenMap = {};
@@ -184,6 +225,7 @@ window.onBackendEvent = function (type, payload) {
       cleanerResult = null;
       cleanerSelectedIds.clear();
       $("cleanerQuotaWrap")?.classList.add("hidden");
+      window.PhotoDriveHooks?.onAccountChanged?.(newEmail, prevEmail);
       if (!$("tabExplorer").classList.contains("hidden")) {
         if (expLayoutMode === "dual") {
           initDualExplorer(true);
@@ -236,25 +278,31 @@ window.onBackendEvent = function (type, payload) {
     handleExplorerItemAdded(payload);
   } else if (type === "explorer_items_batch") {
     handleExplorerItemsBatch(payload);
+  } else {
+    window.PhotoDriveHooks?.onBackendEvent?.(type, payload);
   }
 };
 
 function showUpdateBanner(info, force = false) {
-  if (!info || !info.has_update) return;
+  const banner = $("updateBanner");
+  if (!banner || !info || !info.has_update) return;
   if (!force && info.tag && dismissedUpdateTag === info.tag) return;
   pendingUpdateInfo = info;
   const dlBtn = $("updateDownloadBtn");
-  dlBtn.disabled = false;
-  dlBtn.textContent = info.can_auto_install ? "⚡ Cập nhật ngay" : "Tải bản mới";
-  $("updateBannerText").textContent = `✨ Đã có bản mới DriveFlow v${info.latest_version} (hiện tại v${info.current_version})`;
-  $("updateBanner").classList.remove("hidden");
+  if (dlBtn) {
+    dlBtn.disabled = false;
+    dlBtn.textContent = info.can_auto_install ? "⚡ Cập nhật ngay" : "Tải bản mới";
+  }
+  const textEl = $("updateBannerText");
+  if (textEl) textEl.textContent = `✨ Đã có bản mới DriveFlow v${info.latest_version} (hiện tại v${info.current_version})`;
+  banner.classList.remove("hidden");
 }
 
 function handleUpdateProgress(prog) {
-  if (!prog) return;
   const banner = $("updateBanner");
   const textEl = $("updateBannerText");
   const dlBtn = $("updateDownloadBtn");
+  if (!prog || !banner || !textEl || !dlBtn) return;
   banner.classList.remove("hidden");
   const ver = prog.version ? ` v${prog.version}` : "";
 
@@ -1113,6 +1161,40 @@ async function init() {
     });
   }
   setLogsExpanded(Boolean(currentSettings.logs_expanded), false);
+  const hookContext = {
+    getSettings: () => currentSettings,
+    setSettings: (s) => {
+      if (s && typeof s === "object") currentSettings = s;
+    },
+    syncSettings: (patch) => {
+      if (patch && typeof patch === "object") Object.assign(currentSettings, patch);
+      return currentSettings;
+    },
+    getExpItemsCache: () => expItemsCache,
+    setExpItemsCache: (items) => {
+      expItemsCache = Array.isArray(items) ? items : [];
+    },
+    getExpSortedCache: () => expSortedCache,
+    setExpSortedCache: (items) => {
+      expSortedCache = Array.isArray(items) ? items : [];
+    },
+    getExpStack: () => expStack,
+    setExpStack: (stack) => {
+      expStack = Array.isArray(stack) && stack.length ? stack : [{ id: "root", name: "My Drive" }];
+    },
+    getLastAuthEmail: () => lastAuthEmail,
+    setLastAuthEmail: (email) => {
+      lastAuthEmail = email || "";
+    },
+    registerModal: (id) => {
+      if (id) extraModalIds.add(String(id));
+    },
+    isMacPlatform,
+    isModKey,
+    isExplorerVisible,
+    hasOpenModal,
+  };
+  window.PhotoDriveHooks?.onInit?.(state, currentSettings, hookContext);
   switchTab(currentSettings.active_tab || "download", false, true);
   if (lastAuthEmail && window.pywebview?.api?.cleaner_ensure_initial_scan) {
     window.pywebview.api.cleaner_ensure_initial_scan().catch(() => {});
@@ -1148,6 +1230,7 @@ $("pasteBtn").addEventListener("click", async () => {
 $("clipWatchBtn").addEventListener("click", async () => {
   currentSettings.clipboard_watch = !currentSettings.clipboard_watch;
   updateClipboardWatcher(currentSettings.clipboard_watch);
+  window.PhotoDriveHooks?.onSaveSettings?.(currentSettings);
   await window.pywebview.api.save_user_settings(currentSettings);
 });
 
@@ -1316,6 +1399,7 @@ $("saveSettingsBtn").addEventListener("click", async () => {
   currentSettings.export_google_docs = $("exportDocsCheck").checked;
   currentSettings.verify_md5 = $("verifyMd5Check").checked;
   currentSettings.notify_on_done = $("notifyDoneCheck").checked;
+  window.PhotoDriveHooks?.onSaveSettings?.(currentSettings);
   await window.pywebview.api.save_user_settings(currentSettings);
   closeModal();
 });
@@ -2428,10 +2512,7 @@ window.addEventListener(
 
     if ($("tabExplorer").classList.contains("hidden")) return;
     // Do not intercept keys while any modal dialog is open
-    const hasOpenModal = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "lightboxModal", "loginGuideModal"].some(
-      (id) => $(id) && !$(id).classList.contains("hidden")
-    );
-    if (hasOpenModal) return;
+    if (hasOpenModal()) return;
     const activeEl = document.activeElement;
     const isTypingInInput = activeEl && ["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName);
 
@@ -3237,7 +3318,7 @@ $("expUploadFolderBtn").addEventListener("click", async () => {
 });
 
 // Auto-update banner & manual check
-$("updateDownloadBtn").addEventListener("click", async () => {
+$("updateDownloadBtn")?.addEventListener("click", async () => {
   if (!pendingUpdateInfo?.download_url) return;
   if (pendingUpdateInfo.can_auto_install) {
     const active = await window.pywebview.api.get_active_transfers_count();
@@ -3262,48 +3343,16 @@ $("updateDownloadBtn").addEventListener("click", async () => {
     if (res && !res.ok && res.error) alert(res.error);
   }
 });
-$("updateWebBtn").addEventListener("click", () => {
+$("updateWebBtn")?.addEventListener("click", () => {
   window.pywebview.api.open_external_url(
     pendingUpdateInfo?.page_url || "https://hoangdiep99.github.io/DriveFlow/"
   );
 });
-$("updateDismissBtn").addEventListener("click", () => {
+$("updateDismissBtn")?.addEventListener("click", () => {
   if (pendingUpdateInfo?.tag) dismissedUpdateTag = pendingUpdateInfo.tag;
-  $("updateBanner").classList.add("hidden");
+  $("updateBanner")?.classList.add("hidden");
 });
-function triggerFocusUpdateCheck() {
-  const now = Date.now();
-  if (now - lastFocusUpdateCheck < 45000) return;
-  lastFocusUpdateCheck = now;
-  if (window.pywebview?.api?.check_updates_quiet) {
-    window.pywebview.api.check_updates_quiet();
-  }
-}
-window.addEventListener("focus", triggerFocusUpdateCheck);
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) triggerFocusUpdateCheck();
-});
-$("checkUpdateBtn").addEventListener("click", async () => {
-  const btn = $("checkUpdateBtn");
-  const oldText = btn.textContent;
-  btn.textContent = "Đang kiểm tra...";
-  btn.disabled = true;
-  try {
-    const res = await window.pywebview.api.check_updates();
-    if (res && res.has_update) {
-      showUpdateBanner(res, true);
-      const actionHint = res.can_auto_install ? 'Bấm "⚡ Cập nhật ngay"' : 'Bấm "Tải bản mới"';
-      alert(`Đã có bản mới DriveFlow v${res.latest_version}! ${actionHint} trên thanh thông báo để tự động cập nhật.`);
-    } else if (res && res.ok) {
-      alert(`Bạn đang dùng phiên bản mới nhất (v${res.current_version}).`);
-    } else {
-      alert("Không thể kiểm tra cập nhật lúc này. Vui lòng kiểm tra kết nối mạng.");
-    }
-  } finally {
-    btn.textContent = oldText;
-    btn.disabled = false;
-  }
-});
+// PhotoDrive: upstream auto-updater focus/visibility checks and #checkUpdateBtn are disabled.
 
 $("clearUploadDoneBtn").addEventListener("click", async () => {
   await window.pywebview.api.upload_clear_completed();

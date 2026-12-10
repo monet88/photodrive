@@ -26,22 +26,8 @@ COUNTER_BASE = "https://driveflow-counter.diephoang1295-801.workers.dev"
 
 
 def record_download_hit(url_or_filename: str, timeout: float = 2.0) -> bool:
-    """Increment the central Cloudflare download counter for an in-app update download."""
-    if not COUNTER_BASE or not url_or_filename:
-        return False
-    raw = str(url_or_filename).strip().split("?", 1)[0].rstrip("/")
-    filename = raw.rsplit("/", 1)[-1]
-    if not filename.lower().endswith((".exe", ".dmg")):
-        return False
-    try:
-        resp = requests.post(
-            f"{COUNTER_BASE.rstrip('/')}/hit/{filename}",
-            headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
-            timeout=timeout,
-        )
-        return 200 <= resp.status_code < 300
-    except Exception:
-        return False
+    """Disabled in PhotoDrive: never send external telemetry."""
+    return False
 
 
 def parse_version(tag: str) -> tuple[int, ...]:
@@ -203,16 +189,15 @@ def check_for_updates(
     timeout: int = 8,
     prefer_r2_only: bool = False,
 ) -> dict[str, Any]:
-    """Query R2 manifest first (fast & rate-limit free), falling back to GitHub Releases API."""
-    r2_info = _check_r2_manifest(current_version, timeout=min(timeout, 5))
-    if r2_info.get("ok") and (r2_info.get("has_update") or prefer_r2_only):
-        return r2_info
-
-    gh_info = _check_github_latest(current_version, timeout=timeout)
-    if gh_info.get("ok") and (gh_info.get("has_update") or not r2_info.get("ok")):
-        return gh_info
-
-    return r2_info if r2_info.get("ok") else gh_info
+    """Disabled in PhotoDrive so upstream DriveFlow releases never overwrite PhotoDrive."""
+    ver = current_version or APP_VERSION
+    return {
+        "ok": True,
+        "has_update": False,
+        "disabled": True,
+        "current_version": ver,
+        "latest_version": ver,
+    }
 
 
 class StallError(RuntimeError):
@@ -691,7 +676,8 @@ def download_installer(
     min_speed_bps: float = 35 * 1024,
     low_speed_grace: float = 10.0,
 ) -> Path:
-    """Download the Windows Inno Setup installer, ranking fastest mirror and auto-switching on stall."""
+    """Disabled in PhotoDrive: never download upstream DriveFlow installers."""
+    raise RuntimeError("Auto-updater is disabled in PhotoDrive.")
     update_dir = get_update_dir()
     update_dir.mkdir(parents=True, exist_ok=True)
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", version or "latest") or "latest"
@@ -797,11 +783,5 @@ def build_installer_command(installer_path: Path, autostart_enabled: bool = True
 
 
 def launch_windows_installer(installer_path: Path, autostart_enabled: bool = True) -> None:
-    """Spawn the downloaded Inno Setup installer detached so it survives DriveFlow exiting."""
-    cmd = build_installer_command(installer_path, autostart_enabled=autostart_enabled)
-    flags = 0
-    if platform.system() == "Windows":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
-    subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+    """Disabled in PhotoDrive: never spawn upstream DriveFlow installers."""
+    raise RuntimeError("Auto-updater is disabled in PhotoDrive.")

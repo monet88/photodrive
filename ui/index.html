@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DriveFlow — Tải nguyên thư mục</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="gallery.css" />
 </head>
 <body>
   <div class="app-shell" id="dropZone">
@@ -62,16 +63,6 @@
         </button>
       </div>
     </header>
-
-    <!-- Update Available Banner -->
-    <div class="update-banner hidden" id="updateBanner">
-      <span id="updateBannerText">✨ Đã có phiên bản DriveFlow mới!</span>
-      <div class="update-banner-actions">
-        <button class="btn-primary btn-sm" id="updateDownloadBtn">Tải bản mới</button>
-        <button class="btn-mini" id="updateWebBtn">Trang tải</button>
-        <button class="icon-close" id="updateDismissBtn" style="font-size:18px;">×</button>
-      </div>
-    </div>
 
     <!-- Mode Tabs -->
     <nav class="mode-tabs">
@@ -531,8 +522,7 @@
           </label>
         </div>
       </div>
-      <div class="modal-footer" style="justify-content: space-between;">
-        <button class="btn-secondary btn-sm" id="checkUpdateBtn">↻ Kiểm tra cập nhật</button>
+      <div class="modal-footer" style="justify-content: flex-end;">
         <button class="btn-primary" id="saveSettingsBtn">Lưu cài đặt</button>
       </div>
     </div>
@@ -637,6 +627,7 @@
     </div>
   </div>
 
+  <script src="gallery.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -8,6 +8,7 @@ import platform
 import re
 import socket
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,9 @@ _WINDOWS_RESERVED = {
 }
 
 
+_SETTINGS_LOCK = threading.Lock()
+
+
 def get_config_dir() -> Path:
     """Return the platform-appropriate configuration directory."""
     system = platform.system()
@@ -67,6 +71,36 @@ def get_config_dir() -> Path:
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
         path = Path(base) / "DriveDownloader"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_pixel_cache_dir() -> Path:
+    """Return the OS-native local cache directory for PhotoDrive Pixel Cache."""
+    system = platform.system()
+    if system == "Windows":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        path = Path(base) / "DriveDownloader" / "pixel_cache"
+    elif system == "Darwin":
+        path = Path.home() / "Library" / "Caches" / "DriveDownloader" / "pixel_cache"
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+        path = Path(base) / "DriveDownloader" / "pixel_cache"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_default_edit_cache_dir() -> Path:
+    """Return the dedicated OS-native Edit Cache directory (never Windows Pictures)."""
+    system = platform.system()
+    if system == "Windows":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        path = Path(base) / "DriveDownloader" / "PhotoDrive Edit Cache"
+    elif system == "Darwin":
+        path = Path.home() / "Library" / "Application Support" / "DriveDownloader" / "PhotoDrive Edit Cache"
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+        path = Path(base) / "DriveDownloader" / "PhotoDrive Edit Cache"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -137,6 +171,20 @@ def load_settings() -> dict[str, Any]:
         "upload_panel_height": 210,
         "exp_last_stack": [{"id": "root", "name": "My Drive"}],
         "exp_last_account": "",
+        # PhotoDrive UI state defaults
+        "gallery_mode": False,
+        "gallery_thumb_size": 200,
+        "gallery_fit_mode": "contain",
+        "gallery_media_filter": "all",
+        "lb_slideshow_sec": 3,
+        # PhotoDrive user settings defaults
+        "pixel_cache_max_mb": 150,
+        "edit_cache_dir": "",
+        "local_editor_path": "",
+        "local_editor_mode": "default",
+        "auto_copy_share_link": True,
+        "hide_legacy_cross_copy_controls": True,
+        "drivelink_exe_path": "",
     }
     if cfg_file.exists():
         try:
@@ -156,14 +204,20 @@ def load_settings() -> dict[str, Any]:
 
 
 def save_settings(settings: dict[str, Any]) -> None:
-    """Persist settings to disk atomically so power loss cannot corrupt JSON."""
-    cfg_file = get_config_dir() / "settings.json"
-    cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file = cfg_file.with_suffix(".json.tmp")
-    with tmp_file.open("w", encoding="utf-8") as f:
-        json.dump(settings, f, indent=2, ensure_ascii=False)
-        f.flush()
-    os.replace(tmp_file, cfg_file)
+    """Persist settings to disk atomically and thread-safely."""
+    with _SETTINGS_LOCK:
+        snapshot = dict(settings)
+        cfg_file = get_config_dir() / "settings.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = cfg_file.with_name(f"settings.json.tmp.{uuid.uuid4().hex}")
+        try:
+            with tmp_file.open("w", encoding="utf-8") as f:
+                json.dump(snapshot, f, indent=2, ensure_ascii=False)
+                f.flush()
+            os.replace(tmp_file, cfg_file)
+        except Exception:
+            tmp_file.unlink(missing_ok=True)
+            raise
 
 
 def estimate_eta_seconds(
