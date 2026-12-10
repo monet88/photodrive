@@ -28,6 +28,7 @@ from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
 from core.gallery_bridge import GalleryBridgeMixin, open_file_dialog, open_single_file_dialog
 from core.notifier import notify_desktop, trigger_power_action
+from core.pixel_cache import PixelCacheServer
 from core.transfer import CrossAccountTransferManager
 from core.updater import (
     check_for_updates,
@@ -87,6 +88,10 @@ class AppBridge(GalleryBridgeMixin):
         self._notified_update_tag = ""
         self._last_update_check_ts = 0.0
         self._update_check_lock = threading.Lock()
+        self._pixel_cache = PixelCacheServer(
+            max_mb=int(self._settings.get("pixel_cache_max_mb", 150) or 150),
+            auth=self._auth,
+        )
 
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
@@ -104,6 +109,19 @@ class AppBridge(GalleryBridgeMixin):
             except Exception:
                 pass
             self._instance_sock = None
+
+    def shutdown(self) -> None:
+        """Stop Pixel Cache server, flush job histories, and release single-instance socket."""
+        try:
+            self._pixel_cache.shutdown()
+        except Exception:
+            pass
+        for mgr in (self._manager, self._uploader, self._transfer):
+            try:
+                mgr.flush_history()
+            except Exception:
+                pass
+        self._close_instance_socket()
 
     def _emit_to_ui(self, event_type: str, payload: Any) -> None:
         if event_type == "queue_idle" and payload.get("status") == "done":
@@ -155,6 +173,7 @@ class AppBridge(GalleryBridgeMixin):
             "transfer_jobs": self._transfer.get_all_jobs(),
             "logs": self._manager.get_recent_logs(),
             "login_guide_url": guide_file.as_uri() if guide_file.exists() else "",
+            "gallery_proxy": self._pixel_cache.proxy_info(),
         }
 
     def read_clipboard(self) -> str:
@@ -317,6 +336,8 @@ class AppBridge(GalleryBridgeMixin):
             speed_mode=self._settings.get("speed_mode", "auto"),
         )
         set_autostart(bool(self._settings.get("auto_start_minimized", False)))
+        if "pixel_cache_max_mb" in cleaned:
+            self._pixel_cache.store.set_max_mb(self._settings["pixel_cache_max_mb"])
         return {"ok": True}
 
     def export_logs(self) -> dict[str, Any]:
@@ -587,6 +608,7 @@ class AppBridge(GalleryBridgeMixin):
             target = parse_single_link(folder_id) if "drive.google.com" in folder_id else None
             fid = target.item_id if target else (folder_id or "root")
             data = self._explorer.list_folder(fid, search_query, account_email=account_email)
+            self._pixel_cache.register_items(data.get("items", []), account_email=account_email)
             if not account_email or account_email == self._auth.get_active_email():
                 self._current_exp_folder_id = data["folder_id"]
                 self._current_exp_folder_name = data["folder_name"]
@@ -1236,8 +1258,7 @@ def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | Non
 
         def on_quit(icon, item) -> None:
             bridge._force_quit = True
-            bridge._manager.flush_history()
-            bridge._uploader.flush_history()
+            bridge.shutdown()
             icon.stop()
             window.destroy()
 
@@ -1376,7 +1397,7 @@ def main() -> None:
                 bridge._tray.stop()
             except Exception:
                 pass
-        bridge._close_instance_socket()
+        bridge.shutdown()
         return True
 
     def on_resized(width: int, height: int) -> None:
@@ -1432,7 +1453,10 @@ def main() -> None:
     window.events.moved += on_moved
     window.events.closing += on_closing
     _setup_tray(bridge, window)
-    webview.start(debug=False)
+    try:
+        webview.start(debug=False)
+    finally:
+        bridge.shutdown()
 
 
 if __name__ == "__main__":

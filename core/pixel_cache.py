@@ -1,0 +1,664 @@
+"""Authenticated loopback Pixel Cache HTTP proxy and partitioned disk LRU."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
+
+import requests
+
+from core.config import get_pixel_cache_dir
+
+_FIFE_SIZE_RE = re.compile(r"=s\d+(?:-[a-z0-9-]+)?$")
+_SAFE_KEY_RE = re.compile(r"[^a-zA-Z0-9._@-]+")
+_ROUTE_RE = re.compile(r"^/v1/([^/]+)/img/([^/]+)/([^/?]+)$")
+_TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+_FALLBACK_STATUSES = {400, 404}
+
+
+def clamp_pixel_cache_mb(value: Any, default: int = 150) -> int:
+    """Clamp Pixel Cache size limit to the supported 100..200 MB range."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(100, min(200, parsed))
+
+
+def normalize_account_key(account_email: str = "", auth: Any = None) -> str:
+    """Normalize account identity, resolving empty legacy emails via active account."""
+    raw = (account_email or "").strip().lower()
+    if not raw and auth is not None:
+        try:
+            raw = (auth.get_active_email() or "").strip().lower()
+        except Exception:
+            raw = ""
+    cleaned = _SAFE_KEY_RE.sub("_", raw)
+    return cleaned or "default"
+
+
+def rewrite_thumbnail_url(url: str, size: int) -> str:
+    """Safely rewrite a Google Drive thumbnailLink to the requested longest-edge size."""
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host.endswith(".googleusercontent.com") or host == "googleusercontent.com" or host.endswith(".ggpht.com") or host == "ggpht.com":
+        path = parts.path or ""
+        if _FIFE_SIZE_RE.search(path):
+            new_path = _FIFE_SIZE_RE.sub(f"=s{size}", path)
+        else:
+            new_path = f"{path}=s{size}"
+        return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+    query_params = parse_qs(parts.query, keep_blank_values=True)
+    if "sz" in query_params:
+        query_params["sz"] = [f"s{size}"]
+        new_query = urlencode(query_params, doseq=True)
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+    return url
+
+
+def build_thumbnail_fallback_urls(url: str, size: int) -> list[str]:
+    """Build ordered candidate upstream URLs with =s2048 -> =s1600 -> unmodified fallback."""
+    if not url:
+        return []
+    candidates = (
+        [rewrite_thumbnail_url(url, 2048), rewrite_thumbnail_url(url, 1600), url]
+        if size == 2048
+        else [rewrite_thumbnail_url(url, size), url]
+    )
+    seen: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in seen:
+            seen.append(candidate)
+    return seen
+
+
+def _pool_for_size(size: int) -> str:
+    return "grid" if size <= 400 else "lightbox"
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.tmp.{uuid.uuid4().hex}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(target: Path, payload: Any) -> None:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    _atomic_write_bytes(target, raw)
+
+
+class PixelCacheStore:
+    """Partitioned disk LRU cache (1/3 grid =s400, 2/3 lightbox =s2048) with atomic persistence."""
+
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        max_mb: int = 150,
+        auth: Any = None,
+        pool_caps_bytes: tuple[int, int] | None = None,
+    ) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else get_pixel_cache_dir()
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._auth = auth
+        self._max_mb = clamp_pixel_cache_mb(max_mb)
+        self._pool_caps_override = pool_caps_bytes
+        self._index_path = self.cache_dir / "index.json"
+        self._lock = threading.Lock()
+        self._pools: dict[str, OrderedDict[str, dict[str, Any]]] = {
+            "grid": OrderedDict(),
+            "lightbox": OrderedDict(),
+        }
+        self._pool_bytes: dict[str, int] = {"grid": 0, "lightbox": 0}
+        self._sweep_orphan_temps()
+        self._load_index()
+
+    def _pool_caps(self) -> tuple[int, int]:
+        if self._pool_caps_override is not None:
+            return self._pool_caps_override
+        total = self._max_mb * 1024 * 1024
+        grid_cap = total // 3
+        lightbox_cap = total - grid_cap
+        return grid_cap, lightbox_cap
+
+    def _cap_for_pool(self, pool: str) -> int:
+        grid_cap, lightbox_cap = self._pool_caps()
+        return grid_cap if pool == "grid" else lightbox_cap
+
+    def _sweep_orphan_temps(self) -> None:
+        try:
+            for item in self.cache_dir.iterdir():
+                if ".tmp." in item.name and item.is_file():
+                    try:
+                        item.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def make_key(account_key: str, file_id: str, version: str, size: int) -> str:
+        raw = f"{account_key}\n{file_id}\n{version}\n{size}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def normalize_account(self, account_email: str = "") -> str:
+        return normalize_account_key(account_email, auth=self._auth)
+
+    def _load_index(self) -> None:
+        with self._lock:
+            self._pools = {"grid": OrderedDict(), "lightbox": OrderedDict()}
+            self._pool_bytes = {"grid": 0, "lightbox": 0}
+            if not self._index_path.exists():
+                return
+            try:
+                data = json.loads(self._index_path.read_text(encoding="utf-8"))
+            except Exception:
+                return
+            if not isinstance(data, dict):
+                return
+            entries = data.get("entries")
+            if not isinstance(entries, list):
+                return
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                key = str(entry.get("key") or "")
+                pool = entry.get("pool")
+                rel = str(entry.get("rel") or "")
+                if not key or pool not in ("grid", "lightbox") or not rel:
+                    continue
+                blob_path = self.cache_dir / rel
+                if not blob_path.is_file():
+                    continue
+                try:
+                    size_bytes = blob_path.stat().st_size
+                except OSError:
+                    continue
+                rec = {
+                    "key": key,
+                    "pool": pool,
+                    "rel": rel,
+                    "size_bytes": size_bytes,
+                    "content_type": str(entry.get("content_type") or "image/jpeg"),
+                    "etag": str(entry.get("etag") or f'"{key[:16]}"'),
+                }
+                self._pools[pool][key] = rec
+                self._pool_bytes[pool] += size_bytes
+            evicted = self._evict_pool_locked("grid") or self._evict_pool_locked("lightbox")
+            if evicted:
+                self._persist_index_locked()
+
+    def _persist_index_locked(self) -> None:
+        entries = list(self._pools["grid"].values()) + list(self._pools["lightbox"].values())
+        _atomic_write_json(self._index_path, {"version": 1, "entries": entries})
+
+    def _evict_pool_locked(self, pool: str) -> bool:
+        cap = self._cap_for_pool(pool)
+        changed = False
+        od = self._pools[pool]
+        while self._pool_bytes[pool] > cap and od:
+            _, victim = od.popitem(last=False)
+            self._pool_bytes[pool] = max(0, self._pool_bytes[pool] - int(victim.get("size_bytes") or 0))
+            blob_path = self.cache_dir / str(victim.get("rel") or "")
+            try:
+                if blob_path.exists():
+                    blob_path.unlink()
+            except OSError:
+                pass
+            changed = True
+        return changed
+
+    def set_max_mb(self, max_mb: int) -> dict[str, int]:
+        with self._lock:
+            self._max_mb = clamp_pixel_cache_mb(max_mb)
+            self._pool_caps_override = None
+            changed = self._evict_pool_locked("grid") or self._evict_pool_locked("lightbox")
+            if changed:
+                self._persist_index_locked()
+            return self._stats_locked()
+
+    def get(
+        self, account_key: str, file_id: str, version: str, size: int
+    ) -> tuple[bytes, str, str] | None:
+        key = self.make_key(account_key, file_id, version, size)
+        pool = _pool_for_size(size)
+        with self._lock:
+            rec = self._pools[pool].get(key)
+            if not rec:
+                return None
+            blob_path = self.cache_dir / rec["rel"]
+            try:
+                data = blob_path.read_bytes()
+            except OSError:
+                self._pools[pool].pop(key, None)
+                self._pool_bytes[pool] = max(0, self._pool_bytes[pool] - int(rec.get("size_bytes") or 0))
+                self._persist_index_locked()
+                return None
+            self._pools[pool].move_to_end(key)
+            self._persist_index_locked()
+            return data, rec["content_type"], rec["etag"]
+
+    def put(
+        self,
+        account_key: str,
+        file_id: str,
+        version: str,
+        size: int,
+        data: bytes,
+        content_type: str,
+    ) -> str:
+        key = self.make_key(account_key, file_id, version, size)
+        pool = _pool_for_size(size)
+        etag = f'"{hashlib.sha256(data).hexdigest()[:32]}"'
+        rel = f"{pool}_{key}.bin"
+        blob_path = self.cache_dir / rel
+        cap = self._cap_for_pool(pool)
+        if len(data) > cap:
+            return etag
+
+        _atomic_write_bytes(blob_path, data)
+        with self._lock:
+            existing = self._pools[pool].pop(key, None)
+            if existing:
+                self._pool_bytes[pool] = max(0, self._pool_bytes[pool] - int(existing.get("size_bytes") or 0))
+            rec = {
+                "key": key,
+                "pool": pool,
+                "rel": rel,
+                "size_bytes": len(data),
+                "content_type": content_type,
+                "etag": etag,
+            }
+            self._pools[pool][key] = rec
+            self._pool_bytes[pool] += len(data)
+            self._evict_pool_locked(pool)
+            self._persist_index_locked()
+        return etag
+
+    def _stats_locked(self) -> dict[str, int]:
+        grid_bytes = self._pool_bytes["grid"]
+        lightbox_bytes = self._pool_bytes["lightbox"]
+        return {
+            "used_bytes": grid_bytes + lightbox_bytes,
+            "grid_bytes": grid_bytes,
+            "lightbox_bytes": lightbox_bytes,
+            "max_mb": self._max_mb,
+            "count": len(self._pools["grid"]) + len(self._pools["lightbox"]),
+        }
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return self._stats_locked()
+
+    def clear(self) -> dict[str, int]:
+        with self._lock:
+            for pool in ("grid", "lightbox"):
+                for rec in self._pools[pool].values():
+                    blob_path = self.cache_dir / str(rec.get("rel") or "")
+                    try:
+                        if blob_path.exists():
+                            blob_path.unlink()
+                    except OSError:
+                        pass
+                self._pools[pool].clear()
+                self._pool_bytes[pool] = 0
+            self._persist_index_locked()
+            return self._stats_locked()
+
+
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: Any, proxy: "PixelCacheServer") -> None:
+        self.proxy = proxy
+        super().__init__(server_address, RequestHandlerClass)
+
+
+class _PixelCacheHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # Suppress stderr logging so PyInstaller --windowed (sys.stderr is None) never crashes.
+        return
+
+    def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def _send_image(self, data: bytes, content_type: str, etag: str) -> None:
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        common_headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=86400, immutable",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+        }
+        if inm and (inm == etag or inm == "*"):
+            self._send_empty(304, common_headers)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in common_headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def do_GET(self) -> None:
+        proxy: PixelCacheServer = self.server.proxy  # type: ignore[attr-defined]
+        expected_host = f"127.0.0.1:{proxy.port}"
+        host_header = (self.headers.get("Host") or "").strip()
+        if host_header != expected_host:
+            self._send_empty(403, {"Cache-Control": "no-store"})
+            return
+
+        parsed = urlsplit(self.path)
+        match = _ROUTE_RE.match(parsed.path)
+        if not match:
+            self._send_empty(404, {"Cache-Control": "no-store"})
+            return
+
+        req_token, raw_account, raw_file_id = match.groups()
+        if not hmac.compare_digest(unquote(req_token), proxy.token):
+            self._send_empty(403, {"Cache-Control": "no-store"})
+            return
+
+        account_key = unquote(raw_account)
+        file_id = unquote(raw_file_id)
+        qs = parse_qs(parsed.query)
+        try:
+            size = int((qs.get("s") or ["400"])[0])
+        except ValueError:
+            size = 400
+        if size not in (400, 1600, 2048):
+            size = 400 if size <= 400 else 2048
+        version = (qs.get("v") or [""])[0]
+
+        status, payload = proxy.resolve_image(
+            account_key=account_key,
+            file_id=file_id,
+            version=version,
+            size=size,
+        )
+        if status == 200 and payload is not None:
+            data, content_type, etag = payload
+            self._send_image(data, content_type, etag)
+        elif status == 404:
+            self._send_empty(
+                404,
+                {
+                    "X-PhotoDrive-No-Thumb": "1",
+                    "Cache-Control": "no-store",
+                },
+            )
+        else:
+            self._send_empty(status, {"Cache-Control": "no-store"})
+
+
+class PixelCacheServer:
+    """Thread-safe loopback HTTP server backed by PixelCacheStore and Drive OAuth credentials."""
+
+    def __init__(
+        self,
+        store: PixelCacheStore | None = None,
+        auth: Any = None,
+        max_mb: int = 150,
+        session_factory: Any = None,
+    ) -> None:
+        self._auth = auth
+        self.store = store if store is not None else PixelCacheStore(max_mb=max_mb, auth=auth)
+        self.token = secrets.token_urlsafe(32)
+        self._session_factory = session_factory or requests.Session
+        self._thread_local = threading.local()
+        self._items_lock = threading.Lock()
+        self._items: dict[tuple[str, str], dict[str, str]] = {}
+        self._thumb_status: dict[tuple[str, str], str] = {}
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._fetch_sem = threading.Semaphore(6)
+        self._httpd = _LoopbackHTTPServer(("127.0.0.1", 0), _PixelCacheHandler, self)
+        self.port: int = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def proxy_info(self) -> dict[str, Any]:
+        return {
+            "base_url": self.base_url,
+            "token": self.token,
+            "port": self.port,
+        }
+
+    def image_url(
+        self, file_id: str, size: int = 400, account_email: str = "", version: str = ""
+    ) -> str:
+        acct = self.store.normalize_account(account_email)
+        ver = version
+        if not ver:
+            with self._items_lock:
+                meta = self._items.get((acct, file_id))
+                if meta:
+                    ver = meta.get("version") or ""
+        return f"{self.base_url}/v1/{self.token}/img/{acct}/{file_id}?s={size}&v={ver}"
+
+    def register_items(self, items: list[dict[str, Any]], account_email: str = "") -> None:
+        acct = self.store.normalize_account(account_email)
+        raw_email = (account_email or "").strip().lower()
+        if not raw_email and self._auth is not None:
+            try:
+                raw_email = (self._auth.get_active_email() or "").strip().lower()
+            except Exception:
+                raw_email = ""
+        with self._items_lock:
+            for it in items or []:
+                fid = str(it.get("id") or it.get("file_id") or "")
+                if not fid or it.get("is_folder"):
+                    continue
+                thumb = str(it.get("thumbnailLink") or "")
+                ver = str(it.get("thumbnailVersion") or it.get("modifiedTimeRaw") or "")
+                self._items[(acct, fid)] = {
+                    "thumbnailLink": thumb,
+                    "version": ver,
+                    "resourceKey": str(it.get("resourceKey") or ""),
+                    "account_email": raw_email,
+                }
+                if not thumb:
+                    self._thumb_status[(acct, fid)] = "no_thumb"
+
+    def get_thumb_status(self, file_id: str, account_email: str = "") -> str:
+        acct = self.store.normalize_account(account_email)
+        with self._items_lock:
+            return self._thumb_status.get((acct, file_id), "unknown")
+
+    def _get_session(self) -> Any:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = self._session_factory()
+            self._thread_local.session = sess
+        return sess
+
+    def _set_thumb_status(self, acct: str, file_id: str, status: str) -> None:
+        with self._items_lock:
+            self._thumb_status[(acct, file_id)] = status
+
+    def _fetch_upstream(
+        self,
+        account_key: str,
+        file_id: str,
+        version: str,
+        size: int,
+    ) -> tuple[int, tuple[bytes, str, str] | None]:
+        with self._items_lock:
+            meta = self._items.get((account_key, file_id))
+        if not meta or not meta.get("thumbnailLink"):
+            self._set_thumb_status(account_key, file_id, "no_thumb")
+            return 404, None
+
+        thumb_url = meta["thumbnailLink"]
+        acct_email = meta.get("account_email") or ""
+        resource_key = meta.get("resourceKey") or ""
+        effective_version = version or meta.get("version") or ""
+        candidates = build_thumbnail_fallback_urls(thumb_url, size)
+        session = self._get_session()
+
+        refreshed_token: str | None = None
+
+        def _auth_headers(use_refreshed: bool = False) -> dict[str, str]:
+            nonlocal refreshed_token
+            headers: dict[str, str] = {}
+            if self._auth is not None:
+                if use_refreshed:
+                    refreshed_token = self._auth.force_refresh_token(acct_email)
+                tok = (
+                    refreshed_token
+                    if refreshed_token is not None
+                    else self._auth.get_access_token_for_account(acct_email)
+                )
+                if tok:
+                    headers["Authorization"] = f"Bearer {tok}"
+            if resource_key:
+                headers["X-Goog-Drive-Resource-Keys"] = f"{file_id}/{resource_key}"
+            return headers
+
+        with self._fetch_sem:
+            for candidate in candidates:
+                retried_401 = False
+                for attempt in range(3):
+                    try:
+                        resp = session.get(
+                            candidate,
+                            headers=_auth_headers(use_refreshed=retried_401),
+                            timeout=15,
+                        )
+                    except requests.RequestException:
+                        if attempt < 2:
+                            time.sleep(0.05 * (2**attempt))
+                            continue
+                        self._set_thumb_status(account_key, file_id, "transient_error")
+                        return 502, None
+
+                    if resp.status_code == 401 and not retried_401 and self._auth is not None:
+                        retried_401 = True
+                        continue
+
+                    if resp.status_code in _FALLBACK_STATUSES:
+                        break  # try next fallback URL (=s2048 -> =s1600 -> original)
+
+                    if resp.status_code in _TRANSIENT_STATUSES:
+                        if attempt < 2:
+                            time.sleep(0.05 * (2**attempt))
+                            continue
+                        self._set_thumb_status(account_key, file_id, "transient_error")
+                        return 502, None
+
+                    if resp.status_code == 200:
+                        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                        if not ctype.startswith("image/"):
+                            self._set_thumb_status(account_key, file_id, "transient_error")
+                            return 502, None
+                        data = bytes(resp.content)
+                        etag = self.store.put(
+                            account_key, file_id, effective_version, size, data, ctype
+                        )
+                        self._set_thumb_status(account_key, file_id, "ok")
+                        return 200, (data, ctype, etag)
+
+                    self._set_thumb_status(account_key, file_id, "transient_error")
+                    return 502, None
+
+        self._set_thumb_status(account_key, file_id, "no_thumb")
+        return 404, None
+
+    def resolve_image(
+        self,
+        account_key: str,
+        file_id: str,
+        version: str,
+        size: int,
+    ) -> tuple[int, tuple[bytes, str, str] | None]:
+        with self._items_lock:
+            meta = self._items.get((account_key, file_id))
+        effective_version = version or (meta.get("version") if meta else "") or ""
+
+        cached = self.store.get(account_key, file_id, effective_version, size)
+        if cached is not None:
+            self._set_thumb_status(account_key, file_id, "ok")
+            return 200, cached
+
+        if not meta or not meta.get("thumbnailLink"):
+            self._set_thumb_status(account_key, file_id, "no_thumb")
+            return 404, None
+
+        sf_key = PixelCacheStore.make_key(account_key, file_id, effective_version, size)
+        with self._inflight_lock:
+            existing = self._inflight.get(sf_key)
+            if existing is None:
+                evt = threading.Event()
+                box: dict[str, Any] = {}
+                self._inflight[sf_key] = (evt, box)
+                leader = True
+            else:
+                evt, box = existing
+                leader = False
+
+        if not leader:
+            evt.wait(timeout=20)
+            return box.get("status", 502), box.get("payload")
+
+        try:
+            status, payload = self._fetch_upstream(account_key, file_id, effective_version, size)
+            box["status"] = status
+            box["payload"] = payload
+            return status, payload
+        finally:
+            with self._inflight_lock:
+                self._inflight.pop(sf_key, None)
+            evt.set()
+
+    def shutdown(self) -> None:
+        try:
+            self._httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            self._httpd.server_close()
+        except Exception:
+            pass

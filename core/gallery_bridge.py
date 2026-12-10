@@ -53,3 +53,23 @@ def open_single_file_dialog(window: Any, kind: str, **kwargs: Any) -> str:
 
 class GalleryBridgeMixin:
     """Mixin composing PhotoDrive gallery_* bridge methods into AppBridge."""
+
+    def gallery_proxy_info(self) -> dict[str, Any]:
+        """Return loopback Pixel Cache base URL, port, and session token."""
+        return self._pixel_cache.proxy_info()
+
+    def gallery_thumb_status(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+        """Return cached/last-observed thumbnail status for a Drive file."""
+        return {
+            "ok": True,
+            "file_id": file_id,
+            "status": self._pixel_cache.get_thumb_status(file_id, account_email=account_email),
+        }
+
+    def gallery_pixel_cache_stats(self) -> dict[str, Any]:
+        """Return partitioned Pixel Cache disk usage and limit."""
+        return {"ok": True, **self._pixel_cache.store.stats()}
+
+    def gallery_clear_pixel_cache(self) -> dict[str, Any]:
+        """Clear all cached thumbnails and Lightbox previews from disk."""
+        return {"ok": True, **self._pixel_cache.store.clear()}

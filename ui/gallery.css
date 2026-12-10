@@ -1,3 +1,21 @@
 /* PhotoDrive Gallery Mode, Lightbox, and Toast extensions.
  * Loaded after styles.css for cascade precedence.
  */
+
+.pd-pixel-cache-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.pd-pixel-cache-limit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.pd-pixel-cache-sublabel {
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+}
