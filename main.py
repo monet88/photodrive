@@ -87,6 +87,10 @@ class AppBridge(GalleryBridgeMixin):
         self._notified_update_tag = ""
         self._last_update_check_ts = 0.0
         self._update_check_lock = threading.Lock()
+        self._undo_trash_stash: dict[tuple[str, str], dict[str, Any]] = {}
+        self._undo_trash_descendants: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._undo_trash_lock = threading.Lock()
+        self._account_root_ids: dict[str, str] = {}
 
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
@@ -736,12 +740,105 @@ class AppBridge(GalleryBridgeMixin):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_trash(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+    def _resolve_account_email(self, account_email: str = "") -> str:
+        email = (account_email or "").strip()
+        if not email:
+            email = (self._auth.get_active_email() or "").strip()
+        return email
+
+    def _get_account_root_id(self, account_email: str) -> str:
+        key = (account_email or "").strip().lower()
+        if key and key in self._account_root_ids:
+            return self._account_root_ids[key]
+        root_id = ""
         try:
-            self._explorer.trash_item(file_id, account_email=account_email)
-            if not account_email or account_email == self._auth.get_active_email():
-                self._cleaner.sync_cache_trash([file_id])
-            return {"ok": True}
+            getter = getattr(self._explorer, "get_root_id", None)
+            if callable(getter):
+                root_id = str(getter(account_email=account_email) or "")
+        except Exception:
+            root_id = ""
+        if not root_id:
+            active = (self._auth.get_active_email() or "").strip().lower()
+            if not key or key == active:
+                root_id = str(getattr(self._cleaner, "_root_id", "") or "")
+        if key and root_id:
+            self._account_root_ids[key] = root_id
+        return root_id
+
+    @staticmethod
+    def _normalize_parent_id(parents: list[str] | None, root_id: str) -> str:
+        pid = (parents[0] if parents else "") or ""
+        if pid == "root" or (root_id and pid == root_id):
+            return "root"
+        return pid
+
+    def _fetch_trash_item_meta(self, file_id: str, account_email: str, root_id: str) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        try:
+            getter = getattr(self._explorer, "get_item_meta", None)
+            if callable(getter):
+                meta = getter(file_id, account_email=account_email) or {}
+        except Exception:
+            meta = {}
+        if not meta:
+            active = (self._auth.get_active_email() or "").strip().lower()
+            if not account_email or account_email.strip().lower() == active:
+                for it in getattr(self._cleaner, "_raw_items", []) or []:
+                    if it.get("id") == file_id:
+                        meta = it
+                        break
+        return {
+            "id": file_id,
+            "name": meta.get("name") or file_id,
+            "parent_id": self._normalize_parent_id(meta.get("parents"), root_id),
+        }
+
+    def _stash_removed_cleaner_items(
+        self,
+        resolved_email: str,
+        trashed_ids: list[str],
+        removed_items: list[dict[str, Any]],
+    ) -> None:
+        if not removed_items:
+            return
+        email_key = (resolved_email or "").strip().lower()
+        children_by_parent: dict[str, list[dict[str, Any]]] = {}
+        for it in removed_items:
+            for pid in it.get("parents") or []:
+                if pid:
+                    children_by_parent.setdefault(pid, []).append(it)
+        with self._undo_trash_lock:
+            for it in removed_items:
+                fid = it.get("id")
+                if fid:
+                    self._undo_trash_stash[(email_key, fid)] = dict(it)
+            for root_fid in trashed_ids:
+                desc: list[dict[str, Any]] = []
+                seen = {root_fid}
+                queue = [root_fid]
+                while queue:
+                    cur = queue.pop(0)
+                    for ch in children_by_parent.get(cur, ()):
+                        cid = ch.get("id")
+                        if cid and cid not in seen:
+                            seen.add(cid)
+                            desc.append(dict(ch))
+                            queue.append(cid)
+                if desc:
+                    self._undo_trash_descendants[(email_key, root_fid)] = desc
+
+    def explorer_trash(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+        resolved_email = self._resolve_account_email(account_email)
+        try:
+            root_id = self._get_account_root_id(resolved_email)
+            meta = self._fetch_trash_item_meta(file_id, resolved_email, root_id)
+            self._explorer.trash_item(file_id, account_email=resolved_email)
+            active = (self._auth.get_active_email() or "").strip().lower()
+            if not resolved_email or resolved_email.lower() == active:
+                removed = self._cleaner.sync_cache_trash([file_id]) or []
+                self._stash_removed_cleaner_items(resolved_email, [file_id], removed)
+            self._emit_to_ui("explorer_trashed", {"items": [meta], "account_email": resolved_email})
+            return {"ok": True, "account_email": resolved_email, "items": [meta]}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -749,27 +846,56 @@ class AppBridge(GalleryBridgeMixin):
         ids = [x for x in (file_ids or []) if x]
         if not ids:
             return {"ok": False}
+        resolved_email = self._resolve_account_email(account_email)
 
         def _run() -> None:
-            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang xoá {len(ids)} mục..."})
+            root_id = self._get_account_root_id(resolved_email)
+            self._emit_to_ui(
+                "explorer_op",
+                {
+                    "busy": True,
+                    "op": "trash",
+                    "message": f"Đang xoá {len(ids)} mục...",
+                    "done_count": 0,
+                    "total": len(ids),
+                    "account_email": resolved_email,
+                },
+            )
             err_msg = ""
             trashed_ok: list[str] = []
+            trashed_items: list[dict[str, Any]] = []
             for idx, fid in enumerate(ids, 1):
                 try:
-                    self._explorer.trash_item(fid, account_email=account_email)
+                    meta = self._fetch_trash_item_meta(fid, resolved_email, root_id)
+                    self._explorer.trash_item(fid, account_email=resolved_email)
                     trashed_ok.append(fid)
+                    trashed_items.append(meta)
                     if len(ids) > 1:
                         self._emit_to_ui(
                             "explorer_op",
-                            {"busy": True, "message": f"Đang xoá {idx}/{len(ids)} mục..."},
+                            {
+                                "busy": True,
+                                "op": "trash",
+                                "message": f"Đang xoá {idx}/{len(ids)} mục...",
+                                "done_count": idx,
+                                "total": len(ids),
+                                "account_email": resolved_email,
+                            },
                         )
                 except Exception as exc:
                     err_msg = str(exc)
-            if trashed_ok and (not account_email or account_email == self._auth.get_active_email()):
-                self._cleaner.sync_cache_trash(trashed_ok)
+            if trashed_ok:
+                active = (self._auth.get_active_email() or "").strip().lower()
+                if not resolved_email or resolved_email.lower() == active:
+                    removed = self._cleaner.sync_cache_trash(trashed_ok) or []
+                    self._stash_removed_cleaner_items(resolved_email, trashed_ok, removed)
+                self._emit_to_ui(
+                    "explorer_trashed",
+                    {"items": trashed_items, "account_email": resolved_email},
+                )
             self._emit_to_ui(
                 "explorer_op",
-                {"busy": False, "done": True, "refresh": True, "error": err_msg, "account_email": account_email},
+                {"busy": False, "done": True, "op": "trash", "error": err_msg, "account_email": resolved_email},
             )
 
         threading.Thread(target=_run, daemon=True).start()
@@ -1027,36 +1153,70 @@ class AppBridge(GalleryBridgeMixin):
         if url and url.startswith(("https://", "http://")):
             webbrowser.open(url)
 
-    def explorer_restore_many(self, file_ids: list[str]) -> dict[str, Any]:
+    def explorer_restore_many(self, file_ids: list[str], account_email: str = "") -> dict[str, Any]:
         ids = [x for x in (file_ids or []) if x]
+        resolved_email = self._resolve_account_email(account_email)
         if not ids:
-            return {"ok": False}
+            return {"ok": False, "restored": [], "failed": [], "account_email": resolved_email}
 
-        def _run() -> None:
-            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang khôi phục {len(ids)} mục..."})
-            err_msg = ""
-            for idx, fid in enumerate(ids, 1):
-                try:
-                    self._explorer.restore_item(fid)
-                    if len(ids) > 1:
-                        self._emit_to_ui(
-                            "explorer_op",
-                            {"busy": True, "message": f"Đang khôi phục {idx}/{len(ids)} mục..."},
-                        )
-                except Exception as exc:
-                    err_msg = str(exc)
-            self._emit_to_ui(
-                "explorer_op",
-                {"busy": False, "done": True, "refresh": True, "error": err_msg},
-            )
+        self._emit_to_ui(
+            "explorer_op",
+            {"busy": True, "op": "restore", "message": f"Đang khôi phục {len(ids)} mục...", "account_email": resolved_email},
+        )
+        err_msg = ""
+        restored: list[str] = []
+        failed: list[dict[str, str]] = []
+        for idx, fid in enumerate(ids, 1):
+            try:
+                self._explorer.restore_item(fid, account_email=resolved_email)
+                restored.append(fid)
+                if len(ids) > 1:
+                    self._emit_to_ui(
+                        "explorer_op",
+                        {
+                            "busy": True,
+                            "op": "restore",
+                            "message": f"Đang khôi phục {idx}/{len(ids)} mục...",
+                            "account_email": resolved_email,
+                        },
+                    )
+            except Exception as exc:
+                err_msg = str(exc)
+                failed.append({"id": fid, "error": err_msg})
 
-        threading.Thread(target=_run, daemon=True).start()
-        return {"ok": True, "async": True}
+        if restored:
+            email_key = resolved_email.lower()
+            restored_raw_items: list[dict[str, Any]] = []
+            with self._undo_trash_lock:
+                for fid in restored:
+                    raw = self._undo_trash_stash.pop((email_key, fid), None)
+                    if raw:
+                        restored_raw_items.append(raw)
+                    for desc in self._undo_trash_descendants.pop((email_key, fid), []):
+                        did = desc.get("id")
+                        if did:
+                            self._undo_trash_stash.pop((email_key, did), None)
+                        restored_raw_items.append(desc)
+            if restored_raw_items:
+                self._cleaner.sync_cache_restore(restored_raw_items, account_email=resolved_email)
+
+        self._emit_to_ui(
+            "explorer_op",
+            {"busy": False, "done": True, "op": "restore", "error": err_msg, "account_email": resolved_email},
+        )
+        return {
+            "ok": len(restored) > 0 and not failed,
+            "restored": restored,
+            "failed": failed,
+            "account_email": resolved_email,
+            **({"error": err_msg} if err_msg else {}),
+        }
 
     def explorer_delete_permanent_many(self, file_ids: list[str]) -> dict[str, Any]:
         ids = [x for x in (file_ids or []) if x]
         if not ids:
             return {"ok": False}
+        self._emit_to_ui("explorer_permanent_delete", {"action": "delete_permanent_many"})
 
         def _run() -> None:
             self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang xoá vĩnh viễn {len(ids)} mục..."})
@@ -1080,6 +1240,8 @@ class AppBridge(GalleryBridgeMixin):
         return {"ok": True, "async": True}
 
     def explorer_empty_trash(self) -> dict[str, Any]:
+        self._emit_to_ui("explorer_permanent_delete", {"action": "explorer_empty_trash"})
+
         def _run() -> None:
             self._emit_to_ui("explorer_op", {"busy": True, "message": "Đang dọn sạch thùng rác..."})
             err_msg = ""
@@ -1216,6 +1378,7 @@ class AppBridge(GalleryBridgeMixin):
         return self._cleaner.trash_files(file_ids)
 
     def cleaner_empty_trash(self) -> dict[str, Any]:
+        self._emit_to_ui("explorer_permanent_delete", {"action": "cleaner_empty_trash"})
         return self._cleaner.empty_trash()
 
 

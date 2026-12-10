@@ -248,7 +248,12 @@ window.onBackendEvent = function (type, payload) {
     });
   } else if (type === "explorer_op") {
     const banner = $("expOpBanner");
-    if (payload.busy) {
+    if (payload.op === "trash") {
+      banner.classList.add("hidden");
+      if (payload.error) {
+        alert(payload.error);
+      }
+    } else if (payload.busy) {
       banner.textContent = payload.message || "Đang xử lý...";
       banner.classList.remove("hidden");
     } else {
@@ -278,9 +283,8 @@ window.onBackendEvent = function (type, payload) {
     handleExplorerItemAdded(payload);
   } else if (type === "explorer_items_batch") {
     handleExplorerItemsBatch(payload);
-  } else {
-    window.PhotoDriveHooks?.onBackendEvent?.(type, payload);
   }
+  window.PhotoDriveHooks?.onBackendEvent?.(type, payload);
 };
 
 function showUpdateBanner(info, force = false) {
@@ -1193,6 +1197,58 @@ async function init() {
     isModKey,
     isExplorerVisible,
     hasOpenModal,
+    hasNonLightboxModal: () => {
+      const nonLbIds = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "loginGuideModal"];
+      for (const id of nonLbIds) {
+        const el = $(id);
+        if (el && !el.classList.contains("hidden")) return true;
+      }
+      for (const id of extraModalIds) {
+        if (id === "lightboxModal") continue;
+        const el = $(id);
+        if (el && !el.classList.contains("hidden")) return true;
+      }
+      return false;
+    },
+    getExpLayoutMode: () => expLayoutMode,
+    getIsExpTrashView: () => isExpTrashView,
+    getExpSearchMode: () => expSearchMode,
+    getExpSelectedIds: () => expSelectedIds,
+    getExpFolderItemsBackup: () => expFolderItemsBackup,
+    setExpFolderItemsBackup: (items) => {
+      expFolderItemsBackup = Array.isArray(items) ? items : null;
+    },
+    getSortedItems: () => getSortedItems(),
+    renderExplorerItemHtml: (item) => renderExplorerItemHtml(item),
+    updateExplorerQuotaText: () => updateExplorerQuotaText(),
+    getExpRenderedCount: () => expRenderedCount,
+    setExpRenderedCount: (n) => {
+      expRenderedCount = Number(n) || 0;
+    },
+    syncExplorerSelectionClasses: () => syncExplorerSelectionClasses(),
+    getDualState: () => dualState,
+    renderDualPaneInPlace: (side) => {
+      const listEl = $(DUAL_DOM[side]?.list);
+      const prevTop = listEl ? listEl.scrollTop : 0;
+      renderDualPane(side);
+      if (listEl) listEl.scrollTop = prevTop;
+    },
+    getLightboxState: () => ({
+      open: Boolean($("lightboxModal") && !$("lightboxModal").classList.contains("hidden")),
+      items: lbItems,
+      index: lbIndex,
+      accountEmail: lbAccountEmail,
+    }),
+    setLightboxItems: (items, index) => {
+      lbItems = Array.isArray(items) ? items : [];
+      if (typeof index === "number") lbIndex = index;
+    },
+    renderStudioLightboxCurrent: () => renderStudioLightboxCurrent(),
+    closeStudioLightbox: () => closeStudioLightbox(),
+    invalidateCleanerResult: () => {
+      cleanerResult = null;
+      if (cleanerSelectedIds) cleanerSelectedIds.clear();
+    },
   };
   window.PhotoDriveHooks?.onInit?.(state, currentSettings, hookContext);
   switchTab(currentSettings.active_tab || "download", false, true);
@@ -2153,7 +2209,11 @@ async function restoreSelectedItems(fallbackItem) {
   if (!ids.length) return;
   expSelectedIds.clear();
   syncExplorerSelectionClasses();
-  await window.pywebview.api.explorer_restore_many(ids);
+  const res = await window.pywebview.api.explorer_restore_many(ids);
+  if (res && Array.isArray(res.restored) && res.restored.length) {
+    cleanerResult = null;
+    window.PhotoDriveHooks?.removeExplorerItemsInPlace?.(res.restored);
+  }
 }
 
 async function deletePermanentSelectedItems(fallbackItem) {
@@ -2776,19 +2836,7 @@ $("lbTrashBtn")?.addEventListener("click", async () => {
     alert(res?.error || "Không thể xoá.");
     return;
   }
-  if (lbAccountEmail) {
-    ["left", "right"].forEach((s) => {
-      if (dualState[s].email === lbAccountEmail) {
-        dualState[s].items = dualState[s].items.filter((x) => x.id !== cur.id);
-        dualState[s].selectedIds.delete(cur.id);
-        renderDualPane(s);
-      }
-    });
-  } else {
-    expItemsCache = expItemsCache.filter((x) => x.id !== cur.id);
-    expSelectedIds.delete(cur.id);
-    renderExplorerItems();
-  }
+  window.PhotoDriveHooks?.removeExplorerItemsInPlace?.([cur.id], lbAccountEmail || lastAuthEmail);
   lbItems.splice(lbIndex, 1);
   if (!lbItems.length) {
     closeStudioLightbox();
@@ -3176,8 +3224,7 @@ window.renameExpItem = async (id, oldName) => {
 window.trashExpItem = async (id, name) => {
   if (!confirm(`Chuyển '${name}' vào thùng rác Drive?`)) return;
   const res = await window.pywebview.api.explorer_trash(id);
-  if (res && res.ok) refreshExplorerAll();
-  else alert(res?.error || "Không thể xoá.");
+  if (!res || !res.ok) alert(res?.error || "Không thể xoá.");
 };
 
 $("expHomeBtn").addEventListener("click", () => {

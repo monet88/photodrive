@@ -287,6 +287,19 @@ class DriveExplorer:
             fileId=file_id, body={"name": new_name.strip()}, supportsAllDrives=True
         ).execute()
 
+    def get_root_id(self, account_email: str = "") -> str:
+        svc = self._require_service(account_email)
+        meta = svc.files().get(fileId="root", fields="id", supportsAllDrives=True).execute()
+        return str(meta.get("id") or "")
+
+    def get_item_meta(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+        svc = self._require_service(account_email)
+        return (
+            svc.files()
+            .get(fileId=file_id, fields="id,name,parents", supportsAllDrives=True)
+            .execute()
+        )
+
     def trash_item(self, file_id: str, account_email: str = "") -> None:
         svc = self._require_service(account_email)
         svc.files().update(
