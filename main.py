@@ -26,6 +26,7 @@ from core.config import APP_NAME, APP_VERSION, get_config_dir, load_settings, sa
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
+from core.editor_handoff import EditorHandoffManager
 from core.gallery_bridge import GalleryBridgeMixin, open_file_dialog, open_single_file_dialog
 from core.notifier import notify_desktop, trigger_power_action
 from core.pixel_cache import PixelCacheServer
@@ -107,6 +108,11 @@ class AppBridge(GalleryBridgeMixin):
         self._single_pane_load_lock = threading.Lock()
         self._single_pane_load_seq = 0
         self._single_pane_cancel_event: Optional[threading.Event] = None
+        self._editor_handoff = EditorHandoffManager(
+            auth=self._auth,
+            settings=self._settings,
+            on_event=self._emit_to_ui,
+        )
 
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
