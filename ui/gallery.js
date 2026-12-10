@@ -251,12 +251,26 @@
           const lbl = document.getElementById("pdGallerySizeLabel");
           if (lbl) lbl.textContent = `${_galleryThumbSize} px`;
           syncGalleryListClasses();
+          if (isGalleryVirtualized()) {
+            refreshVirtualGalleryInPlace();
+          }
         });
         slider.addEventListener("change", () => {
           _galleryThumbSize = clampThumbSize(slider.value);
           persistGalleryState({ gallery_thumb_size: _galleryThumbSize });
         });
       }
+    }
+
+    const listEl = document.getElementById("explorerList");
+    if (listEl && typeof ResizeObserver !== "undefined" && !listEl._pdResizeObserved) {
+      listEl._pdResizeObserved = true;
+      const ro = new ResizeObserver(() => {
+        if (isGalleryVirtualized() && _vState.items.length > 0) {
+          refreshVirtualGalleryInPlace();
+        }
+      });
+      ro.observe(listEl);
     }
 
     syncSpecialViewState();
@@ -313,6 +327,241 @@
         ${it.folder_path ? `<div class="exp-item-path">📁 ${escapeHtml(it.folder_path)}</div>` : ""}
       </div>
     `;
+  }
+
+  // --- Windowed Row Virtualization (Gallery Mode) ---
+  const VGRID_GAP = 10;
+  const VGRID_OVERSCAN_ROWS = 2;
+  const _vState = {
+    items: [],
+    startRow: -1,
+    endRow: -1,
+    cols: 1,
+    thumbSize: 200,
+    rowHeight: 200,
+    rowStride: 210,
+    colWidth: 200,
+    padLeft: 10,
+    padTop: 10,
+    padBottom: 10,
+  };
+
+  function isGalleryVirtualized() {
+    return isGalleryActiveEffective() && _ctx?.getExpLayoutMode?.() !== "dual";
+  }
+
+  function clearDetachedTileImages(rootEl) {
+    if (!rootEl) return;
+    const imgs = rootEl.querySelectorAll("img");
+    for (let i = 0; i < imgs.length; i++) {
+      imgs[i].src = "";
+      imgs[i].removeAttribute("src");
+    }
+  }
+
+  function computeVirtualGridGeometry(listEl) {
+    const target = listEl || document.getElementById("explorerList");
+    const cs = target ? getComputedStyle(target) : null;
+    const padLeft = cs ? parseFloat(cs.paddingLeft) || 10 : 10;
+    const padRight = cs ? parseFloat(cs.paddingRight) || 10 : 10;
+    const padTop = cs ? parseFloat(cs.paddingTop) || 10 : 10;
+    const padBottom = cs ? parseFloat(cs.paddingBottom) || 10 : 10;
+    const clientW = target?.clientWidth || 800;
+    const innerW = Math.max(_galleryThumbSize, clientW - padLeft - padRight);
+    const cols = Math.max(1, Math.floor((innerW + VGRID_GAP) / (_galleryThumbSize + VGRID_GAP)));
+    const colWidth = (innerW - VGRID_GAP * (cols - 1)) / cols;
+    const rowHeight = Math.round(_galleryThumbSize * 0.72) + 58;
+    const rowStride = rowHeight + VGRID_GAP;
+    return { cols, colWidth, rowHeight, rowStride, gap: VGRID_GAP, padLeft, padTop, padBottom };
+  }
+
+  function getVirtualGridColumns() {
+    return computeVirtualGridGeometry(document.getElementById("explorerList")).cols;
+  }
+
+  function paintVirtualWindow(listEl, items, geom, force = false) {
+    if (!listEl || !Array.isArray(items) || !items.length) return;
+    const g = geom || computeVirtualGridGeometry(listEl);
+    const totalRows = Math.ceil(items.length / g.cols);
+    const viewH = listEl.clientHeight || 400;
+    const scrollTop = Math.max(0, listEl.scrollTop || 0);
+    const firstVisRow = Math.floor(Math.max(0, scrollTop - g.padTop) / g.rowStride);
+    const lastVisRow = Math.floor(Math.max(0, scrollTop + viewH - g.padTop) / g.rowStride);
+    const startRow = Math.max(0, firstVisRow - VGRID_OVERSCAN_ROWS);
+    const endRow = Math.min(totalRows - 1, lastVisRow + VGRID_OVERSCAN_ROWS);
+
+    if (
+      !force &&
+      _vState.items === items &&
+      _vState.startRow === startRow &&
+      _vState.endRow === endRow &&
+      _vState.cols === g.cols &&
+      _vState.thumbSize === _galleryThumbSize
+    ) {
+      return;
+    }
+
+    _vState.items = items;
+    _vState.startRow = startRow;
+    _vState.endRow = endRow;
+    _vState.cols = g.cols;
+    _vState.thumbSize = _galleryThumbSize;
+    _vState.rowHeight = g.rowHeight;
+    _vState.rowStride = g.rowStride;
+    _vState.colWidth = g.colWidth;
+    _vState.padLeft = g.padLeft;
+    _vState.padTop = g.padTop;
+    _vState.padBottom = g.padBottom;
+
+    const winEl = listEl.querySelector(".pd-vgrid-window");
+    if (!winEl) return;
+    clearDetachedTileImages(winEl);
+
+    const startIdx = startRow * g.cols;
+    const endIdx = Math.min(items.length, (endRow + 1) * g.cols);
+    const renderItem = _ctx?.renderExplorerItemHtml;
+    const parts = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      if (renderItem) parts.push(renderItem(items[i]));
+    }
+    winEl.style.top = `${g.padTop + startRow * g.rowStride}px`;
+    winEl.innerHTML = parts.join("");
+    _ctx?.setExpRenderedCount?.(endIdx);
+  }
+
+  function renderVirtualizedGallery(listEl, items, opts = {}) {
+    if (!listEl || !isGalleryVirtualized()) return false;
+    if (!Array.isArray(items) || !items.length) {
+      _vState.items = [];
+      _vState.startRow = -1;
+      _vState.endRow = -1;
+      listEl.classList.remove("pd-virtualized");
+      return false;
+    }
+
+    const g = computeVirtualGridGeometry(listEl);
+    const totalRows = Math.ceil(items.length / g.cols);
+    const totalHeight = Math.max(0, totalRows * g.rowStride - g.gap);
+
+    listEl.classList.add("pd-virtualized");
+    listEl.style.setProperty("--pd-vgrid-cols", String(g.cols));
+    listEl.style.setProperty("--pd-vgrid-row-h", `${g.rowHeight}px`);
+
+    let spacer = listEl.querySelector(".pd-vgrid-spacer");
+    let winEl = listEl.querySelector(".pd-vgrid-window");
+    if (!spacer || !winEl) {
+      clearDetachedTileImages(listEl);
+      listEl.innerHTML = `<div class="pd-vgrid-spacer"></div><div class="pd-vgrid-window"></div>`;
+      spacer = listEl.querySelector(".pd-vgrid-spacer");
+      winEl = listEl.querySelector(".pd-vgrid-window");
+    }
+    spacer.style.height = `${totalHeight}px`;
+
+    if (opts.anchorId) {
+      const aIdx = items.findIndex((x) => x && x.id === opts.anchorId);
+      if (aIdx >= 0) {
+        const aRow = Math.floor(aIdx / g.cols);
+        listEl.scrollTop = Math.max(0, aRow * g.rowStride + (Number(opts.anchorOffset) || 0));
+      }
+    } else if (!opts.preserveScroll) {
+      listEl.scrollTop = 0;
+    }
+
+    paintVirtualWindow(listEl, items, g, true);
+    return true;
+  }
+
+  function refreshVirtualGalleryInPlace() {
+    const listEl = document.getElementById("explorerList");
+    if (!listEl || !isGalleryVirtualized()) return false;
+    const sorted = _ctx?.getExpSortedCache?.() || [];
+    if (!sorted.length) {
+      clearDetachedTileImages(listEl);
+      listEl.classList.remove("pd-virtualized");
+      listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
+      return true;
+    }
+    return renderVirtualizedGallery(listEl, sorted, { preserveScroll: true });
+  }
+
+  function onVirtualGalleryScroll() {
+    if (!isGalleryVirtualized() || !_vState.items.length) return false;
+    const listEl = document.getElementById("explorerList");
+    if (!listEl) return false;
+    paintVirtualWindow(listEl, _vState.items, null, false);
+    return true;
+  }
+
+  function scrollVirtualGalleryToIndex(idx) {
+    const listEl = document.getElementById("explorerList");
+    if (!listEl || !isGalleryVirtualized() || !_vState.items.length) return false;
+    const g = computeVirtualGridGeometry(listEl);
+    const row = Math.floor(Math.max(0, idx) / g.cols);
+    const rowTop = g.padTop + row * g.rowStride;
+    const rowBottom = rowTop + g.rowHeight;
+    const viewTop = listEl.scrollTop || 0;
+    const viewBottom = viewTop + (listEl.clientHeight || 400);
+    if (rowTop < viewTop) {
+      listEl.scrollTop = Math.max(0, rowTop - g.padTop);
+    } else if (rowBottom > viewBottom) {
+      listEl.scrollTop = Math.max(0, rowBottom - (listEl.clientHeight || 400) + g.padBottom);
+    }
+    paintVirtualWindow(listEl, _vState.items, g, false);
+    return true;
+  }
+
+  function getFirstVisibleVirtualAnchor() {
+    const listEl = document.getElementById("explorerList");
+    const items = _vState.items;
+    if (!listEl || !items.length || !isGalleryVirtualized()) return null;
+    const g = computeVirtualGridGeometry(listEl);
+    const scrollTop = Math.max(0, listEl.scrollTop || 0);
+    const relTop = Math.max(0, scrollTop - g.padTop);
+    const firstRow = Math.floor(relTop / g.rowStride);
+    const firstIdx = Math.min(items.length - 1, firstRow * g.cols);
+    const anchorItem = items[firstIdx];
+    if (!anchorItem) return null;
+    return {
+      anchorId: anchorItem.id,
+      anchorOffset: relTop - firstRow * g.rowStride,
+    };
+  }
+
+  function getVirtualItemsInViewportRect(left, top, right, bottom) {
+    const listEl = document.getElementById("explorerList");
+    const items = _vState.items;
+    if (!listEl || !items.length || !isGalleryVirtualized()) return [];
+    const listRect = listEl.getBoundingClientRect();
+    const g = computeVirtualGridGeometry(listEl);
+    const scrollTop = listEl.scrollTop || 0;
+    const relLeft = left - listRect.left - g.padLeft;
+    const relRight = right - listRect.left - g.padLeft;
+    const relTop = top - listRect.top + scrollTop - g.padTop;
+    const relBottom = bottom - listRect.top + scrollTop - g.padTop;
+
+    const totalRows = Math.ceil(items.length / g.cols);
+    const minRow = Math.max(0, Math.floor(relTop / g.rowStride));
+    const maxRow = Math.min(totalRows - 1, Math.floor(relBottom / g.rowStride));
+    const colStride = g.colWidth + g.gap;
+    const minCol = Math.max(0, Math.floor(relLeft / colStride));
+    const maxCol = Math.min(g.cols - 1, Math.floor(relRight / colStride));
+
+    const hits = [];
+    for (let r = minRow; r <= maxRow; r++) {
+      const rowY0 = r * g.rowStride;
+      const rowY1 = rowY0 + g.rowHeight;
+      if (rowY1 < relTop || rowY0 > relBottom) continue;
+      for (let c = minCol; c <= maxCol; c++) {
+        const colX0 = c * colStride;
+        const colX1 = colX0 + g.colWidth;
+        if (colX1 < relLeft || colX0 > relRight) continue;
+        const idx = r * g.cols + c;
+        if (idx >= 0 && idx < items.length) {
+          hits.push(items[idx].id);
+        }
+      }
+    }
+    return hits;
   }
 
   // Hotkey G: toggle Gallery Mode when Explorer is active and no input/modal is focused
@@ -593,20 +842,32 @@
       if (sel) idSet.forEach((id) => sel.delete(id));
 
       if (listEl) {
-        let removedDom = 0;
-        idSet.forEach((id) => {
-          const card = listEl.querySelector(`.exp-item[data-id="${CSS.escape(id)}"]`);
-          if (card) {
-            card.remove();
-            removedDom++;
+        if (isGalleryVirtualized()) {
+          if (!sorted.length) {
+            clearDetachedTileImages(listEl);
+            _vState.items = [];
+            listEl.classList.remove("pd-virtualized");
+            listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
+          } else {
+            renderVirtualizedGallery(listEl, sorted, { preserveScroll: true });
           }
-        });
-        const curRendered = _ctx.getExpRenderedCount?.() || 0;
-        _ctx.setExpRenderedCount?.(Math.max(0, curRendered - removedDom));
-        if (!sorted.length) {
-          listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
         } else {
-          listEl.scrollTop = prevTop;
+          let removedDom = 0;
+          idSet.forEach((id) => {
+            const card = listEl.querySelector(`.exp-item[data-id="${CSS.escape(id)}"]`);
+            if (card) {
+              clearDetachedTileImages(card);
+              card.remove();
+              removedDom++;
+            }
+          });
+          const curRendered = _ctx.getExpRenderedCount?.() || 0;
+          _ctx.setExpRenderedCount?.(Math.max(0, curRendered - removedDom));
+          if (!sorted.length) {
+            listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
+          } else {
+            listEl.scrollTop = prevTop;
+          }
         }
       }
       _ctx.updateExplorerQuotaText?.();
@@ -700,23 +961,27 @@
     _ctx.setExpSortedCache?.(sorted);
 
     if (listEl) {
-      const emptyEl = listEl.querySelector(".empty-state");
-      if (emptyEl) emptyEl.remove();
-      for (const it of matching) {
-        if (listEl.querySelector(`.exp-item[data-id="${CSS.escape(it.id)}"]`)) continue;
-        const newIdx = sorted.findIndex((x) => x.id === it.id);
-        const tmp = document.createElement("div");
-        tmp.innerHTML = (_ctx.renderExplorerItemHtml?.(it) || "").trim();
-        const newEl = tmp.firstElementChild;
-        if (newEl) {
-          const domItems = listEl.querySelectorAll(".exp-item");
-          const refNode = newIdx >= 0 ? domItems[newIdx] || null : null;
-          if (refNode) listEl.insertBefore(newEl, refNode);
-          else listEl.appendChild(newEl);
+      if (isGalleryVirtualized()) {
+        renderVirtualizedGallery(listEl, sorted, { preserveScroll: true });
+      } else {
+        const emptyEl = listEl.querySelector(".empty-state");
+        if (emptyEl) emptyEl.remove();
+        for (const it of matching) {
+          if (listEl.querySelector(`.exp-item[data-id="${CSS.escape(it.id)}"]`)) continue;
+          const newIdx = sorted.findIndex((x) => x.id === it.id);
+          const tmp = document.createElement("div");
+          tmp.innerHTML = (_ctx.renderExplorerItemHtml?.(it) || "").trim();
+          const newEl = tmp.firstElementChild;
+          if (newEl) {
+            const domItems = listEl.querySelectorAll(".exp-item");
+            const refNode = newIdx >= 0 ? domItems[newIdx] || null : null;
+            if (refNode) listEl.insertBefore(newEl, refNode);
+            else listEl.appendChild(newEl);
+          }
         }
+        _ctx.setExpRenderedCount?.(listEl.querySelectorAll(".exp-item").length);
+        listEl.scrollTop = prevTop;
       }
-      _ctx.setExpRenderedCount?.(listEl.querySelectorAll(".exp-item").length);
-      listEl.scrollTop = prevTop;
     }
     _ctx.updateExplorerQuotaText?.();
 
@@ -1108,6 +1373,15 @@
     renderGalleryItemHtml,
     syncGalleryListClasses,
     syncSpecialViewState,
+    isGalleryVirtualized,
+    getVirtualGridColumns,
+    renderVirtualizedGallery,
+    refreshVirtualGalleryInPlace,
+    onVirtualGalleryScroll,
+    scrollVirtualGalleryToIndex,
+    getFirstVisibleVirtualAnchor,
+    getVirtualItemsInViewportRect,
+    clearDetachedTileImages,
     PHOTOS_EXTS,
     RAW_EXTS,
     VIDEO_EXTS,

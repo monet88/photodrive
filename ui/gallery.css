@@ -366,3 +366,30 @@ body.pd-gallery-active #uploadQueueCard:not(.expanded) {
   font-size: 10.5px;
   color: #94a3b8;
 }
+
+/* --- Windowed Row Virtualization (Gallery Mode) --- */
+.explorer-content.pd-gallery-grid.pd-virtualized {
+  display: block;
+  position: relative;
+}
+
+.pd-vgrid-spacer {
+  width: 100%;
+  pointer-events: none;
+}
+
+.pd-vgrid-window {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  display: grid;
+  grid-template-columns: repeat(var(--pd-vgrid-cols, 4), minmax(0, 1fr));
+  gap: 10px;
+  align-content: start;
+}
+
+.pd-vgrid-window .exp-grid-item {
+  height: var(--pd-vgrid-row-h, 200px);
+  box-sizing: border-box;
+  overflow: hidden;
+}
