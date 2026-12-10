@@ -1619,7 +1619,10 @@ function getSortedItems() {
   return arr;
 }
 
-function renderThumbHtml(it, isSmall = false) {
+function renderThumbHtml(it, isSmall = false, accountEmail = "") {
+  if (window.PhotoDriveHooks?.renderThumbHtml) {
+    return window.PhotoDriveHooks.renderThumbHtml(it, isSmall, accountEmail);
+  }
   if (it.is_folder) {
     if (isSmall) {
       return it.shared ? MINI_SHARED_FOLDER_SVG : `<span style="font-size:18px;">📁</span>`;
@@ -4399,7 +4402,7 @@ function renderDualPane(side) {
         const tip = (it.is_folder ? it.name : `${it.name}\n${formatBytes(it.size || 0)}`) + shareNote;
         return `
           <div class="exp-item exp-grid-item ${sel}" data-id="${escapeHtml(it.id)}" data-folder="${it.is_folder ? "1" : "0"}" draggable="false" title="${escapeHtml(tip)}">
-            <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
+            <div class="exp-thumb-box">${renderThumbHtml(it, false, st.email)}</div>
             <div class="exp-item-name">${escapeHtml(it.name)}</div>
           </div>`;
       })
@@ -4414,7 +4417,7 @@ function renderDualPane(side) {
       const tip = it.shared ? `${it.name}\n👥 Đang chia sẻ` : it.name;
       return `
         <div class="exp-item exp-row ${sel}" data-id="${escapeHtml(it.id)}" data-folder="${it.is_folder ? "1" : "0"}" draggable="false" title="${escapeHtml(tip)}">
-          ${renderThumbHtml(it, true)}
+          ${renderThumbHtml(it, true, st.email)}
           <span class="exp-name">${escapeHtml(it.name)}</span>
           <span class="exp-row-path">${escapeHtml(metaRight)}</span>
         </div>`;
