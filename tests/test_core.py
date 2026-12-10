@@ -2652,11 +2652,25 @@ def test_transfer_fast_http_copy_rate_limit_and_batch_events(tmp_path: Path, mon
     assert sum(len(b) for b in batch_added) == 30
 
 
+def test_acquire_single_instance_ephemeral_port_and_wake(tmp_path, monkeypatch):
+    import threading
+    import main
 
+    monkeypatch.setattr(main, "get_config_dir", lambda: tmp_path)
+    woke = threading.Event()
+    srv = main._acquire_single_instance(woke.set)
+    assert srv is not None
+    try:
+        port_file = tmp_path / main._SINGLE_INSTANCE_FILE
+        assert int(port_file.read_text(encoding="utf-8").strip()) == srv.getsockname()[1]
+        second = main._acquire_single_instance(lambda: None)
+        assert second is None
+        assert woke.wait(timeout=2.0)
+    finally:
+        srv.close()
 
-
-
-
-
-
+    # Stale port file after exit/crash recovers cleanly on next launch
+    recovered = main._acquire_single_instance(lambda: None)
+    assert recovered is not None
+    recovered.close()
 

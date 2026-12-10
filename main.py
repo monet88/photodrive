@@ -22,7 +22,7 @@ from webview.dom import DOMEventHandler
 
 from core.autostart import is_autostart_enabled, set_autostart
 from core.cleaner import DriveCleaner
-from core.config import APP_NAME, APP_VERSION, load_settings, save_settings
+from core.config import APP_NAME, APP_VERSION, get_config_dir, load_settings, save_settings
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
@@ -1207,31 +1207,56 @@ def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | Non
         return None
 
 
-_SINGLE_INSTANCE_PORT = 47921
+_SINGLE_INSTANCE_FILE = "photodrive_instance.port"
 
 
 def _acquire_single_instance(on_wake: Any) -> socket.socket | None:
-    """Bind a local loopback port to enforce single-instance; wake existing app if already running."""
+    """Enforce single-instance via an ephemeral loopback port + handshake, avoiding Windows reserved-port failures."""
+    port_file = get_config_dir() / _SINGLE_INSTANCE_FILE
+    try:
+        existing_port = int(port_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        existing_port = 0
+
+    if 1 <= existing_port <= 65535:
+        try:
+            with socket.create_connection(("127.0.0.1", existing_port), timeout=1.0) as cli:
+                cli.settimeout(1.0)
+                cli.sendall(b"DRIVEFLOW_SHOW")
+                if cli.recv(32).strip() == b"PHOTODRIVE_OK":
+                    return None
+        except OSError:
+            pass
+
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        srv.bind(("127.0.0.1", _SINGLE_INSTANCE_PORT))
+        srv.bind(("127.0.0.1", 0))
         srv.listen(5)
     except OSError:
         srv.close()
-        try:
-            with socket.create_connection(("127.0.0.1", _SINGLE_INSTANCE_PORT), timeout=1.5) as cli:
-                cli.sendall(b"DRIVEFLOW_SHOW")
-        except Exception:
-            pass
-        return None
+        raise
+    actual_port = srv.getsockname()[1]
+
+    try:
+        port_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = port_file.with_name(f"{_SINGLE_INSTANCE_FILE}.{os.getpid()}.tmp")
+        tmp.write_text(str(actual_port), encoding="utf-8")
+        os.replace(tmp, port_file)
+    except OSError:
+        pass
 
     def _accept_loop() -> None:
         while True:
             try:
                 conn, _ = srv.accept()
                 with conn:
+                    conn.settimeout(1.0)
                     data = conn.recv(64)
                     if b"DRIVEFLOW_SHOW" in data:
+                        try:
+                            conn.sendall(b"PHOTODRIVE_OK")
+                        except OSError:
+                            pass
                         on_wake()
             except OSError:
                 break
