@@ -142,3 +142,29 @@
   opacity: 0;
   transform: translateY(6px);
 }
+
+.pd-thumb-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #3b3f51);
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--text, #f4f4f6);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pd-thumb-retry-btn:hover {
+  background: rgba(99, 102, 241, 0.28);
+}
+
+.pd-no-thumb-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.75;
+}

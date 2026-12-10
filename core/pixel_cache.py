@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -20,12 +21,49 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 import requests
 
 from core.config import get_pixel_cache_dir
+from core.pacer import AdaptivePacer
+from core.retry import RetryEvent, RetryPolicy, execute_with_retry
 
 _FIFE_SIZE_RE = re.compile(r"=s\d+(?:-[a-z0-9-]+)?$")
 _SAFE_KEY_RE = re.compile(r"[^a-zA-Z0-9._@-]+")
 _ROUTE_RE = re.compile(r"^/v1/([^/]+)/img/([^/]+)/([^/?]+)$")
 _TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
-_FALLBACK_STATUSES = {400, 404}
+_FALLBACK_STATUSES = {400, 403, 404, 410}
+_EXPIRED_THUMB_STATUSES = {403, 404, 410}
+_QUOTA_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+_IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+    ".heic", ".heif", ".cr2", ".cr3", ".arw", ".nef", ".dng", ".raf",
+    ".orf", ".rw2", ".psd",
+}
+
+
+def _is_image_item(item: dict[str, Any]) -> bool:
+    mime = str(item.get("mimeType") or "").lower()
+    if mime.startswith("image/"):
+        return True
+    name = str(item.get("name") or "").lower()
+    return any(name.endswith(ext) for ext in _IMAGE_EXTENSIONS)
+
+
+def _is_quota_403(resp: Any) -> bool:
+    if getattr(resp, "status_code", None) != 403:
+        return False
+    raw = getattr(resp, "content", b"") or b""
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    err = payload.get("error")
+    if isinstance(err, dict):
+        if str(err.get("reason") or "") in _QUOTA_REASONS:
+            return True
+        for sub in err.get("errors") or []:
+            if isinstance(sub, dict) and str(sub.get("reason") or "") in _QUOTA_REASONS:
+                return True
+    return False
 
 
 def clamp_pixel_cache_mb(value: Any, default: int = 150) -> int:
@@ -439,22 +477,55 @@ class PixelCacheServer:
         auth: Any = None,
         max_mb: int = 150,
         session_factory: Any = None,
+        pacer: Any = None,
+        retry_policy: RetryPolicy | None = None,
+        negative_cache_ttl: float = 30.0,
     ) -> None:
         self._auth = auth
         self.store = store if store is not None else PixelCacheStore(max_mb=max_mb, auth=auth)
         self.token = secrets.token_urlsafe(32)
         self._session_factory = session_factory or requests.Session
+        self._pacer = (
+            pacer
+            if pacer is not None
+            else AdaptivePacer(
+                max_rate=16.0,
+                min_rate=2.0,
+                backoff=0.5,
+                recover_step=1.0,
+                recover_after=25,
+            )
+        )
+        self._retry_policy = retry_policy or RetryPolicy(
+            max_attempts=4,
+            base_delay=0.25,
+            max_delay=15.0,
+        )
+        self._negative_cache_ttl = float(negative_cache_ttl)
         self._thread_local = threading.local()
         self._items_lock = threading.Lock()
-        self._items: dict[tuple[str, str], dict[str, str]] = {}
+        self._items: dict[tuple[str, str], dict[str, Any]] = {}
         self._thumb_status: dict[tuple[str, str], str] = {}
+        self._negative_cache: dict[tuple[str, str], float] = {}
         self._inflight_lock = threading.Lock()
         self._inflight: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
-        self._fetch_sem = threading.Semaphore(6)
+        self._cancel_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="pixel-cache")
         self._httpd = _LoopbackHTTPServer(("127.0.0.1", 0), _PixelCacheHandler, self)
         self.port: int = int(self._httpd.server_address[1])
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
+
+    def _current_stop_event(self) -> threading.Event:
+        with self._cancel_lock:
+            return self._stop_event
+
+    def cancel_pending(self) -> None:
+        """Abort queued/waiting upstream thumbnail fetches on folder switch."""
+        with self._cancel_lock:
+            self._stop_event.set()
+            self._stop_event = threading.Event()
 
     @property
     def base_url(self) -> str:
@@ -494,13 +565,17 @@ class PixelCacheServer:
                     continue
                 thumb = str(it.get("thumbnailLink") or "")
                 ver = str(it.get("thumbnailVersion") or it.get("modifiedTimeRaw") or "")
+                needs_hydrate = bool(it.get("from_cache") and not thumb and _is_image_item(it))
                 self._items[(acct, fid)] = {
                     "thumbnailLink": thumb,
                     "version": ver,
                     "resourceKey": str(it.get("resourceKey") or ""),
                     "account_email": raw_email,
+                    "needs_hydrate": needs_hydrate,
                 }
-                if not thumb:
+                if thumb or needs_hydrate:
+                    self._negative_cache.pop((acct, fid), None)
+                if not thumb and not needs_hydrate:
                     self._thumb_status[(acct, fid)] = "no_thumb"
 
     def get_thumb_status(self, file_id: str, account_email: str = "") -> str:
@@ -519,91 +594,212 @@ class PixelCacheServer:
         with self._items_lock:
             self._thumb_status[(acct, file_id)] = status
 
+    def _set_negative_cache(self, acct: str, file_id: str) -> None:
+        if self._negative_cache_ttl <= 0:
+            return
+        with self._items_lock:
+            self._negative_cache[(acct, file_id)] = time.monotonic() + self._negative_cache_ttl
+
+    def _auth_headers(
+        self,
+        acct_email: str,
+        resource_key: str,
+        *,
+        use_refreshed: bool = False,
+        include_resource_key: bool = False,
+        file_id: str = "",
+        token_box: dict[str, str | None] | None = None,
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self._auth is not None:
+            if use_refreshed:
+                tok = self._auth.force_refresh_token(acct_email)
+                if token_box is not None:
+                    token_box["token"] = tok
+            else:
+                cached_tok = token_box.get("token") if token_box is not None else None
+                tok = (
+                    cached_tok
+                    if cached_tok is not None
+                    else self._auth.get_access_token_for_account(acct_email)
+                )
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+        # Scope X-Goog-Drive-Resource-Keys strictly to Drive API calls, never CDN thumbnail hosts.
+        if include_resource_key and resource_key and file_id:
+            headers["X-Goog-Drive-Resource-Keys"] = f"{file_id}/{resource_key}"
+        return headers
+
+    def _refresh_item_metadata(
+        self,
+        account_key: str,
+        file_id: str,
+        acct_email: str,
+        resource_key: str,
+        session: Any,
+        token_box: dict[str, str | None],
+    ) -> str:
+        url = f"https://www.googleapis.com/drive/v3/files/{file_id}"
+        params = {
+            "fields": "thumbnailLink,hasThumbnail,thumbnailVersion,modifiedTime",
+            "supportsAllDrives": "true",
+        }
+        for attempt in range(2):
+            try:
+                resp = session.get(
+                    url,
+                    params=params,
+                    headers=self._auth_headers(
+                        acct_email,
+                        resource_key,
+                        use_refreshed=(attempt == 1),
+                        include_resource_key=True,
+                        file_id=file_id,
+                        token_box=token_box,
+                    ),
+                    timeout=15,
+                )
+            except requests.RequestException:
+                return ""
+            if resp.status_code == 401 and attempt == 0 and self._auth is not None:
+                continue
+            if resp.status_code != 200:
+                return ""
+            try:
+                payload = json.loads((resp.content or b"").decode("utf-8", errors="replace"))
+            except Exception:
+                return ""
+            if not isinstance(payload, dict):
+                return ""
+            new_thumb = str(payload.get("thumbnailLink") or "")
+            new_ver = str(payload.get("thumbnailVersion") or payload.get("modifiedTime") or "")
+            with self._items_lock:
+                meta = self._items.get((account_key, file_id))
+                if meta is not None:
+                    meta["thumbnailLink"] = new_thumb
+                    meta["needs_hydrate"] = False
+                    if new_ver and not meta.get("version"):
+                        meta["version"] = new_ver
+            return new_thumb
+        return ""
+
     def _fetch_upstream(
         self,
         account_key: str,
         file_id: str,
         version: str,
         size: int,
+        stop_event: threading.Event,
     ) -> tuple[int, tuple[bytes, str, str] | None]:
         with self._items_lock:
-            meta = self._items.get((account_key, file_id))
-        if not meta or not meta.get("thumbnailLink"):
+            meta = dict(self._items.get((account_key, file_id)) or {})
+        if not meta or (not meta.get("thumbnailLink") and not meta.get("needs_hydrate")):
             self._set_thumb_status(account_key, file_id, "no_thumb")
             return 404, None
 
-        thumb_url = meta["thumbnailLink"]
-        acct_email = meta.get("account_email") or ""
-        resource_key = meta.get("resourceKey") or ""
-        effective_version = version or meta.get("version") or ""
-        candidates = build_thumbnail_fallback_urls(thumb_url, size)
+        thumb_url = str(meta.get("thumbnailLink") or "")
+        acct_email = str(meta.get("account_email") or "")
+        resource_key = str(meta.get("resourceKey") or "")
+        effective_version = version or str(meta.get("version") or "")
         session = self._get_session()
+        token_box: dict[str, str | None] = {"token": None}
 
-        refreshed_token: str | None = None
+        if not thumb_url and meta.get("needs_hydrate"):
+            if not self._pacer.acquire(stop_event=stop_event):
+                return 503, None
+            thumb_url = self._refresh_item_metadata(
+                account_key, file_id, acct_email, resource_key, session, token_box
+            )
+            if not thumb_url:
+                self._set_negative_cache(account_key, file_id)
+                self._set_thumb_status(account_key, file_id, "no_thumb")
+                return 404, None
 
-        def _auth_headers(use_refreshed: bool = False) -> dict[str, str]:
-            nonlocal refreshed_token
-            headers: dict[str, str] = {}
-            if self._auth is not None:
-                if use_refreshed:
-                    refreshed_token = self._auth.force_refresh_token(acct_email)
-                tok = (
-                    refreshed_token
-                    if refreshed_token is not None
-                    else self._auth.get_access_token_for_account(acct_email)
-                )
-                if tok:
-                    headers["Authorization"] = f"Bearer {tok}"
-            if resource_key:
-                headers["X-Goog-Drive-Resource-Keys"] = f"{file_id}/{resource_key}"
-            return headers
+        for meta_pass in range(2):
+            candidates = build_thumbnail_fallback_urls(thumb_url, size)
+            saw_expired_status = False
 
-        with self._fetch_sem:
             for candidate in candidates:
+                if not self._pacer.acquire(stop_event=stop_event):
+                    return 503, None
+
                 retried_401 = False
-                for attempt in range(3):
-                    try:
+
+                def _attempt_get() -> tuple[str, Any]:
+                    nonlocal retried_401
+                    while True:
                         resp = session.get(
                             candidate,
-                            headers=_auth_headers(use_refreshed=retried_401),
+                            headers=self._auth_headers(
+                                acct_email,
+                                resource_key,
+                                use_refreshed=retried_401,
+                                include_resource_key=False,
+                                file_id=file_id,
+                                token_box=token_box,
+                            ),
                             timeout=15,
                         )
-                    except requests.RequestException:
-                        if attempt < 2:
-                            time.sleep(0.05 * (2**attempt))
+                        if resp.status_code == 401 and not retried_401 and self._auth is not None:
+                            retried_401 = True
                             continue
-                        self._set_thumb_status(account_key, file_id, "transient_error")
-                        return 502, None
+                        if resp.status_code in _TRANSIENT_STATUSES or _is_quota_403(resp):
+                            raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
+                        if resp.status_code in _FALLBACK_STATUSES:
+                            return "fallback", resp
+                        if resp.status_code == 200:
+                            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                            if not ctype.startswith("image/"):
+                                return "bad_ctype", resp
+                            return "ok", (resp, ctype)
+                        return "other_error", resp
 
-                    if resp.status_code == 401 and not retried_401 and self._auth is not None:
-                        retried_401 = True
-                        continue
+                def _on_retry(ev: RetryEvent) -> None:
+                    self._pacer.record_throttle(retry_after=ev.retry_after)
 
-                    if resp.status_code in _FALLBACK_STATUSES:
-                        break  # try next fallback URL (=s2048 -> =s1600 -> original)
-
-                    if resp.status_code in _TRANSIENT_STATUSES:
-                        if attempt < 2:
-                            time.sleep(0.05 * (2**attempt))
-                            continue
-                        self._set_thumb_status(account_key, file_id, "transient_error")
-                        return 502, None
-
-                    if resp.status_code == 200:
-                        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                        if not ctype.startswith("image/"):
-                            self._set_thumb_status(account_key, file_id, "transient_error")
-                            return 502, None
-                        data = bytes(resp.content)
-                        etag = self.store.put(
-                            account_key, file_id, effective_version, size, data, ctype
-                        )
-                        self._set_thumb_status(account_key, file_id, "ok")
-                        return 200, (data, ctype, etag)
-
+                try:
+                    outcome, payload = execute_with_retry(
+                        _attempt_get,
+                        policy=self._retry_policy,
+                        on_event=_on_retry,
+                        stop_event=stop_event,
+                    )
+                except InterruptedError:
+                    return 503, None
+                except Exception:
+                    if stop_event.is_set():
+                        return 503, None
                     self._set_thumb_status(account_key, file_id, "transient_error")
-                    return 502, None
+                    return 503, None
 
+                if outcome == "ok":
+                    resp, ctype = payload
+                    self._pacer.record_success()
+                    data = bytes(resp.content)
+                    etag = self.store.put(
+                        account_key, file_id, effective_version, size, data, ctype
+                    )
+                    self._set_thumb_status(account_key, file_id, "ok")
+                    return 200, (data, ctype, etag)
+
+                if outcome == "fallback":
+                    if getattr(payload, "status_code", None) in _EXPIRED_THUMB_STATUSES:
+                        saw_expired_status = True
+                    continue
+
+                self._set_thumb_status(account_key, file_id, "transient_error")
+                return 503, None
+
+            if saw_expired_status and meta_pass == 0:
+                fresh_thumb = self._refresh_item_metadata(
+                    account_key, file_id, acct_email, resource_key, session, token_box
+                )
+                if fresh_thumb:
+                    thumb_url = fresh_thumb
+                    continue
+            break
+
+        self._set_negative_cache(account_key, file_id)
         self._set_thumb_status(account_key, file_id, "no_thumb")
         return 404, None
 
@@ -616,6 +812,7 @@ class PixelCacheServer:
     ) -> tuple[int, tuple[bytes, str, str] | None]:
         with self._items_lock:
             meta = self._items.get((account_key, file_id))
+            neg_until = self._negative_cache.get((account_key, file_id))
         effective_version = version or (meta.get("version") if meta else "") or ""
 
         cached = self.store.get(account_key, file_id, effective_version, size)
@@ -623,7 +820,11 @@ class PixelCacheServer:
             self._set_thumb_status(account_key, file_id, "ok")
             return 200, cached
 
-        if not meta or not meta.get("thumbnailLink"):
+        if neg_until is not None and time.monotonic() < neg_until:
+            self._set_thumb_status(account_key, file_id, "no_thumb")
+            return 404, None
+
+        if not meta or (not meta.get("thumbnailLink") and not meta.get("needs_hydrate")):
             self._set_thumb_status(account_key, file_id, "no_thumb")
             return 404, None
 
@@ -641,10 +842,17 @@ class PixelCacheServer:
 
         if not leader:
             evt.wait(timeout=20)
-            return box.get("status", 502), box.get("payload")
+            return box.get("status", 503), box.get("payload")
 
+        stop_event = self._current_stop_event()
         try:
-            status, payload = self._fetch_upstream(account_key, file_id, effective_version, size)
+            future = self._executor.submit(
+                self._fetch_upstream, account_key, file_id, effective_version, size, stop_event
+            )
+            try:
+                status, payload = future.result()
+            except CancelledError:
+                status, payload = 503, None
             box["status"] = status
             box["payload"] = payload
             return status, payload
@@ -654,6 +862,11 @@ class PixelCacheServer:
             evt.set()
 
     def shutdown(self) -> None:
+        self.cancel_pending()
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         try:
             self._httpd.shutdown()
         except Exception:

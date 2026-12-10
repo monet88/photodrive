@@ -211,3 +211,8 @@ class GalleryBridgeMixin:
                 }
             exe_path = str(pick_res["path"])
         return launch_drivelink_exe(exe_path)
+
+    def gallery_cancel_pending(self) -> dict[str, Any]:
+        """Cancel queued/waiting Pixel Cache upstream fetches."""
+        self._pixel_cache.cancel_pending()
+        return {"ok": True}
