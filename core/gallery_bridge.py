@@ -73,3 +73,8 @@ class GalleryBridgeMixin:
     def gallery_clear_pixel_cache(self) -> dict[str, Any]:
         """Clear all cached thumbnails and Lightbox previews from disk."""
         return {"ok": True, **self._pixel_cache.store.clear()}
+
+    def gallery_cancel_pending(self) -> dict[str, Any]:
+        """Cancel queued/waiting Pixel Cache upstream fetches."""
+        self._pixel_cache.cancel_pending()
+        return {"ok": True}

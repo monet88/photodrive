@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -11,6 +12,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+import requests
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -26,6 +29,19 @@ def _safe_account_key(email: str) -> str:
     return cleaned or "default"
 
 
+def _is_invalid_grant_error(exc: BaseException) -> bool:
+    if isinstance(exc, (requests.RequestException, OSError, TimeoutError, ConnectionError)):
+        return False
+    msg = str(exc).lower()
+    if "invalid_grant" in msg or "token has been expired or revoked" in msg or "revoked" in msg:
+        return True
+    if isinstance(exc, RefreshError):
+        for arg in getattr(exc, "args", ()):
+            if isinstance(arg, dict) and str(arg.get("error") or "").lower() == "invalid_grant":
+                return True
+    return False
+
+
 class DriveAuthManager:
     """Manages multi-account OAuth2 credentials, token refresh, and thread-local Drive API clients."""
 
@@ -37,6 +53,8 @@ class DriveAuthManager:
         self.accounts_index_path = self.config_dir / "accounts_index.json"
         self.project_root = project_root or Path(__file__).resolve().parent.parent
         self._lock = threading.Lock()
+        self._refresh_locks_guard = threading.Lock()
+        self._account_refresh_locks: dict[str, threading.Lock] = {}
         self._thread_local = threading.local()
         self._creds: Optional[Credentials] = None
         self._active_email: str = ""
@@ -169,6 +187,14 @@ class DriveAuthManager:
         with self._lock:
             return self._active_email
 
+    def _get_account_refresh_lock(self, key: str) -> threading.Lock:
+        with self._refresh_locks_guard:
+            lock = self._account_refresh_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._account_refresh_locks[key] = lock
+            return lock
+
     def _ensure_valid_creds(self, email: str = "") -> Optional[Credentials]:
         with self._lock:
             target = (email or self._active_email or "").strip().lower()
@@ -185,17 +211,36 @@ class DriveAuthManager:
                             self._account_creds[target] = creds
             if creds is None:
                 return None
-            if creds.expired and creds.refresh_token:
-                try:
-                    creds.refresh(Request())
-                    self._save_token(creds, email=target)
-                    self._last_refresh_ts[target or "__active__"] = time.monotonic()
-                except Exception:
-                    if not target or target == self._active_email:
-                        self._creds = None
-                    if target:
-                        self._account_creds.pop(target, None)
+            if not (creds.expired and creds.refresh_token):
+                return creds if creds.valid else None
+            key = target or "__active__"
+
+        acct_lock = self._get_account_refresh_lock(key)
+        with acct_lock:
+            with self._lock:
+                if not target or target == self._active_email:
+                    creds = self._creds
+                else:
+                    creds = self._account_creds.get(target)
+                if creds is None:
                     return None
+                if not (creds.expired and creds.refresh_token):
+                    return creds if creds.valid else None
+
+            try:
+                creds.refresh(Request())
+            except Exception as exc:
+                if _is_invalid_grant_error(exc):
+                    with self._lock:
+                        if not target or target == self._active_email:
+                            self._creds = None
+                        if target:
+                            self._account_creds.pop(target, None)
+                return None
+
+            with self._lock:
+                self._save_token(creds, email=target)
+                self._last_refresh_ts[key] = time.monotonic()
             return creds if creds.valid else None
 
     def is_connected(self, email: str = "") -> bool:
@@ -334,22 +379,51 @@ class DriveAuthManager:
         return creds.token if creds and creds.valid else None
 
     def force_refresh_token(self, email: str = "") -> Optional[str]:
-        """Force-refresh OAuth access token after HTTP 401 (deduplicated across worker threads)."""
+        """Force-refresh OAuth access token after HTTP 401 (deduplicated per-account outside global lock)."""
         with self._lock:
             target = (email or self._active_email or "").strip().lower()
-            creds = (
-                self._creds
-                if (not target or target == self._active_email)
-                else self._account_creds.get(target)
-            )
+            if not target or target == self._active_email:
+                creds = self._creds
+                target = self._active_email
+            else:
+                creds = self._account_creds.get(target)
+                if creds is None and target:
+                    tp = self._account_token_path(target)
+                    if tp.exists():
+                        creds = self._load_creds_file(tp, persist_email=target)
+                        if creds is not None:
+                            self._account_creds[target] = creds
             if not creds or not creds.refresh_token:
                 return None
             key = target or "__active__"
-            now = time.monotonic()
-            if now - self._last_refresh_ts.get(key, 0.0) >= 5.0:
+
+        acct_lock = self._get_account_refresh_lock(key)
+        with acct_lock:
+            with self._lock:
+                if not target or target == self._active_email:
+                    creds = self._creds
+                else:
+                    creds = self._account_creds.get(target)
+                if not creds or not creds.refresh_token:
+                    return None
+                now = time.monotonic()
+                if now - self._last_refresh_ts.get(key, -math.inf) < 5.0:
+                    return creds.token if creds.valid else None
+
+            try:
                 creds.refresh(Request())
+            except Exception as exc:
+                if _is_invalid_grant_error(exc):
+                    with self._lock:
+                        if not target or target == self._active_email:
+                            self._creds = None
+                        if target:
+                            self._account_creds.pop(target, None)
+                return None
+
+            with self._lock:
                 self._save_token(creds, email=target)
-                self._last_refresh_ts[key] = now
+                self._last_refresh_ts[key] = time.monotonic()
                 self._thread_local = threading.local()
             return creds.token if creds.valid else None
 

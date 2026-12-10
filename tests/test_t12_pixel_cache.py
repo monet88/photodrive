@@ -192,7 +192,7 @@ def test_server_security_headers_etag_304_and_windowed_stderr(
         assert len(captured_calls) == 1
         assert captured_calls[0][0] == "https://lh3.googleusercontent.com/abc=s400"
         assert captured_calls[0][1]["Authorization"] == "Bearer secret-bearer"
-        assert captured_calls[0][1]["X-Goog-Drive-Resource-Keys"] == "file-1/rk-9"
+        assert "X-Goog-Drive-Resource-Keys" not in captured_calls[0][1]
 
         # 4. Keep-alive reuse + If-None-Match -> 304 Not Modified (no second upstream call)
         conn.request("GET", path, headers={"If-None-Match": etag})

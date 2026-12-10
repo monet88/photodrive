@@ -431,6 +431,15 @@
     return it.thumbnailLink || "";
   }
 
+  const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|tiff?|heic|heif|cr2|cr3|arw|nef|dng|raf|orf|rw2|psd)$/i;
+
+  function isImageLikeItem(it) {
+    if (!it || it.is_folder) return false;
+    const mime = String(it.mimeType || "").toLowerCase();
+    if (mime.startsWith("image/")) return true;
+    return IMAGE_EXT_RE.test(String(it.name || ""));
+  }
+
   function renderThumbHtml(it, isSmall = false, accountEmail = "") {
     if (it.is_folder) {
       if (isSmall) {
@@ -438,13 +447,72 @@
       }
       return it.shared ? SHARED_FOLDER_SVG : FOLDER_SVG;
     }
-    if (it.thumbnailLink) {
+    if (it.thumbnailLink || (it.from_cache && isImageLikeItem(it))) {
       const cls = isSmall ? "details-thumb" : "exp-thumb-img";
       const src = buildProxyImageUrl(it, 400, accountEmail);
       // Omit crossorigin so no-CORS <img> loads succeed from file:// on WebView2 and WKWebView.
-      return `<img src="${escapeHtml(src)}" class="${cls}" draggable="false" loading="lazy" onerror="this.style.display='none'" />`;
+      return `<img src="${escapeHtml(src)}" class="${cls}" data-file-id="${escapeHtml(it.id)}" data-account="${escapeHtml(accountEmail || "")}" data-small="${isSmall ? "1" : "0"}" draggable="false" loading="lazy" onerror="window.PhotoDriveHooks?.onThumbError?.(this)" />`;
     }
-    return isSmall ? `<span class="pd-no-thumb" style="font-size:16px;">📄</span>` : FILE_SVG;
+    return isSmall
+      ? `<span class="pd-no-thumb pd-no-thumb-placeholder" style="font-size:16px;">📄</span>`
+      : `<div class="pd-no-thumb-placeholder">${FILE_SVG}</div>`;
+  }
+
+  function _appendCacheBust(url) {
+    const clean = String(url || "").replace(/([?&])retry=\d+/g, "$1").replace(/[?&]$/, "");
+    const sep = clean.includes("?") ? "&" : "?";
+    return `${clean}${sep}retry=${Date.now()}`;
+  }
+
+  async function onThumbError(imgEl) {
+    if (!imgEl || imgEl.dataset.pdHandlingError === "1") return;
+    imgEl.dataset.pdHandlingError = "1";
+    imgEl.style.display = "none";
+
+    const host = imgEl.parentElement;
+    if (!host) return;
+    host.querySelectorAll(".pd-thumb-retry-btn, .pd-no-thumb-placeholder").forEach((el) => el.remove());
+
+    const fileId = imgEl.dataset.fileId || "";
+    const accountEmail = imgEl.dataset.account || "";
+    const isSmall = imgEl.dataset.small === "1";
+
+    let status = "no_thumb";
+    if (fileId && window.pywebview?.api?.gallery_thumb_status) {
+      try {
+        const res = await window.pywebview.api.gallery_thumb_status(fileId, accountEmail);
+        if (res && res.status) status = res.status;
+      } catch (_err) {
+        status = "transient_error";
+      }
+    }
+
+    if (status === "transient_error") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pd-thumb-retry-btn";
+      btn.dataset.fileId = fileId;
+      btn.title = "Lỗi tạm thời khi tải ảnh — bấm để thử lại";
+      btn.textContent = isSmall ? "↻" : "↻ Thử lại";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        btn.remove();
+        delete imgEl.dataset.pdHandlingError;
+        imgEl.style.display = "";
+        imgEl.src = _appendCacheBust(imgEl.getAttribute("src") || imgEl.src);
+      });
+      host.appendChild(btn);
+      return;
+    }
+
+    const placeholder = document.createElement("div");
+    placeholder.className = "pd-no-thumb-placeholder";
+    if (isSmall) {
+      placeholder.innerHTML = `<span class="pd-no-thumb" style="font-size:16px;">📄</span>`;
+    } else {
+      placeholder.innerHTML = FILE_SVG;
+    }
+    host.appendChild(placeholder);
   }
 
   function formatCacheStats(stats) {
@@ -597,6 +665,7 @@
     onAccountChanged,
     removeExplorerItemsInPlace,
     renderThumbHtml,
+    onThumbError,
   };
 
   window.PhotoDriveGallery = {

@@ -609,6 +609,7 @@ class AppBridge(GalleryBridgeMixin):
 
     def explorer_list(self, folder_id: str = "root", search_query: str = "", account_email: str = "") -> dict[str, Any]:
         try:
+            self._pixel_cache.cancel_pending()
             target = parse_single_link(folder_id) if "drive.google.com" in folder_id else None
             fid = target.item_id if target else (folder_id or "root")
             data = self._explorer.list_folder(fid, search_query, account_email=account_email)
@@ -622,7 +623,9 @@ class AppBridge(GalleryBridgeMixin):
 
     def explorer_search_cached(self, query: str = "") -> dict[str, Any]:
         try:
+            self._pixel_cache.cancel_pending()
             res = self._cleaner.search_cached_items(query)
+            self._pixel_cache.register_items(res.get("items", []))
             return {"ok": True, "data": res}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
