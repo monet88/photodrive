@@ -1231,6 +1231,8 @@ async function init() {
     },
     getSortedItems: () => getSortedItems(),
     renderExplorerItemHtml: (item) => renderExplorerItemHtml(item),
+    renderExplorerItems: () => renderExplorerItems(),
+    formatBytes: (b) => formatBytes(b),
     updateExplorerQuotaText: () => updateExplorerQuotaText(),
     getExpRenderedCount: () => expRenderedCount,
     setExpRenderedCount: (n) => {
@@ -1611,7 +1613,10 @@ function getItemTypeLabel(item) {
 }
 
 function getSortedItems() {
-  const arr = [...expItemsCache];
+  const base = window.PhotoDriveHooks?.filterGalleryItems
+    ? window.PhotoDriveHooks.filterGalleryItems(expItemsCache)
+    : expItemsCache;
+  const arr = [...base];
   const dir = expSortDir === "asc" ? 1 : -1;
   arr.sort((a, b) => {
     // Folders always first like Windows Explorer
@@ -1690,6 +1695,12 @@ function updateSortViewMenus() {
 }
 
 function renderExplorerItemHtml(it) {
+  const galleryHtml = window.PhotoDriveHooks?.renderGalleryItemHtml?.(it, {
+    selected: expSelectedIds.has(it.id),
+    cut: expClipboard.mode === "cut" && expClipboard.ids.includes(it.id),
+  });
+  if (galleryHtml) return galleryHtml;
+
   const sel = expSelectedIds.has(it.id) ? "selected" : "";
   const cut = expClipboard.mode === "cut" && expClipboard.ids.includes(it.id) ? "cut" : "";
   const shareNote = it.shared ? "\n👥 Đang chia sẻ" : "";
@@ -1755,7 +1766,7 @@ function appendExplorerBatch() {
 function updateExplorerQuotaText() {
   const el = $("expQuotaText");
   if (!el) return;
-  const totalCount = expSortedCache.length || expItemsCache.length;
+  const totalCount = expSortedCache.length;
   const parts = [`${totalCount} mục`];
   if (expSelectedIds.size > 0) {
     let selBytes = 0;
@@ -1964,6 +1975,8 @@ function handleExplorerItemsBatch(batch) {
 function renderExplorerItems() {
   const listEl = $("explorerList");
   listEl.className = `explorer-content view-${expViewMode}`;
+  window.PhotoDriveHooks?.syncSpecialViewState?.();
+  window.PhotoDriveHooks?.syncGalleryListClasses?.(listEl);
   expSortedCache = getSortedItems();
   expRenderedCount = 0;
   updateExplorerQuotaText();
@@ -2127,12 +2140,14 @@ function showItemContextMenu(x, y, item) {
     return;
   }
 
+  const curId = expStack[expStack.length - 1]?.id || "";
+  const isDrivesView = curId === "__drives__";
   const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh thu nhỏ" : "📄 Mở";
   const hasReveal = selectedCount === 1 && Boolean(item.parent_id && Array.isArray(item.breadcrumbs));
   menu.innerHTML = `
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
     ${hasReveal ? `<button class="ctx-item" id="ctxRevealFolder"><span>📍 Mở thư mục chứa mục này</span></button>` : ""}
-    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxShare"><span>🔗 Lấy link share</span></button>` : ""}
+    ${selectedCount === 1 && !isDrivesView ? `<button class="ctx-item" id="ctxShare"><span>🔗 Lấy link share</span></button>` : ""}
     <button class="ctx-item" id="ctxDownload"><span>↓ Tải về máy${countSuffix}</span></button>
     <div class="exp-menu-sep"></div>
     <button class="ctx-item" id="ctxCopy"><span>📋 Sao chép${countSuffix}</span><span class="ctx-shortcut">${MOD_KEY}C</span></button>
@@ -2173,13 +2188,14 @@ function showBlankContextMenu(x, y) {
     return;
   }
 
+  const isDrivesView = cur?.id === "__drives__";
   menu.innerHTML = `
     <button class="ctx-item" id="ctxMkdir"><span>📁 Tạo thư mục mới</span></button>
     <button class="ctx-item" id="ctxPaste"><span>📌 Dán vào đây</span><span class="ctx-shortcut">${MOD_KEY}V</span></button>
     <button class="ctx-item" id="ctxUpFiles"><span>↑ Tải file lên đây</span></button>
     <button class="ctx-item" id="ctxUpFolder"><span>📁 Tải thư mục lên đây</span></button>
     <div class="exp-menu-sep"></div>
-    <button class="ctx-item" id="ctxShareCur"><span>🔗 Lấy link share thư mục này</span></button>
+    ${!isDrivesView ? `<button class="ctx-item" id="ctxShareCur"><span>🔗 Lấy link share thư mục này</span></button>` : ""}
     <button class="ctx-item" id="ctxRefresh"><span>↻ Làm mới</span><span class="ctx-shortcut">F5</span></button>
   `;
   positionContextMenu(menu, x, y);
@@ -2188,7 +2204,7 @@ function showBlankContextMenu(x, y) {
   $("ctxPaste").onclick = () => { hideContextMenu(); pasteHere(); };
   $("ctxUpFiles").onclick = () => { hideContextMenu(); $("expUploadFilesBtn").click(); };
   $("ctxUpFolder").onclick = () => { hideContextMenu(); $("expUploadFolderBtn").click(); };
-  $("ctxShareCur").onclick = () => { hideContextMenu(); window.shareExpItem(cur.id, cur.name); };
+  if ($("ctxShareCur")) $("ctxShareCur").onclick = () => { hideContextMenu(); window.shareExpItem(cur.id, cur.name); };
   $("ctxRefresh").onclick = () => { hideContextMenu(); refreshExplorerAll(); };
 }
 
@@ -3031,6 +3047,7 @@ async function runExplorerSearch(rawQuery, opts = {}) {
 
   if (res && res.ok && res.data && res.data.has_cache) {
     const d = res.data;
+    isExpTrashView = false;
     expSearchMode = "cache";
     expItemsCache = d.items || [];
     const capNote = d.total_matches > expItemsCache.length ? ` (hiện ${expItemsCache.length} đầu)` : "";

@@ -8,6 +8,333 @@
   const _registeredModals = [];
   let _toastTimer = null;
 
+  // --- Canonical Media Taxonomy ---
+  const PHOTOS_EXTS = Object.freeze([
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
+    ".tif", ".tiff", ".heic", ".heif", ".avif",
+  ]);
+  const RAW_EXTS = Object.freeze([
+    ".cr3", ".cr2", ".arw", ".nef", ".nrw", ".dng", ".psd",
+    ".psb", ".raf", ".orf", ".rw2", ".pef", ".srw", ".3fr", ".iiq",
+  ]);
+  const VIDEO_EXTS = Object.freeze([
+    ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mts", ".m2ts", ".mxf",
+  ]);
+  const _PHOTOS_SET = new Set(PHOTOS_EXTS);
+  const _RAW_SET = new Set(RAW_EXTS);
+  const _VIDEO_SET = new Set(VIDEO_EXTS);
+
+  function getFileExt(name) {
+    const raw = String(name || "").trim().toLowerCase();
+    const dot = raw.lastIndexOf(".");
+    return dot >= 0 && dot < raw.length - 1 ? raw.slice(dot) : "";
+  }
+
+  function classifyMedia(item) {
+    if (!item) return "other";
+    const mime = String(item.mimeType || "").toLowerCase();
+    if (item.is_folder || mime === "application/vnd.google-apps.folder") {
+      return "folder";
+    }
+    const ext = getFileExt(item.name);
+    if (_RAW_SET.has(ext)) return "raw";
+    if (_PHOTOS_SET.has(ext) || mime.startsWith("image/")) return "photos";
+    if (_VIDEO_SET.has(ext) || mime.startsWith("video/")) return "video";
+    return "other";
+  }
+
+  function getFormatBadge(item) {
+    if (!item) return "";
+    const mime = String(item.mimeType || "").toLowerCase();
+    if (item.is_folder || mime === "application/vnd.google-apps.folder") return "";
+    const ext = getFileExt(item.name);
+    if (ext && ext.length > 1 && ext.length <= 7) {
+      return ext.slice(1).toUpperCase();
+    }
+    return "";
+  }
+
+  function isLightboxInspectable(item) {
+    const kind = classifyMedia(item);
+    return kind === "photos" || kind === "raw";
+  }
+
+  // --- Gallery Mode State & Controls ---
+  let _galleryMode = false;
+  let _galleryThumbSize = 200;
+  let _galleryFitMode = "contain";
+  let _galleryMediaFilter = "all";
+  let _savedUploadHeight = null;
+
+  function clampThumbSize(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 200;
+    return Math.max(140, Math.min(320, Math.round(n)));
+  }
+
+  function isSpecialSystemView() {
+    if (_ctx?.getIsExpTrashView?.()) return true;
+    const stack = _ctx?.getExpStack?.() || [];
+    const curId = stack[stack.length - 1]?.id || "";
+    return curId === "__trash__" || curId === "__drives__";
+  }
+
+  function isGalleryActiveEffective() {
+    return _galleryMode && !isSpecialSystemView();
+  }
+
+  function persistGalleryState(patch) {
+    if (!patch || typeof patch !== "object") return;
+    _ctx?.syncSettings?.(patch);
+    if (_settings && typeof _settings === "object") {
+      Object.assign(_settings, patch);
+    }
+    if (window.pywebview?.api?.save_ui_state) {
+      window.pywebview.api.save_ui_state(patch).catch(() => {});
+    }
+  }
+
+  function syncGalleryListClasses(listEl) {
+    const target = listEl || document.getElementById("explorerList");
+    if (!target) return;
+    const active = isGalleryActiveEffective();
+    target.style.setProperty("--pd-thumb-size", `${_galleryThumbSize}px`);
+    target.classList.toggle("pd-gallery-grid", active);
+    target.classList.toggle("pd-fit-cover", active && _galleryFitMode === "cover");
+    target.classList.toggle("pd-fit-contain", active && _galleryFitMode !== "cover");
+  }
+
+  function syncSpecialViewState() {
+    const special = isSpecialSystemView();
+    const toggleBtn = document.getElementById("pdGalleryToggleBtn");
+    if (toggleBtn) {
+      toggleBtn.disabled = special;
+      toggleBtn.classList.toggle("hidden", special);
+    }
+    const shareBtn = document.getElementById("expShareCurrentBtn");
+    if (shareBtn) {
+      shareBtn.disabled = special;
+      shareBtn.classList.toggle("hidden", special);
+    }
+    applyGalleryStateToDom();
+  }
+
+  function applyGalleryStateToDom() {
+    const active = isGalleryActiveEffective();
+    document.body.classList.toggle("pd-gallery-active", active);
+    const expCard = document.getElementById("explorerCard");
+    if (expCard) expCard.classList.toggle("pd-gallery-active", active);
+
+    const toggleBtn = document.getElementById("pdGalleryToggleBtn");
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("active", active);
+      toggleBtn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+
+    const bar = document.getElementById("pdGalleryBar");
+    if (bar) bar.classList.toggle("hidden", !active);
+
+    const slider = document.getElementById("pdGallerySizeSlider");
+    if (slider && slider.value !== String(_galleryThumbSize)) {
+      slider.value = String(_galleryThumbSize);
+    }
+    const sizeLabel = document.getElementById("pdGallerySizeLabel");
+    if (sizeLabel) sizeLabel.textContent = `${_galleryThumbSize} px`;
+
+    const fitBtn = document.getElementById("pdGalleryFitBtn");
+    if (fitBtn) {
+      const isCover = _galleryFitMode === "cover";
+      fitBtn.dataset.fit = _galleryFitMode;
+      fitBtn.textContent = isCover ? "▢ Khung: Vuông (Cover)" : "▭ Khung: Giữ tỷ lệ";
+      fitBtn.classList.toggle("active", isCover);
+    }
+
+    const pills = document.querySelectorAll("#pdGalleryFilterPills button[data-filter]");
+    pills.forEach((btn) => {
+      const isMatch = btn.dataset.filter === _galleryMediaFilter;
+      btn.classList.toggle("active", isMatch);
+      btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
+    });
+
+    const uploadCard = document.getElementById("uploadQueueCard");
+    if (uploadCard && !uploadCard.classList.contains("expanded")) {
+      if (active) {
+        if (_savedUploadHeight === null) {
+          _savedUploadHeight = uploadCard.style.height || "";
+        }
+        uploadCard.style.height = "110px";
+      } else if (_savedUploadHeight !== null) {
+        uploadCard.style.height = _savedUploadHeight;
+        _savedUploadHeight = null;
+      }
+    }
+
+    syncGalleryListClasses();
+  }
+
+  function setGalleryMode(enabled, persist = true) {
+    if (isSpecialSystemView() && enabled) return;
+    _galleryMode = Boolean(enabled);
+    applyGalleryStateToDom();
+    if (persist) {
+      persistGalleryState({ gallery_mode: _galleryMode });
+    }
+    _ctx?.renderExplorerItems?.();
+  }
+
+  function mountGalleryControls(settings) {
+    _galleryMode = Boolean(settings?.gallery_mode);
+    _galleryThumbSize = clampThumbSize(settings?.gallery_thumb_size ?? 200);
+    _galleryFitMode = settings?.gallery_fit_mode === "cover" ? "cover" : "contain";
+    const f = settings?.gallery_media_filter;
+    _galleryMediaFilter = ["all", "photos", "raw", "video"].includes(f) ? f : "all";
+
+    const toolbar = document.querySelector(".explorer-toolbar");
+    if (toolbar && !document.getElementById("pdGalleryToggleBtn")) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "pdGalleryToggleBtn";
+      btn.className = "btn-secondary btn-sm pd-gallery-toggle-btn";
+      btn.title = "Bật/tắt Gallery Mode (Phím G)";
+      btn.textContent = "🖼 Gallery";
+      btn.setAttribute("aria-pressed", "false");
+      const spacer = toolbar.querySelector(".exp-cmd-spacer");
+      if (spacer) toolbar.insertBefore(btn, spacer);
+      else toolbar.appendChild(btn);
+      btn.addEventListener("click", () => setGalleryMode(!_galleryMode, true));
+    }
+
+    const singleView = document.getElementById("expSingleView");
+    const splitEl = singleView?.querySelector(".explorer-split");
+    if (singleView && splitEl && !document.getElementById("pdGalleryBar")) {
+      const bar = document.createElement("div");
+      bar.id = "pdGalleryBar";
+      bar.className = "pd-gallery-bar hidden";
+      bar.innerHTML = `
+        <div class="pd-gallery-pills" id="pdGalleryFilterPills" role="group" aria-label="Bộ lọc media">
+          <button type="button" class="btn-mini pd-filter-pill active" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="btn-mini pd-filter-pill" data-filter="photos" aria-pressed="false">Photos</button>
+          <button type="button" class="btn-mini pd-filter-pill" data-filter="raw" aria-pressed="false">RAW</button>
+          <button type="button" class="btn-mini pd-filter-pill" data-filter="video" aria-pressed="false">Video</button>
+        </div>
+        <div class="pd-gallery-spacer"></div>
+        <button type="button" class="btn-mini pd-fit-btn" id="pdGalleryFitBtn" data-fit="contain" title="Chuyển đổi khung ảnh giữ tỷ lệ / vuông">▭ Khung: Giữ tỷ lệ</button>
+        <label class="pd-gallery-size-wrap" title="Kích thước ảnh thu nhỏ (140–320 px)">
+          <span class="pd-gallery-size-title">Cỡ</span>
+          <input type="range" id="pdGallerySizeSlider" min="140" max="320" step="10" value="${_galleryThumbSize}" />
+          <span id="pdGallerySizeLabel" class="pd-gallery-size-label">${_galleryThumbSize} px</span>
+        </label>
+      `;
+      singleView.insertBefore(bar, splitEl);
+
+      bar.querySelectorAll("#pdGalleryFilterPills button[data-filter]").forEach((pill) => {
+        pill.addEventListener("click", () => {
+          const next = pill.dataset.filter || "all";
+          if (_galleryMediaFilter === next) return;
+          _galleryMediaFilter = next;
+          applyGalleryStateToDom();
+          persistGalleryState({ gallery_media_filter: _galleryMediaFilter });
+          _ctx?.renderExplorerItems?.();
+        });
+      });
+
+      bar.querySelector("#pdGalleryFitBtn")?.addEventListener("click", () => {
+        _galleryFitMode = _galleryFitMode === "cover" ? "contain" : "cover";
+        applyGalleryStateToDom();
+        persistGalleryState({ gallery_fit_mode: _galleryFitMode });
+      });
+
+      const slider = bar.querySelector("#pdGallerySizeSlider");
+      if (slider) {
+        slider.addEventListener("input", () => {
+          _galleryThumbSize = clampThumbSize(slider.value);
+          const lbl = document.getElementById("pdGallerySizeLabel");
+          if (lbl) lbl.textContent = `${_galleryThumbSize} px`;
+          syncGalleryListClasses();
+        });
+        slider.addEventListener("change", () => {
+          _galleryThumbSize = clampThumbSize(slider.value);
+          persistGalleryState({ gallery_thumb_size: _galleryThumbSize });
+        });
+      }
+    }
+
+    syncSpecialViewState();
+  }
+
+  function filterGalleryItems(items) {
+    if (!Array.isArray(items)) return [];
+    if (!isGalleryActiveEffective() || _galleryMediaFilter === "all") return items;
+    return items.filter((it) => it && (it.is_folder || classifyMedia(it) === _galleryMediaFilter));
+  }
+
+  function renderGalleryItemHtml(it, stateFlags) {
+    if (!isGalleryActiveEffective() || !it) return null;
+    const sel = stateFlags?.selected ? "selected" : "";
+    const cut = stateFlags?.cut ? "cut" : "";
+    const shareNote = it.shared ? "\n👥 Đang chia sẻ" : "";
+    const tip = (it.folder_path ? `${it.name}\n📁 ${it.folder_path}` : it.name) + shareNote;
+
+    if (it.is_folder) {
+      return `
+        <div class="exp-item exp-grid-item pd-folder-tile ${sel} ${cut}" data-id="${escapeHtml(it.id)}" title="${escapeHtml(tip)}">
+          <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
+          <div class="exp-item-name">${escapeHtml(it.name)}</div>
+          ${it.folder_path ? `<div class="exp-item-path">📁 ${escapeHtml(it.folder_path)}</div>` : ""}
+        </div>
+      `;
+    }
+
+    const kind = classifyMedia(it);
+    const badge = getFormatBadge(it);
+    const badgeHtml = badge
+      ? `<span class="pd-format-badge pd-badge-${escapeHtml(kind)}">${escapeHtml(badge)}</span>`
+      : "";
+
+    let thumbInner = "";
+    if (kind === "raw" && !it.thumbnailLink) {
+      const sizeText = _ctx?.formatBytes ? _ctx.formatBytes(it.size || 0) : `${it.size || 0} B`;
+      const dateText = it.modifiedTime || "";
+      thumbInner = `
+        <div class="pd-raw-meta-card">
+          <div class="pd-raw-meta-ext">${escapeHtml(badge || "RAW")}</div>
+          <div class="pd-raw-meta-name">${escapeHtml(it.name)}</div>
+          <div class="pd-raw-meta-info">${escapeHtml(sizeText)}${dateText ? ` · ${escapeHtml(dateText)}` : ""}</div>
+        </div>
+      `;
+    } else {
+      thumbInner = `${renderThumbHtml(it, false)}${badgeHtml}`;
+    }
+
+    return `
+      <div class="exp-item exp-grid-item pd-gallery-card ${sel} ${cut}" data-id="${escapeHtml(it.id)}" data-media-kind="${escapeHtml(kind)}" title="${escapeHtml(tip)}">
+        <div class="exp-thumb-box">${thumbInner}</div>
+        <div class="exp-item-name">${escapeHtml(it.name)}</div>
+        ${it.folder_path ? `<div class="exp-item-path">📁 ${escapeHtml(it.folder_path)}</div>` : ""}
+      </div>
+    `;
+  }
+
+  // Hotkey G: toggle Gallery Mode when Explorer is active and no input/modal is focused
+  window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if ((e.key || "").toLowerCase() !== "g") return;
+    if (!_ctx?.isExplorerVisible?.()) return;
+    if (_ctx?.getExpLayoutMode?.() === "dual") return;
+    if (_ctx?.hasOpenModal?.()) return;
+    const activeEl = document.activeElement;
+    if (
+      activeEl &&
+      (["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName) || activeEl.isContentEditable)
+    ) {
+      return;
+    }
+    if (isSpecialSystemView()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setGalleryMode(!_galleryMode, true);
+  });
+
   function showToast(message, kind = "info", durationMs = 5000) {
     if (!message) return;
     let container = document.getElementById("photodriveToastContainer");
@@ -608,6 +935,7 @@
     mountPixelCacheSettings();
     refreshPixelCacheStats();
     mountAutoShareControls(_settings);
+    mountGalleryControls(_settings);
   }
 
   function onSaveSettings(settings) {
@@ -707,6 +1035,16 @@
     onAccountChanged,
     removeExplorerItemsInPlace,
     renderThumbHtml,
+    filterGalleryItems,
+    renderGalleryItemHtml,
+    syncGalleryListClasses,
+    syncSpecialViewState,
+    PHOTOS_EXTS,
+    RAW_EXTS,
+    VIDEO_EXTS,
+    classifyMedia,
+    getFormatBadge,
+    isLightboxInspectable,
   };
 
   window.PhotoDriveGallery = {
@@ -718,6 +1056,12 @@
     buildProxyImageUrl,
     refreshPixelCacheStats,
     showToast,
+    PHOTOS_EXTS,
+    RAW_EXTS,
+    VIDEO_EXTS,
+    classifyMedia,
+    getFormatBadge,
+    isLightboxInspectable,
     getAutoCopyShareNext: () => {
       const cb = document.getElementById("expAutoShareCheck");
       if (cb) return Boolean(cb.checked);
