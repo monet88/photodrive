@@ -7,32 +7,56 @@ import subprocess
 import threading
 
 
+WINDOWS_APP_USER_MODEL_ID = "PhotoDrive.Gallery"
+
+
+def _escape_applescript_string(text: str) -> str:
+    """Escape backslashes, quotes, and newlines for AppleScript double-quoted strings."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r\n", "\\n")
+        .replace("\r", "\\n")
+        .replace("\n", "\\n")
+    )
+
+
+def build_macos_osascript_command(title: str, message: str) -> list[str]:
+    """Build an osascript command list with properly escaped AppleScript notification text."""
+    safe_t = _escape_applescript_string(title)
+    safe_m = _escape_applescript_string(message)
+    return ["osascript", "-e", f'display notification "{safe_m}" with title "{safe_t}"']
+
+
+def build_windows_toast_script(title: str, message: str) -> str:
+    """Build the PowerShell WinRT toast script using PhotoDrive's AppUserModelID."""
+    safe_t = title.replace("'", "''")
+    safe_m = message.replace("'", "''")
+    return (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
+        "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+        "$textNodes = $template.GetElementsByTagName('text');"
+        f"$textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_t}')) > $null;"
+        f"$textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_m}')) > $null;"
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($template);"
+        f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{WINDOWS_APP_USER_MODEL_ID}').Show($toast);"
+    )
+
+
 def notify_desktop(title: str, message: str) -> None:
     """Send a native desktop notification without blocking the caller."""
     def _send() -> None:
         system = platform.system()
         try:
             if system == "Darwin":
-                safe_t = title.replace('"', '\\"')
-                safe_m = message.replace('"', '\\"')
                 subprocess.run(
-                    ["osascript", "-e", f'display notification "{safe_m}" with title "{safe_t}"'],
+                    build_macos_osascript_command(title, message),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,
                 )
             elif system == "Windows":
-                safe_t = title.replace("'", "''")
-                safe_m = message.replace("'", "''")
-                ps_script = (
-                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
-                    "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
-                    "$textNodes = $template.GetElementsByTagName('text');"
-                    f"$textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_t}')) > $null;"
-                    f"$textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_m}')) > $null;"
-                    "$toast = [Windows.UI.Notifications.ToastNotification]::new($template);"
-                    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Drive Downloader').Show($toast);"
-                )
+                ps_script = build_windows_toast_script(title, message)
                 subprocess.run(
                     ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
                     stdout=subprocess.DEVNULL,

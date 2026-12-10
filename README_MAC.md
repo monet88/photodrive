@@ -27,3 +27,7 @@ Vì Apple yêu cầu đóng gói `.app`/`.dmg` trên môi trường macOS, bạn
    - `DriveFlow-Windows-x64` (`DriveFlow.exe`)
    - `DriveFlow-macOS-AppleSilicon-arm64` (`.dmg` cho Mac M1/M2/M3/M4)
    - `DriveFlow-macOS-Intel-x86_64` (`.dmg` cho Mac Intel)
+
+## Kiểm thử phát hành trên Mac thật (Bắt buộc)
+
+Trước khi chốt bản phát hành `.dmg` trên macOS 14+, thực hiện đầy đủ 5 bước kiểm thử tại [docs/mac-release-smoke-test.md](docs/mac-release-smoke-test.md).

@@ -42,16 +42,27 @@ pyinstaller --noconfirm --windowed \
   --add-data "assets:assets" \
   main.py
 
+APP_VERSION="$(python3 -c 'from core.config import APP_VERSION; print(APP_VERSION)')"
+
 PLIST="dist/DriveFlow.app/Contents/Info.plist"
 if [ -f "$PLIST" ] && [ -x "/usr/libexec/PlistBuddy" ]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.7.11" "$PLIST" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.7.11" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$PLIST" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VERSION" "$PLIST"
   /usr/libexec/PlistBuddy -c "Set :NSHighResolutionCapable true" "$PLIST" 2>/dev/null || \
     /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
+
+  # macOS 14+ ATS requires explicit loopback IP exception for Pixel Cache HTTP server
+  /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains dict" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:127.0.0.1 dict" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:127.0.0.1:NSExceptionAllowsInsecureHTTPLoads bool true" "$PLIST"
+  plutil -lint "$PLIST"
 fi
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "dist/DriveFlow.app" || true
+  codesign --force --deep --sign - "dist/DriveFlow.app"
 fi
 
 if command -v hdiutil >/dev/null 2>&1; then
