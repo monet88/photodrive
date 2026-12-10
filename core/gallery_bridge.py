@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+import os
+import platform
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
 
 import webview
+
+from core.config import save_settings
 
 _DIALOG_ATTRS: dict[str, tuple[str, str]] = {
     "open": ("OPEN", "OPEN_DIALOG"),
@@ -51,5 +59,135 @@ def open_single_file_dialog(window: Any, kind: str, **kwargs: Any) -> str:
     return paths[0] if paths else ""
 
 
+def _parse_exe_command_path(raw: str) -> str:
+    """Extract an executable path from a quoted or unquoted Windows command string."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        return text[1:end] if end > 1 else text.strip('"')
+    match = re.match(r"^(.+?\.exe)(?:\s+.*)?$", text, re.IGNORECASE)
+    return match.group(1) if match else text
+
+
+def _read_drivelink_registry_cmd() -> str:
+    """Read DriveLink.QuangHuy startup command from HKCU Run registry key."""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+            val, _ = winreg.QueryValueEx(key, "DriveLink.QuangHuy")
+            return str(val or "")
+    except OSError:
+        return ""
+
+
+def detect_drivelink_exe(
+    *,
+    env: dict[str, str] | None = None,
+    registry_reader: Callable[[], str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    is_file_fn: Callable[[str], bool] | None = None,
+    saved_path: str = "",
+    system_fn: Callable[[], str] | None = None,
+) -> str:
+    """Detect DriveLink.exe on Windows in exact precedence order without probing user-data dir."""
+    if (system_fn or platform.system)() != "Windows":
+        return ""
+    is_file = is_file_fn or os.path.isfile
+    env_map = env if env is not None else os.environ
+
+    # 1. Velopack install path (%LOCALAPPDATA%\QuangHuy.DriveLink\current\DriveLink.exe)
+    local_app_data = (env_map.get("LOCALAPPDATA") or "").strip()
+    if local_app_data:
+        velopack_exe = os.path.join(local_app_data, "QuangHuy.DriveLink", "current", "DriveLink.exe")
+        if is_file(velopack_exe):
+            return velopack_exe
+
+    # 2. Startup Registry HKCU\...\Run -> DriveLink.QuangHuy
+    reg_raw = (registry_reader or _read_drivelink_registry_cmd)()
+    reg_exe = _parse_exe_command_path(reg_raw)
+    if reg_exe and is_file(reg_exe):
+        return reg_exe
+
+    # 3. PATH lookup
+    which_exe = (which_fn or shutil.which)("DriveLink.exe")
+    if which_exe and is_file(which_exe):
+        return which_exe
+
+    # 4. Saved user setting
+    saved = (saved_path or "").strip()
+    if saved and is_file(saved):
+        return saved
+
+    return ""
+
+
+def launch_drivelink_exe(
+    exe_path: str,
+    *,
+    popen_fn: Callable[..., Any] | None = None,
+    system_fn: Callable[[], str] | None = None,
+) -> dict[str, Any]:
+    """Launch DriveLink.exe detached on Windows with shell=False and no hidden-window flag."""
+    if (system_fn or platform.system)() != "Windows":
+        return {"ok": False, "error": "DriveLink-Desktop chỉ hỗ trợ trên Windows."}
+    if not exe_path:
+        return {"ok": False, "error": "Không tìm thấy DriveLink.exe."}
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+    )
+    try:
+        (popen_fn or subprocess.Popen)(
+            [exe_path],
+            cwd=str(Path(exe_path).parent),
+            shell=False,
+            close_fds=True,
+            creationflags=flags,
+        )
+        return {"ok": True, "path": exe_path}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 class GalleryBridgeMixin:
     """Mixin composing PhotoDrive gallery_* bridge methods into AppBridge."""
+
+    def gallery_choose_drivelink_exe(self) -> dict[str, Any]:
+        """Prompt user to pick DriveLink.exe on Windows and persist drivelink_exe_path."""
+        if platform.system() != "Windows":
+            return {"ok": False, "error": "DriveLink-Desktop chỉ hỗ trợ trên Windows."}
+        picked = open_single_file_dialog(
+            getattr(self, "_window", None),
+            "open",
+            allow_multiple=False,
+            file_types=("Executable (*.exe)",),
+        )
+        if not picked:
+            return {"ok": False, "cancelled": True}
+        settings = getattr(self, "_settings", None)
+        if isinstance(settings, dict):
+            settings["drivelink_exe_path"] = picked
+            save_settings(settings)
+        return {"ok": True, "path": picked}
+
+    def gallery_open_drivelink(self) -> dict[str, Any]:
+        """Auto-detect or pick DriveLink.exe on Windows and launch it detached."""
+        if platform.system() != "Windows":
+            return {"ok": False, "error": "DriveLink-Desktop chỉ hỗ trợ trên Windows."}
+        settings = getattr(self, "_settings", None)
+        saved_path = str(settings.get("drivelink_exe_path", "") or "") if isinstance(settings, dict) else ""
+        exe_path = detect_drivelink_exe(saved_path=saved_path)
+        if not exe_path:
+            pick_res = self.gallery_choose_drivelink_exe()
+            if not pick_res.get("ok"):
+                return {
+                    "ok": False,
+                    "cancelled": bool(pick_res.get("cancelled")),
+                    "error": pick_res.get("error") or "Không tìm thấy DriveLink.exe.",
+                }
+            exe_path = str(pick_res["path"])
+        return launch_drivelink_exe(exe_path)

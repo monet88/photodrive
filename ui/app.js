@@ -9,7 +9,7 @@ function isMacPlatform() {
 
 function isModKey(e) {
   if (!e) return false;
-  return isMacPlatform() ? Boolean(e.metaKey) : Boolean(e.ctrlKey);
+  return isMacPlatform() ? Boolean(e.metaKey && !e.ctrlKey) : Boolean(e.ctrlKey && !e.metaKey);
 }
 
 function isExplorerVisible() {
@@ -57,6 +57,7 @@ let currentSettings = {
   notify_on_done: true,
   minimize_to_tray: true,
   auto_shutdown_mode: "off",
+  hide_legacy_cross_copy_controls: true,
 };
 
 let logs = [];
@@ -1121,6 +1122,11 @@ async function init() {
   $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
   $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
   $("notifyDoneCheck").checked = currentSettings.notify_on_done !== false;
+  if ($("hideLegacyCrossCopyCheck")) {
+    $("hideLegacyCrossCopyCheck").checked = isLegacyCrossCopyHidden();
+  }
+  applyLegacyCrossCopyVisibility();
+  syncDriveLinkButtonVisibility();
 
   if (Array.isArray(state.logs)) {
     logs = state.logs;
@@ -1455,9 +1461,17 @@ $("saveSettingsBtn").addEventListener("click", async () => {
   currentSettings.export_google_docs = $("exportDocsCheck").checked;
   currentSettings.verify_md5 = $("verifyMd5Check").checked;
   currentSettings.notify_on_done = $("notifyDoneCheck").checked;
+  if ($("hideLegacyCrossCopyCheck")) {
+    currentSettings.hide_legacy_cross_copy_controls = $("hideLegacyCrossCopyCheck").checked;
+  }
+  applyLegacyCrossCopyVisibility();
   window.PhotoDriveHooks?.onSaveSettings?.(currentSettings);
   await window.pywebview.api.save_user_settings(currentSettings);
   closeModal();
+});
+
+$("hideLegacyCrossCopyCheck")?.addEventListener("change", (e) => {
+  applyLegacyCrossCopyVisibility(Boolean(e.target?.checked));
 });
 
 // --- Tabs & Explorer / Upload ---
@@ -2570,11 +2584,13 @@ window.addEventListener(
       return;
     }
 
-    if ($("tabExplorer").classList.contains("hidden")) return;
+    if (!isExplorerVisible()) return;
     // Do not intercept keys while any modal dialog is open
     if (hasOpenModal()) return;
     const activeEl = document.activeElement;
-    const isTypingInInput = activeEl && ["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName);
+    const isTypingInInput = Boolean(
+      activeEl && (["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName) || activeEl.isContentEditable)
+    );
 
     if (expLayoutMode === "dual") {
       if (typeof handleDualExplorerKeydown === "function") {
@@ -2606,24 +2622,36 @@ window.addEventListener(
 
     if (isTypingInInput) return;
     const ctrl = e.ctrlKey || e.metaKey;
+    const mod = isModKey(e) && !e.altKey;
     const firstId = Array.from(expSelectedIds)[0];
     const item = firstId ? getItemById(firstId) : null;
 
-    if (ctrl && key.toLowerCase() === "c" && expSelectedIds.size > 0) {
+    if (mod && key.toLowerCase() === "c" && expSelectedIds.size > 0) {
       e.preventDefault();
       copySelected("copy");
-    } else if (ctrl && key.toLowerCase() === "x" && expSelectedIds.size > 0) {
+    } else if (mod && key.toLowerCase() === "x" && expSelectedIds.size > 0) {
       e.preventDefault();
       copySelected("cut");
-    } else if (ctrl && key.toLowerCase() === "v") {
+    } else if (mod && key.toLowerCase() === "v") {
       e.preventDefault();
       pasteHere();
-    } else if (ctrl && key.toLowerCase() === "a") {
+    } else if (mod && key.toLowerCase() === "a") {
       e.preventDefault();
       expSelectedIds = new Set(expSortedCache.map((x) => x.id));
       expSelectionAnchorId = expSortedCache[0]?.id || null;
       expSelectionFocusId = expSortedCache[expSortedCache.length - 1]?.id || null;
       syncExplorerSelectionClasses();
+    } else if (mod && key.toLowerCase() === "l") {
+      const cur = expStack[expStack.length - 1];
+      const curId = cur?.id || "root";
+      if (!isExpTrashView && curId !== "__trash__" && curId !== "__drives__") {
+        const shareTarget = item || (cur ? { id: curId, name: cur.name || "My Drive" } : null);
+        if (shareTarget) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.shareExpItem(shareTarget.id, shareTarget.name);
+        }
+      }
     } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key) && expSortedCache.length > 0) {
       e.preventDefault();
       const curId = expSelectionFocusId || firstId || expSelectionAnchorId;
@@ -2664,9 +2692,12 @@ window.addEventListener(
       expSelectionFocusId = null;
       hideContextMenu();
       syncExplorerSelectionClasses();
-    } else if (key === "Delete" && item) {
-      e.preventDefault();
-      trashSelectedItems(item);
+    } else if (key === "Delete" || (isMacPlatform() && mod && key === "Backspace")) {
+      const curId = expStack[expStack.length - 1]?.id || "root";
+      if (!isExpTrashView && curId !== "__trash__" && curId !== "__drives__" && expSelectedIds.size > 0 && item) {
+        e.preventDefault();
+        trashSelectedItems(item);
+      }
     } else if (key === "Enter" && item) {
       e.preventDefault();
       openItemAction(item);
@@ -4518,7 +4549,38 @@ function handleDualItemAdded(payload) {
   });
 }
 
+function isLegacyCrossCopyHidden() {
+  return currentSettings.hide_legacy_cross_copy_controls !== false;
+}
+
+function applyLegacyCrossCopyVisibility(overrideHidden) {
+  const hide = typeof overrideHidden === "boolean" ? overrideHidden : isLegacyCrossCopyHidden();
+  [
+    "dualCopyL2RBtn",
+    "dualMoveL2RBtn",
+    "dualCopyR2LBtn",
+    "dualMoveR2LBtn",
+    "dualConflictSelect",
+  ].forEach((id) => {
+    $(id)?.classList.toggle("hidden", hide);
+  });
+  document.querySelectorAll(".exp-dual-bridge .bridge-hint, .exp-dual-bridge .bridge-sep").forEach((el) => {
+    el.classList.toggle("hidden", hide);
+  });
+  const wrap = $("transferQueueWrap");
+  if (wrap) {
+    if (hide) wrap.classList.add("hidden");
+    else if (Object.keys(latestTransferJobsMap || {}).length > 0) wrap.classList.remove("hidden");
+  }
+}
+
+function syncDriveLinkButtonVisibility() {
+  const btn = $("dualOpenDriveLinkBtn");
+  if (btn) btn.classList.toggle("hidden", isMacPlatform());
+}
+
 async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = null, explicitDstTarget = null) {
+  if (isLegacyCrossCopyHidden()) return;
   const src = dualState[srcSide];
   const dst = dualState[dstSide];
   if (!src.email || !dst.email) {
@@ -4704,11 +4766,17 @@ function showDualItemContextMenu(side, x, y, item) {
   const transferDirMove = side === "left" ? `⇉ Chuyển sang khung Phải${suffix}` : `⇇ Chuyển sang khung Trái${suffix}`;
   const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh Studio" : "📄 Mở";
 
-  menu.innerHTML = `
-    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
+  const hideTransfer = isLegacyCrossCopyHidden();
+  const transferMenuHtml = hideTransfer
+    ? ""
+    : `
     <button class="ctx-item" id="ctxDualCopyOther"><span>${transferDirCopy}</span></button>
     <button class="ctx-item" id="ctxDualMoveOther"><span>${transferDirMove}</span></button>
-    <div class="exp-menu-sep"></div>
+    <div class="exp-menu-sep"></div>`;
+
+  menu.innerHTML = `
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
+    ${transferMenuHtml}
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualShare"><span>🔗 Lấy link share</span></button>` : ""}
     <button class="ctx-item" id="ctxDualDownload"><span>↓ Tải về máy${suffix}</span></button>
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualRename"><span>✎ Đổi tên</span><span class="ctx-shortcut">F2</span></button>` : ""}
@@ -4717,8 +4785,8 @@ function showDualItemContextMenu(side, x, y, item) {
   positionContextMenu(menu, x, y);
 
   if ($("ctxDualOpen")) $("ctxDualOpen").onclick = () => { hideContextMenu(); dualOpenItem(side, item); };
-  $("ctxDualCopyOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "copy"); };
-  $("ctxDualMoveOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "move"); };
+  if ($("ctxDualCopyOther")) $("ctxDualCopyOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "copy"); };
+  if ($("ctxDualMoveOther")) $("ctxDualMoveOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "move"); };
   if ($("ctxDualShare")) $("ctxDualShare").onclick = () => { hideContextMenu(); dualShareItem(side, item); };
   $("ctxDualDownload").onclick = () => { hideContextMenu(); dualDownloadSelected(side, item); };
   if ($("ctxDualRename")) $("ctxDualRename").onclick = () => { hideContextMenu(); dualRenameItem(side, item); };
@@ -4766,18 +4834,29 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
 
   const key = e.key;
   const ctrl = e.ctrlKey || e.metaKey;
+  const mod = isModKey(e) && !e.altKey;
+  const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
 
   if (key === "Tab" && !ctrl && !e.altKey) {
     e.preventDefault();
     setActiveDualPane(side === "left" ? "right" : "left");
-  } else if (ctrl && key.toLowerCase() === "a") {
+  } else if (mod && key.toLowerCase() === "a") {
     e.preventDefault();
     st.selectedIds = new Set(visible.map((x) => x.id));
     st.anchorId = visible[0]?.id || null;
     syncDualPaneSelectionClasses(side);
-  } else if (key === "Delete" && (st.selectedIds.size > 0 || firstItem)) {
-    e.preventDefault();
-    dualTrashSelected(side, firstItem);
+  } else if (mod && key.toLowerCase() === "l") {
+    if (st.email && cur.id !== "__trash__" && cur.id !== "__drives__") {
+      const shareTarget = firstItem || { id: cur.id, name: cur.name };
+      e.preventDefault();
+      e.stopPropagation();
+      dualShareItem(side, shareTarget);
+    }
+  } else if (key === "Delete" || (isMacPlatform() && mod && key === "Backspace")) {
+    if (cur.id !== "__trash__" && cur.id !== "__drives__" && (st.selectedIds.size > 0 || firstItem)) {
+      e.preventDefault();
+      dualTrashSelected(side, firstItem);
+    }
   } else if (key === "Enter" && firstItem) {
     e.preventDefault();
     dualOpenItem(side, firstItem);
@@ -4966,6 +5045,7 @@ let dualJustDragged = false;
   });
 
   listEl?.addEventListener("mousedown", (e) => {
+    if (isLegacyCrossCopyHidden()) return;
     if (e.button !== 0 || e.detail > 1) return;
     const row = e.target.closest(".exp-item");
     if (!row) return;
@@ -5181,6 +5261,15 @@ $("dualMoveL2RBtn")?.addEventListener("click", () => startDualTransfer("left", "
 $("dualCopyR2LBtn")?.addEventListener("click", () => startDualTransfer("right", "left", "copy"));
 $("dualMoveR2LBtn")?.addEventListener("click", () => startDualTransfer("right", "left", "move"));
 
+syncDriveLinkButtonVisibility();
+applyLegacyCrossCopyVisibility();
+$("dualOpenDriveLinkBtn")?.addEventListener("click", async () => {
+  const res = await window.pywebview.api.gallery_open_drivelink?.();
+  if (res && !res.ok && !res.cancelled && res.error) {
+    alert(res.error);
+  }
+});
+
 $("dualSwapBtn")?.addEventListener("click", () => {
   const prevL = {
     email: dualState.left.email,
@@ -5345,7 +5434,11 @@ function renderTransferJobs(jobs) {
     list.innerHTML = "";
     return;
   }
-  wrap.classList.remove("hidden");
+  if (isLegacyCrossCopyHidden()) {
+    wrap.classList.add("hidden");
+  } else {
+    wrap.classList.remove("hidden");
+  }
 
   const sig = arr.map((j) => `${j.job_id}:${j.status}:${j.failed_files || 0}`).join("|");
   if (sig === lastTransferJobsSig) {
