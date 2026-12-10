@@ -607,27 +607,38 @@
           <span class="studio-lb-meta" id="lightboxMeta"></span>
         </div>
         <div class="studio-lb-tools">
+          <button class="btn-mini" id="lbSlideshowBtn" aria-pressed="false" title="Trình chiếu (Space)">▶ Trình chiếu</button>
+          <select class="text-input pd-lb-slideshow-select" id="lbSlideshowSec" title="Thời gian chuyển ảnh">
+            <option value="2">2s</option>
+            <option value="3" selected>3s</option>
+            <option value="5">5s</option>
+            <option value="10">10s</option>
+          </select>
+          <span class="studio-lb-sep"></span>
           <button class="btn-mini" id="lbZoomOutBtn" title="Thu nhỏ (-)">−</button>
           <span class="studio-lb-zoom" id="lightboxZoomText">100%</span>
           <button class="btn-mini" id="lbZoomInBtn" title="Phóng to (+)">+</button>
           <button class="btn-mini" id="lbZoomResetBtn" title="Vừa khung (0)">1:1</button>
           <span class="studio-lb-sep"></span>
+          <button class="btn-mini" id="lbEditorBtn" title="Mở trong Editor (E)">🎨 Editor</button>
+          <button class="btn-mini" id="lbRevealBtn" title="Hiện trong Explorer/Finder (R)">📂 Hiện</button>
           <button class="btn-mini" id="lbDownloadBtn" title="Tải ảnh này về máy">↓ Tải về</button>
           <button class="btn-mini" id="lbShareBtn" title="Lấy link share">🔗 Share</button>
           <button class="btn-mini" id="lbRenameBtn" title="Đổi tên (F2)">✎ Đổi tên</button>
           <button class="btn-mini btn-mini-danger" id="lbTrashBtn" title="Xoá vào thùng rác (Del)">🗑 Xoá</button>
-          <button class="icon-close" id="closeLightboxBtn" title="Đóng (Esc / Space)">×</button>
+          <button class="icon-close" id="closeLightboxBtn" title="Đóng (Esc)">×</button>
         </div>
       </div>
       <div class="modal-body studio-lb-stage">
         <button class="studio-nav-btn prev" id="lbPrevBtn" title="Ảnh trước (←)">‹</button>
         <div class="studio-lb-viewport" id="lightboxViewport">
           <img id="lightboxImg" class="lightbox-img" referrerpolicy="no-referrer" alt="Thumbnail" draggable="false" />
+          <div id="lbRawPlaceholder" class="pd-lb-raw-card hidden"></div>
         </div>
         <button class="studio-nav-btn next" id="lbNextBtn" title="Ảnh kế tiếp (→)">›</button>
       </div>
       <div class="studio-lb-footer">
-        ← / → Chuyển ảnh · Cuộn chuột hoặc +/- để Zoom · Kéo chuột soi chi tiết · Del Xoá · Esc / Space Đóng
+        ← / → Chuyển ảnh · Space Slideshow · Cuộn chuột hoặc +/- để Zoom · 0 Vừa khung · E Mở Editor · R Hiện file · F2 Đổi tên · Del Xoá · Esc Đóng
       </div>
     </div>
   </div>
