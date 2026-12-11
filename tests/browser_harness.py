@@ -17,7 +17,7 @@ def default_initial_state() -> dict[str, Any]:
     """Return a minimal valid AppBridge.get_initial_state() payload."""
     return {
         "app_name": "DriveFlow",
-        "version": "2.7.11",
+        "version": "1.0.0",
         "settings": {
             "download_dir": "C:/Downloads",
             "recent_dirs": ["C:/Downloads"],
