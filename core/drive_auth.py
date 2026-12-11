@@ -10,7 +10,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import requests
 from google.auth.exceptions import RefreshError
@@ -297,7 +297,7 @@ class DriveAuthManager:
                 "Chưa có file credentials.json. Hãy chọn file credentials.json trong mục Tuỳ chọn."
             )
         flow = InstalledAppFlow.from_client_secrets_file(str(self.credentials_path), SCOPES)
-        creds = flow.run_local_server(port=0, open_browser=True)
+        creds = cast(Credentials, flow.run_local_server(port=0, open_browser=True))
         email = ""
         name = ""
         try:
@@ -539,6 +539,8 @@ class DriveAuthManager:
                     }
         try:
             svc = self.get_service()
+            if svc is None:
+                return {"connected": "false", "email": "", "name": ""}
             about = svc.about().get(fields="user(displayName,emailAddress)").execute()
             user = about.get("user", {})
             email = str(user.get("emailAddress", "")).strip().lower()

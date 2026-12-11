@@ -298,14 +298,15 @@ def detect_windows_editors(
         candidates.extend(registry_reader() or [])
     else:
         try:
-            import winreg
+            import winreg as _winreg
 
-            for root_hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            reg: Any = _winreg
+            for root_hive in (reg.HKEY_LOCAL_MACHINE, reg.HKEY_CURRENT_USER):
                 for exe_name in ("Photoshop.exe", "Lightroom.exe"):
                     subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
                     try:
-                        with winreg.OpenKey(root_hive, subkey) as k:
-                            val, _ = winreg.QueryValueEx(k, "")
+                        with reg.OpenKey(root_hive, subkey) as k:
+                            val, _ = reg.QueryValueEx(k, "")
                             if val:
                                 candidates.append(str(val).strip('"'))
                     except OSError:
@@ -557,13 +558,15 @@ class EditorHandoffManager:
         resolved["target_resource_key"] = resource_key
 
         if mime == SHORTCUT_MIME:
-            sc = item.get("shortcutDetails") if isinstance(item.get("shortcutDetails"), dict) else {}
+            raw_sc = item.get("shortcutDetails")
+            sc: dict[str, Any] = raw_sc if isinstance(raw_sc, dict) else {}
             target_id = str(sc.get("targetId") or "").strip()
             target_rk = str(sc.get("targetResourceKey") or "").strip()
             target_mime = str(sc.get("targetMimeType") or "").strip()
             if not target_id:
                 meta = self._fetch_file_metadata(file_id, resource_key, acct_email, session)
-                sc = meta.get("shortcutDetails") if isinstance(meta.get("shortcutDetails"), dict) else {}
+                raw_meta_sc = meta.get("shortcutDetails")
+                sc = raw_meta_sc if isinstance(raw_meta_sc, dict) else {}
                 target_id = str(sc.get("targetId") or "").strip()
                 target_rk = str(sc.get("targetResourceKey") or target_rk).strip()
                 target_mime = str(sc.get("targetMimeType") or target_mime).strip()

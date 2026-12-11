@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from typing import Any
 
@@ -351,6 +350,39 @@ def test_finalize_job_gates_partial_failure_and_empty_folder(tmp_path: Path, mon
     assert events[-1][0] == "upload_auto_shared"
     assert events[-1][1]["ok"] is True
     assert events[-1][1]["text"] == "https://drive.google.com/drive/folders/folder_empty"
+
+    # Full failure (failed_files > 0, completed_files == 0) routes through _finalize_job with status="error"
+    events.clear()
+    failed_job = UploadJob(
+        job_id="j_all_failed",
+        local_paths=["C:/bad"],
+        target_folder_id="root",
+        target_folder_name="My Drive",
+        title="bad",
+        failed_files=2,
+        completed_files=0,
+        total_files=2,
+        top_level_ids=[{"id": "folder_bad", "name": "bad"}],
+        auto_copy_share_link=True,
+    )
+    mgr._finalize_job(
+        failed_job,
+        notify=False,
+        status="error",
+        error_message="Thất bại 2/2 file",
+    )
+    assert failed_job.status == "error"
+    assert failed_job.error_message == "Thất bại 2/2 file"
+    assert events[-1] == (
+        "upload_auto_shared",
+        {
+            "ok": False,
+            "skipped_partial": True,
+            "job_id": "j_all_failed",
+            "title": "bad",
+            "failed_files": 2,
+        },
+    )
 
 
 def test_bridge_opt_out_and_os_drop_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

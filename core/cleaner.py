@@ -17,9 +17,14 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from core.config import FOLDER_MIME, format_network_error_vi, get_config_dir, maybe_enable_ipv4_fallback
 from core.drive_auth import DriveAuthManager
+
+_SearchIndexRow = tuple[
+    str, str, str, str, bool, int, str, str, str, str, str, str, str, str, dict[str, Any]
+]
 
 _IMAGE_EXTS = {
     ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif", ".bmp", ".tif", ".tiff",
@@ -323,7 +328,7 @@ class DriveCleaner:
         self._change_token: str = ""
         self._last_result: Optional[dict[str, Any]] = None
         self._search_dirty: bool = True
-        self._search_index: list[tuple[Any, ...]] = []
+        self._search_index: list[_SearchIndexRow] = []
         self._search_folders: dict[str, dict[str, Any]] = {}
         self._search_trail_cache: dict[str, tuple[str, list[dict[str, str]]]] = {}
         cfg_dir = getattr(auth, "config_dir", None) or get_config_dir()
@@ -461,7 +466,7 @@ class DriveCleaner:
         sess = getattr(self._thread_local, "session", None)
         if sess is None:
             sess = requests.Session()
-            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
             sess.mount("https://", adapter)
             sess.mount("http://", adapter)
             self._thread_local.session = sess
@@ -1015,7 +1020,7 @@ class DriveCleaner:
             return {"ok": False, "error": str(exc)}
 
     def _ensure_search_index(self) -> tuple[
-        list[tuple[str, str, str, str, bool, int, str, str, str, str, str]],
+        list[_SearchIndexRow],
         dict[str, dict[str, Any]],
         dict[str, tuple[str, list[dict[str, str]]]],
         Optional[str],
@@ -1035,7 +1040,7 @@ class DriveCleaner:
             scanned_at = (self._last_result or {}).get("scanned_at") or ""
 
             folders: dict[str, dict[str, Any]] = {}
-            index: list[tuple[Any, ...]] = []
+            index: list[_SearchIndexRow] = []
             for it in raw_items:
                 if it.get("trashed"):
                     continue

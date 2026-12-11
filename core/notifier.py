@@ -6,6 +6,7 @@ import base64
 import platform
 import subprocess
 import threading
+from typing import Any
 
 
 WINDOWS_APP_USER_MODEL_ID = "PhotoDrive.Gallery"
@@ -18,9 +19,11 @@ def _ensure_windows_aumid_registered(*, winreg_mod: Any = None, force: bool = Fa
     if _AUMID_REGISTERED and not force:
         return True
     try:
-        reg = winreg_mod
+        reg: Any = winreg_mod
         if reg is None:
-            import winreg as reg  # type: ignore[no-redef]
+            import winreg as _winreg
+
+            reg = _winreg
         key_path = rf"Software\Classes\AppUserModelId\{WINDOWS_APP_USER_MODEL_ID}"
         with reg.CreateKey(reg.HKEY_CURRENT_USER, key_path) as key:
             reg.SetValueEx(key, "DisplayName", 0, reg.REG_SZ, "PhotoDrive Gallery")

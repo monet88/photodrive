@@ -448,7 +448,6 @@ def test_pixel_cache_resource_key_isolation_8h_expiry_hydration_and_negative_cac
 
 
 def test_pixel_cache_429_aimd_and_503_transient_status(tmp_path: Path) -> None:
-    import http.client
     from core.pixel_cache import PixelCacheServer, PixelCacheStore
 
     auth = _fake_pixel_auth()

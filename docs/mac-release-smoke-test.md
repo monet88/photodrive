@@ -1,6 +1,6 @@
 # Mandatory 5-Point Real-Mac `.dmg` Release Smoke-Test Gate
 
-Every macOS `.dmg` release candidate (`DriveFlow-macOS-arm64.dmg` / `DriveFlow-macOS-x86_64.dmg`) must pass all five checks on a real Mac (macOS 14+ Sonoma/Sequoia/Tahoe) before release sign-off.
+Every macOS `.dmg` release candidate (`DriveFlow-macOS-arm64.dmg` / `DriveFlow-macOS-x86_64.dmg`) must pass all five checks on a real Mac (macOS 14+ Sonoma/Sequoia/Tahoe) before release sign-off. Pushing a `v*` tag stages all binaries into a **Draft** GitHub Release only; once all five checks pass, trigger the `Build & Release DriveFlow (Windows & macOS)` workflow manually (`workflow_dispatch`) with `promote_tag` and `mac_smoke_test_verified=true` to publish live to GitHub Releases and Cloudflare R2.
 
 ## 1. Ad-Hoc `.app` Launch, ATS Keys & Dynamic Version
 

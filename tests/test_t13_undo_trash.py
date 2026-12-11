@@ -494,7 +494,8 @@ def test_cleaner_switch_account_cancels_inflight_scan_and_moves_legacy_cache_onc
 
     monkeypatch.setattr(cfg, "get_config_dir", lambda: tmp_path)
     legacy = tmp_path / "cleaner_cache.json.gz"
-    import gzip, json
+    import gzip
+    import json
     with gzip.open(legacy, "wt", encoding="utf-8") as f:
         json.dump({"version": 2, "raw_items": [{"id": "leg_1", "name": "legacy.jpg", "parents": []}], "quota_info": {}, "result": {"total_files": 1}}, f)
 

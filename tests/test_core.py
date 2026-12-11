@@ -537,35 +537,12 @@ def test_network_error_formatting_and_scan_error_retry(tmp_path: Path):
     assert dispatched == [("err1", False)]
 
 
-def test_updater_prefers_windows_setup_and_builds_silent_cmd(tmp_path: Path, monkeypatch):
-    import platform as plat
+def test_updater_disabled_and_autostart_cmd(tmp_path: Path):
+    import pytest
     from core.autostart import build_autostart_command
-    from core.updater import build_installer_command, download_installer, pick_download_url
-
-    monkeypatch.setattr(plat, "system", lambda: "Windows")
-    assets = [
-        {"name": "DriveFlow.exe", "browser_download_url": "https://example.com/DriveFlow.exe"},
-        {"name": "DriveFlow-Setup.exe", "browser_download_url": "https://example.com/DriveFlow-Setup.exe"},
-        {"name": "DriveFlow-macOS-arm64.dmg", "browser_download_url": "https://example.com/mac.dmg"},
-    ]
-    assert pick_download_url(assets) == "https://example.com/DriveFlow-Setup.exe"
-
-    # Fallback to portable exe when older release has no Setup
-    assert pick_download_url([assets[0]]) == "https://example.com/DriveFlow.exe"
-
-    cmd_on = build_installer_command(tmp_path / "DriveFlow-Setup.exe", autostart_enabled=True)
-    assert "/SILENT" in cmd_on
-    assert "/CLOSEAPPLICATIONS" in cmd_on
-    assert "/MERGETASKS=desktopicon,autostart" in cmd_on
-
-    cmd_off = build_installer_command(tmp_path / "DriveFlow-Setup.exe", autostart_enabled=False)
-    assert "/MERGETASKS=desktopicon,!autostart" in cmd_off
+    from core.updater import download_installer, launch_windows_installer
 
     assert "--minimized" in build_autostart_command()
-
-    # Verify download_installer and launch_windows_installer are disabled in PhotoDrive
-    import pytest
-    from core.updater import launch_windows_installer
 
     with pytest.raises(RuntimeError, match="disabled"):
         download_installer("https://example.com/DriveFlow-Setup.exe", version="2.5.0-test")
@@ -706,96 +683,54 @@ def test_storage_cleaner_analyzes_duplicates_folders_and_categories():
     assert cats["videos"]["count"] == 1 and cats["videos"]["bytes"] == 500000000
 
 
-def test_probe_candidate_sources_and_auto_switch_on_stall():
+def test_updater_removes_dead_upstream_probing_and_makes_no_requests():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import re as _re
     import threading
-    import time
+    import pytest
 
-    from core.updater import _probe_candidate_sources, download_installer
+    from core import updater
 
-    big_pe = b"MZ" + bytes((i * 11 + 3) % 256 for i in range(2_400_000))
-    calls = {"stalled_get": 0, "fast_get": 0}
+    for removed_symbol in (
+        "GITHUB_REPO",
+        "LANDING_PAGE_URL",
+        "R2_MIRROR_BASE",
+        "COUNTER_BASE",
+        "pick_download_url",
+        "pick_mirror_url",
+        "_build_update_info",
+        "_probe_candidate_sources",
+        "build_installer_command",
+    ):
+        assert not hasattr(updater, removed_symbol), f"Dead upstream symbol still present: {removed_symbol}"
 
-    class MirrorHandler(BaseHTTPRequestHandler):
+    hits = {"count": 0}
+
+    class RejectHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
         def do_HEAD(self):
-            if self.path == "/missing":
-                self.send_response(404)
-                self.end_headers()
-                return
-            if self.path == "/slow_head" or self.path == "/fast.exe":
-                time.sleep(0.12)
+            hits["count"] += 1
             self.send_response(200)
-            self.send_header("Content-Length", str(len(big_pe)))
-            self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
 
         def do_GET(self):
-            rng = self.headers.get("Range", "")
-            m = _re.match(r"bytes=(\d+)-(\d*)", rng)
-            start = int(m.group(1)) if m else 0
-            end = int(m.group(2)) if (m and m.group(2)) else len(big_pe) - 1
-            body = big_pe[start : end + 1]
-
-            if self.path == "/stalled.exe":
-                calls["stalled_get"] += 1
-                self.send_response(206 if m else 200)
-                if m:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(big_pe)}")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    # Send partial bytes then freeze connection to simulate hung CDN stream
-                    self.wfile.write(body[: min(4096, len(body))])
-                    self.wfile.flush()
-                    time.sleep(4.0)
-                except Exception:
-                    pass
-                return
-
-            if self.path == "/fast.exe":
-                calls["fast_get"] += 1
-                self.send_response(206 if m else 200)
-                if m:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(big_pe)}")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except Exception:
-                    pass
-                return
-
-            self.send_response(404)
+            hits["count"] += 1
+            self.send_response(200)
             self.end_headers()
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), MirrorHandler)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RejectHandler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        ranked = _probe_candidate_sources(
-            [
-                f"http://127.0.0.1:{port}/missing",
-                f"http://127.0.0.1:{port}/slow_head",
-                f"http://127.0.0.1:{port}/stalled.exe",
-            ]
-        )
-        assert all("/missing" not in r["url"] for r in ranked)
-        assert ranked[0]["url"].endswith("/stalled.exe")
-
-        import pytest
         with pytest.raises(RuntimeError, match="disabled"):
-            download_installer(
+            updater.download_installer(
                 f"http://127.0.0.1:{port}/stalled.exe",
                 version="2.6.3-stall",
                 fallback_url=f"http://127.0.0.1:{port}/fast.exe",
             )
-        assert calls["stalled_get"] == 0
-        assert calls["fast_get"] == 0
+        assert hits["count"] == 0
     finally:
         srv.shutdown()
         srv.server_close()
@@ -2317,32 +2252,6 @@ def test_transfer_folder_level_permission_and_concurrency(tmp_path: Path):
     assert len(copies) == 3
     assert job.to_dict()["server_copy_count"] == 3
     assert job.to_dict()["stream_bridge_count"] == 0
-
-
-def test_updater_waits_for_os_asset_before_notifying(monkeypatch):
-    import platform as plat
-    from core import updater
-
-    monkeypatch.setattr(plat, "system", lambda: "Windows")
-    # While only macOS dmg has been uploaded during parallel CI build, Windows must NOT offer webpage fallback
-    info_mac_only = updater._build_update_info(
-        "v2.7.11",
-        "2.7.10",
-        [{"name": "DriveFlow-macOS-arm64.dmg", "browser_download_url": "https://example.com/mac.dmg"}],
-    )
-    assert info_mac_only["has_update"] is False
-
-    # Once Windows setup is uploaded, auto-install update becomes active
-    info_with_win = updater._build_update_info(
-        "v2.7.11",
-        "2.7.10",
-        [
-            {"name": "DriveFlow-macOS-arm64.dmg", "browser_download_url": "https://example.com/mac.dmg"},
-            {"name": "DriveFlow-Setup.exe", "browser_download_url": "https://example.com/DriveFlow-Setup.exe"},
-        ],
-    )
-    assert info_with_win["has_update"] is True
-    assert info_with_win["can_auto_install"] is True
 
 
 def test_transfer_fast_http_copy_rate_limit_and_batch_events(tmp_path: Path, monkeypatch):

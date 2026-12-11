@@ -458,7 +458,6 @@ def test_loopback_server_swallows_connection_aborted_when_stderr_none(tmp_path: 
 def test_pixel_cache_rejects_svg_adds_csp_evicts_both_pools_and_sweeps_orphans(tmp_path: Path):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
-    import requests
     from core.pixel_cache import PixelCacheServer, PixelCacheStore
 
     class _UpstreamHandler(BaseHTTPRequestHandler):

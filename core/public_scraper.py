@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Optional
-from urllib.parse import parse_qs, urljoin, urlparse
+from typing import Any, Optional
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
 
 from core.config import FOLDER_MIME
+
+
+def _attr_str(tag: Any, attr: str) -> str:
+    val = tag.get(attr)
+    if isinstance(val, list):
+        return str(val[0]) if val else ""
+    return str(val) if val is not None else ""
 
 _HEADERS = {
     "User-Agent": (
@@ -60,11 +68,11 @@ def list_public_folder(folder_id: str, session: Optional[requests.Session] = Non
     seen_ids: set[str] = set()
 
     for row in soup.select(".flip-entry"):
-        entry_id = row.get("id", "")
+        entry_id = _attr_str(row, "id")
         if entry_id.startswith("entry-"):
             entry_id = entry_id[len("entry-"):]
         link = row.select_one("a")
-        href = link.get("href", "") if link else ""
+        href = _attr_str(link, "href") if link else ""
         title_el = row.select_one(".flip-entry-title")
         name = title_el.get_text(strip=True) if title_el else ""
 
@@ -79,9 +87,11 @@ def list_public_folder(folder_id: str, session: Optional[requests.Session] = Non
             continue
         seen_ids.add(entry_id)
 
-        is_folder = "/folders/" in href or "folder" in (row.get("class") or [])
+        raw_classes = row.get("class")
+        classes = raw_classes if isinstance(raw_classes, list) else ([str(raw_classes)] if raw_classes else [])
+        is_folder = "/folders/" in href or "folder" in classes
         icon_img = row.select_one("img")
-        if icon_img and "folder" in (icon_img.get("src") or "").lower():
+        if icon_img and "folder" in _attr_str(icon_img, "src").lower():
             is_folder = True
 
         entries.append(
@@ -110,13 +120,14 @@ def resolve_public_download_response(
         resp.close()
         soup = BeautifulSoup(html, "html.parser")
         form = soup.find("form", id="download-form")
-        if form and form.get("action"):
-            action = urljoin(url, form["action"])
-            params = {}
+        form_action = _attr_str(form, "action") if form else ""
+        if form and form_action:
+            action = urljoin(url, form_action)
+            params: dict[str, str] = {}
             for inp in form.find_all("input"):
-                name = inp.get("name")
+                name = _attr_str(inp, "name")
                 if name:
-                    params[name] = inp.get("value", "")
+                    params[name] = _attr_str(inp, "value")
             return session.get(
                 action, params=params, headers=_HEADERS, stream=True, timeout=timeout, allow_redirects=True
             )
@@ -127,7 +138,7 @@ def resolve_public_download_response(
     return resp
 
 
-def extract_filename_from_headers(headers: dict[str, str], default_name: str) -> str:
+def extract_filename_from_headers(headers: Mapping[str, str], default_name: str) -> str:
     """Extract filename from Content-Disposition if available."""
     cd = headers.get("Content-Disposition") or headers.get("content-disposition") or ""
     if not cd:

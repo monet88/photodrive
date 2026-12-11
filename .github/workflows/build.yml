@@ -2,6 +2,17 @@ name: Build & Release DriveFlow (Windows & macOS)
 
 on:
   workflow_dispatch:
+    inputs:
+      promote_tag:
+        description: "Release tag to promote from Draft to live (e.g. v1.0.0); leave blank for a dry-run build"
+        required: false
+        default: ""
+        type: string
+      mac_smoke_test_verified:
+        description: "Confirmed all 5 checks in docs/mac-release-smoke-test.md passed on a real Mac"
+        required: false
+        default: false
+        type: boolean
   pull_request:
   push:
     branches: ["main"]
@@ -12,7 +23,20 @@ permissions:
   contents: read
 
 jobs:
+  lint-typecheck:
+    if: github.event_name != 'workflow_dispatch' || inputs.promote_tag == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements.txt ruff pyright
+      - run: ruff check .
+      - run: pyright
+
   test-python:
+    if: github.event_name != 'workflow_dispatch' || inputs.promote_tag == ''
     strategy:
       fail-fast: false
       matrix:
@@ -27,21 +51,24 @@ jobs:
       - run: python -m pytest -q -m "not browser"
 
   test-browser:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_dispatch' || inputs.promote_tag == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: python -m pip install -r requirements.txt pytest playwright
-      - run: python -m playwright install chromium --with-deps
+      - run: python -m playwright install chromium
       - run: python -m pytest -q -m "browser"
 
   build-windows:
-    needs: [test-python, test-browser]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    permissions:
-      contents: write
+    needs: [lint-typecheck, test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.promote_tag == '')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,25 +97,10 @@ jobs:
           path: |
             dist/DriveFlow-Setup.exe
             dist/DriveFlow.exe
-      - name: Publish Windows assets immediately (GitHub & Cloudflare R2)
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          python -m pip install -q boto3
-          python build/publish_assets.py dist/DriveFlow-Setup.exe dist/DriveFlow.exe
 
   build-macos-arm64:
-    needs: [test-python, test-browser]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    permissions:
-      contents: write
+    needs: [lint-typecheck, test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.promote_tag == '')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -108,24 +120,10 @@ jobs:
         with:
           name: DriveFlow-macOS-arm64
           path: dist/DriveFlow-macOS-*.dmg
-      - name: Publish macOS ARM64 asset immediately (GitHub & Cloudflare R2)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          python3 -m pip install -q boto3
-          python3 build/publish_assets.py dist/DriveFlow-macOS-*.dmg
 
   build-macos-intel:
-    needs: [test-python, test-browser]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    permissions:
-      contents: write
+    needs: [lint-typecheck, test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.promote_tag == '')
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -145,15 +143,48 @@ jobs:
         with:
           name: DriveFlow-macOS-x86_64
           path: dist/DriveFlow-macOS-*.dmg
-      - name: Publish macOS Intel asset immediately (GitHub & Cloudflare R2)
-        if: startsWith(github.ref, 'refs/tags/v')
+
+  stage-draft-release:
+    needs: [build-windows, build-macos-arm64, build-macos-intel]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+      - name: Stage Draft GitHub Release (awaiting 5-point real-Mac smoke test)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+        run: |
+          python build/publish_assets.py --draft "dist-release/**"
+
+  promote-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.promote_tag != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Promote verified Draft Release to GitHub Releases & Cloudflare R2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.promote_tag }}
+          MAC_SMOKE_TEST_VERIFIED: ${{ inputs.mac_smoke_test_verified }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          python3 -m pip install -q boto3
-          python3 build/publish_assets.py dist/DriveFlow-macOS-*.dmg
+          python -m pip install -q boto3
+          python build/publish_assets.py --promote

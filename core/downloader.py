@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import queue
 import random
 import threading
 import time
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from core.config import (
     FOLDER_MIME,
@@ -31,7 +31,7 @@ from core.config import (
 )
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import DriveTarget, parse_single_link
-from core.notifier import notify_desktop, trigger_power_action
+from core.notifier import notify_desktop
 from core.public_scraper import (
     extract_filename_from_headers,
     list_public_folder,
@@ -577,7 +577,7 @@ class DownloadManager:
         sess = getattr(self._thread_local, "session", None)
         if sess is None:
             sess = requests.Session()
-            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
             sess.mount("https://", adapter)
             sess.mount("http://", adapter)
             self._thread_local.session = sess
@@ -1336,7 +1336,8 @@ class DownloadManager:
     def _scan_via_api(
         self, job: DownloadJob, service: Any, api_key: str, emit: bool = True
     ) -> list[FileTask]:
-        stop_check = lambda: self._is_stopped(job)
+        def stop_check() -> bool:
+            return self._is_stopped(job)
         meta = self._api_get_json(
             f"files/{job.target.item_id}",
             {

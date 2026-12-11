@@ -198,7 +198,7 @@ def test_settings_atomic_locked_and_photodrive_defaults_clamping(tmp_path: Path,
 def test_enriched_drive_metadata_in_uploader_and_cleaner(tmp_path: Path):
     from core.cleaner import DriveCleaner
     from core.drive_auth import DriveAuthManager
-    from core.uploader import DriveExplorer, UploadFileTask, UploadJob, UploadManager
+    from core.uploader import DriveExplorer, UploadFileTask, UploadManager
 
     captured_fields: list[str] = []
 

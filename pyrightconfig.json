@@ -1,0 +1,12 @@
+{
+  "include": [
+    "core",
+    "main.py",
+    "build"
+  ],
+  "exclude": [
+    "core/transfer.py"
+  ],
+  "pythonVersion": "3.13",
+  "typeCheckingMode": "basic"
+}

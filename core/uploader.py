@@ -5,18 +5,18 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
-import queue
 import random
 import re
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from core.config import (
     FOLDER_MIME,
@@ -809,7 +809,7 @@ class UploadManager:
         sess = getattr(self._thread_local, "session", None)
         if sess is None:
             sess = requests.Session()
-            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
             sess.mount("https://", adapter)
             self._thread_local.session = sess
         return sess
@@ -1601,20 +1601,12 @@ class UploadManager:
             return
 
         if job.failed_files > 0 and job.completed_files == 0:
-            job.status = "error"
-            job.error_message = f"Thất bại {job.failed_files}/{job.total_files} file"
-            self._emit_jobs()
-            if job.auto_copy_share_link:
-                self.on_event(
-                    "upload_auto_shared",
-                    {
-                        "ok": False,
-                        "skipped_partial": True,
-                        "job_id": job.job_id,
-                        "title": job.title,
-                        "failed_files": job.failed_files,
-                    },
-                )
+            self._finalize_job(
+                job,
+                notify=False,
+                status="error",
+                error_message=f"Thất bại {job.failed_files}/{job.total_files} file",
+            )
         else:
             done_total = job.completed_files + job.skipped_files
             msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
@@ -1673,16 +1665,26 @@ class UploadManager:
                 },
             )
 
-    def _finalize_job(self, job: UploadJob, *, notify: bool = True, log_message: str = "") -> None:
-        job.status = "done"
+    def _finalize_job(
+        self,
+        job: UploadJob,
+        *,
+        notify: bool = True,
+        log_message: str = "",
+        status: str = "done",
+        error_message: str = "",
+    ) -> None:
+        job.status = status
+        if error_message:
+            job.error_message = error_message
         if log_message:
-            self._log("success", log_message)
-        if notify and job.notify_on_done:
+            self._log("success" if status == "done" else "error", log_message)
+        if status == "done" and notify and job.notify_on_done:
             notify_desktop("DriveFlow — Tải lên xong", log_message or f"Tải lên hoàn tất '{job.title}'")
         self._emit_jobs()
         if not job.auto_copy_share_link:
             return
-        if job.failed_files > 0:
+        if job.failed_files > 0 or status != "done":
             self.on_event(
                 "upload_auto_shared",
                 {

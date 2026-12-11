@@ -6,6 +6,7 @@ import platform
 import plistlib
 import sys
 from pathlib import Path
+from typing import Any
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "DriveFlow"
@@ -29,10 +30,11 @@ def is_autostart_enabled() -> bool:
     system = platform.system()
     if system == "Windows":
         try:
-            import winreg
+            import winreg as _winreg
 
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
-                val, _ = winreg.QueryValueEx(key, RUN_VALUE_NAME)
+            reg: Any = _winreg
+            with reg.OpenKey(reg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, reg.KEY_READ) as key:
+                val, _ = reg.QueryValueEx(key, RUN_VALUE_NAME)
                 return bool(str(val or "").strip())
         except FileNotFoundError:
             return False
@@ -48,18 +50,19 @@ def set_autostart(enabled: bool) -> bool:
     system = platform.system()
     if system == "Windows":
         try:
-            import winreg
+            import winreg as _winreg
 
-            with winreg.CreateKeyEx(
-                winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
+            reg: Any = _winreg
+            with reg.CreateKeyEx(
+                reg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, reg.KEY_SET_VALUE
             ) as key:
                 if enabled:
-                    winreg.SetValueEx(
-                        key, RUN_VALUE_NAME, 0, winreg.REG_SZ, build_autostart_command()
+                    reg.SetValueEx(
+                        key, RUN_VALUE_NAME, 0, reg.REG_SZ, build_autostart_command()
                     )
                 else:
                     try:
-                        winreg.DeleteValue(key, RUN_VALUE_NAME)
+                        reg.DeleteValue(key, RUN_VALUE_NAME)
                     except FileNotFoundError:
                         pass
             return True

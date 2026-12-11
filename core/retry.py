@@ -10,7 +10,7 @@ import random
 import ssl
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -94,9 +94,11 @@ def _get_header_ci(headers: Any, name: str) -> str | None:
     target = name.lower()
     items_fn = getattr(headers, "items", None)
     if callable(items_fn):
-        for k, v in items_fn():
-            if str(k).lower() == target and v is not None:
-                return str(v)
+        raw_items = items_fn()
+        if isinstance(raw_items, Iterable):
+            for k, v in raw_items:
+                if str(k).lower() == target and v is not None:
+                    return str(v)
     get_fn = getattr(headers, "get", None)
     if callable(get_fn):
         for key in (name, target, name.title()):

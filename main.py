@@ -39,8 +39,9 @@ from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
 
 def get_resource_base() -> Path:
     """Resolve resource base path both in dev and inside PyInstaller bundle."""
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(sys._MEIPASS)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        return Path(meipass)
     return Path(__file__).resolve().parent
 
 
@@ -56,7 +57,7 @@ class AppBridge(GalleryBridgeMixin):
         self._settings = load_settings()
         self._auth = DriveAuthManager(project_root=self._project_root)
         self._window: webview.Window | None = None
-        self._tray: pystray.Icon | None = None
+        self._tray: Any = None
         self._instance_sock: socket.socket | None = None
         self._force_quit = False
         self._save_timer: threading.Timer | None = None
@@ -111,7 +112,7 @@ class AppBridge(GalleryBridgeMixin):
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
 
-    def _set_tray(self, tray: pystray.Icon) -> None:
+    def _set_tray(self, tray: Any) -> None:
         self._tray = tray
 
     def _set_instance_socket(self, sock: socket.socket) -> None:
@@ -197,7 +198,7 @@ class AppBridge(GalleryBridgeMixin):
             pass
 
     def _auth_payload(self) -> dict[str, Any]:
-        info = self._auth.get_account_info()
+        info: dict[str, Any] = dict(self._auth.get_account_info())
         info["has_credentials"] = self._auth.has_client_secret()
         info["accounts"] = self._auth.list_accounts()
         return info
@@ -590,7 +591,7 @@ class AppBridge(GalleryBridgeMixin):
             return
         system = platform.system()
         if system == "Windows":
-            os.startfile(str(target))
+            os.startfile(str(target))  # type: ignore[attr-defined]
         elif system == "Darwin":
             subprocess.Popen(["open", str(target)])
         else:
@@ -988,7 +989,8 @@ class AppBridge(GalleryBridgeMixin):
         try:
             getter = getattr(self._explorer, "get_item_meta", None)
             if callable(getter):
-                meta = getter(file_id, account_email=account_email) or {}
+                raw_meta = getter(file_id, account_email=account_email)
+                meta = raw_meta if isinstance(raw_meta, dict) else {}
         except Exception:
             meta = {}
         if not meta:
@@ -1194,7 +1196,7 @@ class AppBridge(GalleryBridgeMixin):
         system = platform.system()
         if system == "Darwin":
             try:
-                from AppKit import NSFilenamesPboardType, NSPasteboard
+                from AppKit import NSFilenamesPboardType, NSPasteboard  # pyright: ignore[reportMissingImports]
 
                 pb = NSPasteboard.generalPasteboard()
                 paths = pb.propertyListForType_(NSFilenamesPboardType)
@@ -1212,8 +1214,8 @@ class AppBridge(GalleryBridgeMixin):
         if system != "Windows":
             return {"ok": False, "error": "Chưa có mục nào để dán."}
         try:
-            import win32clipboard
-            import win32con
+            import win32clipboard  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+            import win32con  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
 
             win32clipboard.OpenClipboard()
             try:
@@ -1716,6 +1718,8 @@ def main() -> None:
         create_kwargs["y"] = win_y
 
     window = webview.create_window(**create_kwargs)
+    if window is None:
+        raise RuntimeError("Failed to create application window.")
     window_ref.append(window)
     bridge._set_window(window)
 
@@ -1762,8 +1766,8 @@ def main() -> None:
                 bridge._handle_os_drop(paths)
 
         try:
-            window.dom.document.events.dragover += DOMEventHandler(on_dragover, True, True)
-            window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
+            window.dom.document.events.dragover += DOMEventHandler(on_dragover, True, True)  # pyright: ignore[reportOperatorIssue]
+            window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)  # pyright: ignore[reportOperatorIssue]
         except Exception:
             pass
 

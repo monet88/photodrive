@@ -9,12 +9,16 @@ import shutil
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import webview
 
 from core.config import save_settings
 from core.editor_handoff import detect_windows_editors
+
+if TYPE_CHECKING:
+    from core.editor_handoff import EditorHandoffManager
+    from core.pixel_cache import PixelCacheServer
 
 _DIALOG_ATTRS: dict[str, tuple[str, str]] = {
     "open": ("OPEN", "OPEN_DIALOG"),
@@ -76,12 +80,13 @@ def _parse_exe_command_path(raw: str) -> str:
 def _read_drivelink_registry_cmd() -> str:
     """Read DriveLink.QuangHuy startup command from HKCU Run registry key."""
     try:
-        import winreg
+        import winreg as _winreg
     except ImportError:
         return ""
+    reg: Any = _winreg
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
-            val, _ = winreg.QueryValueEx(key, "DriveLink.QuangHuy")
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+            val, _ = reg.QueryValueEx(key, "DriveLink.QuangHuy")
             return str(val or "")
     except OSError:
         return ""
@@ -157,6 +162,9 @@ def launch_drivelink_exe(
 
 class GalleryBridgeMixin:
     """Mixin composing PhotoDrive gallery_* bridge methods into AppBridge."""
+
+    _pixel_cache: PixelCacheServer
+    _editor_handoff: EditorHandoffManager
 
     def gallery_proxy_info(self) -> dict[str, Any]:
         """Return loopback Pixel Cache base URL, port, and session token."""
