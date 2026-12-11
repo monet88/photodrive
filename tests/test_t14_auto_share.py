@@ -81,6 +81,41 @@ def test_drive_explorer_share_link_403_fallback(monkeypatch: pytest.MonkeyPatch)
     }
     assert explorer.get_or_create_share_link("f403", account_email="a@example.com") == detail["link"]
 
+    # Transient 403 rateLimitExceeded must retry and succeed rather than returning permission_warning=True
+    attempts = {"n": 0}
+    class _Rate403(Exception):
+        def __init__(self, body: bytes):
+            self.resp = type("Resp", (), {"status": 403})()
+            self.content = body
+    class _RateLimitPerms:
+        def list(self, **_kw):
+            def _exec():
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise _Rate403(b'{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')
+                return {"permissions": [{"id": "p1", "type": "anyone", "role": "reader"}]}
+            return FakeExec(_exec)
+    class _RateSvc(FakeSvc):
+        def permissions(self):
+            return _RateLimitPerms()
+    monkeypatch.setattr(explorer, "_require_service", lambda email="": _RateSvc())
+    ok_detail = explorer.get_or_create_share_link_detail("f403", account_email="a@example.com")
+    assert ok_detail["permission_warning"] is False
+    assert attempts["n"] == 2
+
+    # Backslash in search query must be escaped before quotes
+    captured_q: list[str] = []
+    class _SearchFiles:
+        def list(self, **kwargs):
+            captured_q.append(kwargs.get("q", ""))
+            return FakeExec(lambda: {"files": []})
+    class _SearchSvc:
+        def files(self):
+            return _SearchFiles()
+    monkeypatch.setattr(explorer, "_require_service", lambda email="": _SearchSvc())
+    explorer.list_folder("root", search_query="a\\b'c")
+    assert "a\\\\b\\'c" in captured_q[0]
+
 
 def test_upload_job_top_level_ids_persistence_and_partial_tasks(tmp_path: Path):
     from core.drive_auth import DriveAuthManager

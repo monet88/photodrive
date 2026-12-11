@@ -540,13 +540,26 @@ class TestEditorHandoffManager:
         assert res["ok"] is True
         assert max_seen <= 3
 
-        # Cancel mid-flight cleans up .part files
+        # Cancel mid-flight cleans up .part files and never commits destination
         started = threading.Event()
+        allow_finish = threading.Event()
+
+        class _StreamingCancelResp:
+            status_code = 200
+            headers = {}
+
+            def iter_content(self, chunk_size=65536):
+                yield b"A" * 65536
+                started.set()
+                allow_finish.wait(timeout=3.0)
+                yield b"B" * 65536
+
+            def close(self):
+                pass
 
         class CancelSession:
             def get(self, url, headers=None, params=None, stream=False, timeout=None):
-                started.set()
-                return _FakeResponse(status_code=200, content=b"A" * (65536 * 4))
+                return _StreamingCancelResp()
 
             def close(self):
                 pass
@@ -567,10 +580,53 @@ class TestEditorHandoffManager:
 
         t = threading.Thread(target=_worker)
         t.start()
-        started.wait(timeout=2)
+        assert started.wait(timeout=2)
         mgr_cancel.cancel("h-cancel")
+        allow_finish.set()
         t.join(timeout=5)
+        assert result_box["res"]["cancelled"] is True
         assert list(edit_cache.rglob("*.part.*")) == []
+        assert list(edit_cache.rglob("big.cr3")) == []
+
+        # Streamed MD5 mismatch must fail/retry and never promote corrupt bytes
+        class _BadMd5Session:
+            def get(self, url, headers=None, params=None, stream=False, timeout=None):
+                return _FakeResponse(status_code=200, content=b"CORRUPT_BYTES")
+
+            def close(self):
+                pass
+
+        mgr_md5 = EditorHandoffManager(
+            auth=_FakeAuth(),
+            settings={"edit_cache_dir": str(edit_cache)},
+            session_factory=_BadMd5Session,
+            runner=_FakeRunner(),
+        )
+        mgr_md5._retry_policy = __import__("core.retry", fromlist=["RetryPolicy"]).RetryPolicy(max_attempts=2, base_delay=0.0, max_delay=0.0)
+        res_md5 = mgr_md5.handoff_batch(
+            [{"id": "md5_bad", "name": "bad.jpg", "mimeType": "image/jpeg", "md5Checksum": "0" * 32}]
+        )
+        assert res_md5["ok"] is False
+        assert list(edit_cache.rglob("bad.jpg")) == []
+
+
+def test_detect_windows_editors_scans_adobe_dirs_and_registry(tmp_path: Path):
+    from core.editor_handoff import detect_windows_editors
+
+    ps_dir = tmp_path / "Program Files" / "Adobe" / "Adobe Photoshop 2026"
+    ps_dir.mkdir(parents=True)
+    ps_exe = ps_dir / "Photoshop.exe"
+    ps_exe.write_bytes(b"MZ")
+    lr_exe = tmp_path / "Lightroom.exe"
+    lr_exe.write_bytes(b"MZ")
+
+    found = detect_windows_editors(
+        program_files_dirs=[tmp_path / "Program Files"],
+        registry_reader=lambda: [str(lr_exe), str(ps_exe)],
+        system_fn=lambda: "Windows",
+    )
+    assert [e["path"] for e in found] == [str(ps_exe), str(lr_exe)]
+    assert detect_windows_editors(system_fn=lambda: "Darwin") == []
 
 
 @pytest.mark.browser

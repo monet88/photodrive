@@ -9,6 +9,25 @@ import threading
 
 
 WINDOWS_APP_USER_MODEL_ID = "PhotoDrive.Gallery"
+_AUMID_REGISTERED = False
+
+
+def _ensure_windows_aumid_registered(*, winreg_mod: Any = None, force: bool = False) -> bool:
+    """Register HKCU AppUserModelId so portable Windows builds can display WinRT toasts."""
+    global _AUMID_REGISTERED
+    if _AUMID_REGISTERED and not force:
+        return True
+    try:
+        reg = winreg_mod
+        if reg is None:
+            import winreg as reg  # type: ignore[no-redef]
+        key_path = rf"Software\Classes\AppUserModelId\{WINDOWS_APP_USER_MODEL_ID}"
+        with reg.CreateKey(reg.HKEY_CURRENT_USER, key_path) as key:
+            reg.SetValueEx(key, "DisplayName", 0, reg.REG_SZ, "PhotoDrive Gallery")
+        _AUMID_REGISTERED = True
+        return True
+    except Exception:
+        return False
 
 
 def _escape_applescript_string(text: str) -> str:
@@ -59,6 +78,7 @@ def notify_desktop(title: str, message: str) -> None:
                     timeout=5,
                 )
             elif system == "Windows":
+                _ensure_windows_aumid_registered()
                 ps_script = build_windows_toast_script(title, message)
                 subprocess.run(
                     ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],

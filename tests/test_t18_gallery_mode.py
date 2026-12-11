@@ -336,15 +336,33 @@ def test_special_views_and_cached_search_trash_hygiene():
         assert h.evaluate("() => Boolean(document.getElementById('ctxShare'))") is True
         assert h.evaluate("() => Boolean(document.getElementById('ctxRestore'))") is False
 
-        # __drives__ view also hides/disables Gallery and share actions
-        h.evaluate("() => window.selectTreeFolder('__drives__', 'Bộ nhớ dùng chung')")
-        drives_ui = h.evaluate(
+    # __drives__ view also hides/disables Gallery and share actions (use a dedicated __drives__ response)
+    drives_state = default_initial_state()
+    drives_state["settings"].update({"gallery_mode": True, "exp_last_stack": [{"id": "__drives__", "name": "Bộ nhớ dùng chung"}]})
+    with PhotoDriveBrowserHarness(
+        initial_state=drives_state,
+        api_responses={
+            "explorer_list": {
+                "ok": True,
+                "data": {
+                    "folder_id": "__drives__",
+                    "folder_name": "Bộ nhớ dùng chung",
+                    "parents": [],
+                    "is_trash": False,
+                    "items": [{"id": "sd1", "name": "Team Drive", "is_folder": True, "mimeType": "application/vnd.google-apps.folder"}],
+                },
+            }
+        },
+    ) as h_drives:
+        h_drives.page.wait_for_selector("#explorerList .exp-item[data-id='sd1']")
+        drives_ui = h_drives.evaluate(
             """() => ({
+              galleryActive: document.body.classList.contains('pd-gallery-active'),
               toggleHidden: document.getElementById('pdGalleryToggleBtn').classList.contains('hidden'),
               shareHidden: document.getElementById('expShareCurrentBtn').classList.contains('hidden'),
             })"""
         )
-        assert drives_ui == {"toggleHidden": True, "shareHidden": True}
+        assert drives_ui == {"galleryActive": False, "toggleHidden": True, "shareHidden": True}
 
 
 @pytest.mark.browser
@@ -374,7 +392,7 @@ def test_account_switch_updates_proxy_thumbnail_account_key():
             }
         },
     ) as h:
-        h.page.wait_for_selector("#explorerList .exp-item[data-id='p1'] img")
+        h.page.wait_for_selector("#explorerList .exp-item[data-id='p1'] img", state="attached")
         src_before = h.evaluate("() => document.querySelector('#explorerList .exp-item img').getAttribute('src')")
         assert "photodrive%40example.com" in src_before
 

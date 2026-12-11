@@ -488,13 +488,15 @@ class DriveAuthManager:
 
     def get_service(self, api_key: str = ""):
         """Return a thread-local Google Drive API v3 service instance for active account (or API key)."""
-        if self.is_connected():
+        creds = self._ensure_valid_creds("")
+        if creds is not None:
+            active_email = self.get_active_email()
             svc = getattr(self._thread_local, "oauth_service", None)
             svc_email = getattr(self._thread_local, "oauth_email", None)
-            if svc is None or svc_email != self._active_email:
-                svc = build("drive", "v3", credentials=self._creds, cache_discovery=False)
+            if svc is None or svc_email != active_email:
+                svc = build("drive", "v3", credentials=creds, cache_discovery=False)
                 self._thread_local.oauth_service = svc
-                self._thread_local.oauth_email = self._active_email
+                self._thread_local.oauth_email = active_email
             return svc
         if api_key:
             svc = getattr(self._thread_local, "apikey_service", None)

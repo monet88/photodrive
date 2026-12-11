@@ -198,6 +198,12 @@ def load_settings() -> dict[str, Any]:
                 defaults["upload_conflict_ask_init"] = True
         except Exception:
             pass
+    try:
+        defaults["pixel_cache_max_mb"] = max(100, min(200, int(defaults.get("pixel_cache_max_mb", 150) or 150)))
+    except (TypeError, ValueError):
+        defaults["pixel_cache_max_mb"] = 150
+    if not defaults.get("download_dir"):
+        defaults["download_dir"] = str(get_default_download_dir())
     if not isinstance(defaults.get("recent_dirs"), list) or not defaults["recent_dirs"]:
         defaults["recent_dirs"] = [defaults["download_dir"]]
     return defaults

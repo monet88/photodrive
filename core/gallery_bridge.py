@@ -7,12 +7,14 @@ import platform
 import re
 import shutil
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
 import webview
 
 from core.config import save_settings
+from core.editor_handoff import detect_windows_editors
 
 _DIALOG_ATTRS: dict[str, tuple[str, str]] = {
     "open": ("OPEN", "OPEN_DIALOG"),
@@ -190,8 +192,10 @@ class GalleryBridgeMixin:
             return {"ok": False, "cancelled": True}
         settings = getattr(self, "_settings", None)
         if isinstance(settings, dict):
-            settings["drivelink_exe_path"] = picked
-            save_settings(settings)
+            lock = getattr(self, "_save_lock", None) or nullcontext()
+            with lock:
+                settings["drivelink_exe_path"] = picked
+                save_settings(dict(settings))
         return {"ok": True, "path": picked}
 
     def gallery_open_drivelink(self) -> dict[str, Any]:
@@ -251,6 +255,10 @@ class GalleryBridgeMixin:
             account_email=account_email,
         )
 
+    def gallery_detect_editors(self) -> dict[str, Any]:
+        """Auto-detect installed Adobe Photoshop / Lightroom executables on Windows."""
+        return {"ok": True, "editors": detect_windows_editors()}
+
     def gallery_choose_editor(self) -> dict[str, Any]:
         """Pick a local photo editor executable/app and persist local_editor_path."""
         system = platform.system()
@@ -265,9 +273,11 @@ class GalleryBridgeMixin:
             return {"ok": False, "cancelled": True}
         settings = getattr(self, "_settings", None)
         if isinstance(settings, dict):
-            settings["local_editor_path"] = picked
-            settings["local_editor_mode"] = "path"
-            save_settings(settings)
+            lock = getattr(self, "_save_lock", None) or nullcontext()
+            with lock:
+                settings["local_editor_path"] = picked
+                settings["local_editor_mode"] = "path"
+                save_settings(dict(settings))
         return {"ok": True, "path": picked, "mode": "path"}
 
     def gallery_choose_edit_cache_dir(self) -> dict[str, Any]:
@@ -277,8 +287,10 @@ class GalleryBridgeMixin:
             return {"ok": False, "cancelled": True}
         settings = getattr(self, "_settings", None)
         if isinstance(settings, dict):
-            settings["edit_cache_dir"] = picked
-            save_settings(settings)
+            lock = getattr(self, "_save_lock", None) or nullcontext()
+            with lock:
+                settings["edit_cache_dir"] = picked
+                save_settings(dict(settings))
         return {"ok": True, **self._editor_handoff.stats()}
 
     def gallery_open_edit_cache_dir(self) -> dict[str, Any]:

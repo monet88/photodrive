@@ -346,6 +346,7 @@ def test_child_modal_capture_guards_above_lightbox() -> None:
             page.keyboard.press("Space")
             assert page.evaluate("() => document.getElementById('lbSlideshowBtn')?.getAttribute('aria-pressed')") == "false"
             page.keyboard.press("Escape")
+            page.wait_for_selector("#pdEditConflictModal.hidden", state="attached")
             # Lightbox must STILL be open (not closed by Escape while child modal was open)
             assert page.locator("#lightboxModal:not(.hidden)").is_visible()
             assert h.page_errors == []

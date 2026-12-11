@@ -161,8 +161,8 @@
       if (active) {
         if (_savedUploadHeight === null) {
           _savedUploadHeight = uploadCard.style.height || "";
+          uploadCard.style.height = "110px";
         }
-        uploadCard.style.height = "110px";
       } else if (_savedUploadHeight !== null) {
         uploadCard.style.height = _savedUploadHeight;
         _savedUploadHeight = null;
@@ -235,6 +235,7 @@
           applyGalleryStateToDom();
           persistGalleryState({ gallery_media_filter: _galleryMediaFilter });
           _ctx?.renderExplorerItems?.();
+          _ctx?.pruneSelectionToVisible?.();
         });
       });
 
@@ -267,6 +268,20 @@
       listEl._pdResizeObserved = true;
       const ro = new ResizeObserver(() => {
         if (isGalleryVirtualized() && _vState.items.length > 0) {
+          const g = computeVirtualGridGeometry(listEl);
+          const totalRows = Math.ceil(_vState.items.length / g.cols);
+          const viewH = listEl.clientHeight || 400;
+          const scrollTop = Math.max(0, listEl.scrollTop || 0);
+          const startRow = Math.max(0, Math.floor(Math.max(0, scrollTop - g.padTop) / g.rowStride) - VGRID_OVERSCAN_ROWS);
+          const endRow = Math.min(totalRows - 1, Math.floor(Math.max(0, scrollTop + viewH - g.padTop) / g.rowStride) + VGRID_OVERSCAN_ROWS);
+          if (
+            g.cols === _vState.cols &&
+            g.rowHeight === _vState.rowHeight &&
+            startRow === _vState.startRow &&
+            endRow === _vState.endRow
+          ) {
+            return;
+          }
           refreshVirtualGalleryInPlace();
         }
       });
@@ -306,7 +321,7 @@
       : "";
 
     let thumbInner = "";
-    if (kind === "raw" && !it.thumbnailLink) {
+    if (kind === "raw" && !it.thumbnailLink && !it.from_cache) {
       const sizeText = _ctx?.formatBytes ? _ctx.formatBytes(it.size || 0) : `${it.size || 0} B`;
       const dateText = it.modifiedTime || "";
       thumbInner = `
@@ -354,12 +369,14 @@
     if (!rootEl) return;
     const imgs = rootEl.querySelectorAll("img");
     for (let i = 0; i < imgs.length; i++) {
-      imgs[i].src = "";
+      imgs[i].onload = null;
+      imgs[i].onerror = null;
+      imgs[i].removeAttribute("onerror");
       imgs[i].removeAttribute("src");
     }
   }
 
-  function computeVirtualGridGeometry(listEl) {
+  function computeVirtualGridGeometry(listEl, items = null) {
     const target = listEl || document.getElementById("explorerList");
     const cs = target ? getComputedStyle(target) : null;
     const padLeft = cs ? parseFloat(cs.paddingLeft) || 10 : 10;
@@ -370,7 +387,9 @@
     const innerW = Math.max(_galleryThumbSize, clientW - padLeft - padRight);
     const cols = Math.max(1, Math.floor((innerW + VGRID_GAP) / (_galleryThumbSize + VGRID_GAP)));
     const colWidth = (innerW - VGRID_GAP * (cols - 1)) / cols;
-    const rowHeight = Math.round(_galleryThumbSize * 0.72) + 58;
+    const srcItems = Array.isArray(items) ? items : (_vState.items || []);
+    const hasPaths = srcItems.some((x) => x && x.folder_path);
+    const rowHeight = Math.round(_galleryThumbSize * 0.72) + (hasPaths ? 84 : 68);
     const rowStride = rowHeight + VGRID_GAP;
     return { cols, colWidth, rowHeight, rowStride, gap: VGRID_GAP, padLeft, padTop, padBottom };
   }
@@ -439,7 +458,7 @@
       return false;
     }
 
-    const g = computeVirtualGridGeometry(listEl);
+    const g = computeVirtualGridGeometry(listEl, items);
     const totalRows = Math.ceil(items.length / g.cols);
     const totalHeight = Math.max(0, totalRows * g.rowStride - g.gap);
 
@@ -711,7 +730,6 @@
   function dismissUndoToast() {
     clearUndoTimers();
     _undoState = null;
-    _undoInFlight = false;
     const el = document.getElementById("pdUndoToast");
     if (el) el.classList.add("hidden");
   }
@@ -928,6 +946,9 @@
           }
         }
       }
+      if (nextItems.some((_x) => false) || curItems.some((x) => idSet.has(x.id) && x.is_folder)) {
+        _ctx.syncTreeAfterFolderChange?.();
+      }
       _ctx.updateExplorerQuotaText?.();
     }
   }
@@ -957,6 +978,7 @@
     }
     if (!itemsToRestore.length) return false;
 
+    let handled = false;
     const dual = _ctx.getDualState?.();
     if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
       let insertedAny = false;
@@ -980,87 +1002,98 @@
         }
         if (insertedAny) _ctx.renderDualPaneInPlace?.(side);
       });
-      return insertedAny;
-    }
+      handled = insertedAny;
+    } else {
+      const activeEmail = _ctx.getLastAuthEmail?.() || "";
+      if (targetEmail && activeEmail && targetEmail !== activeEmail) return false;
+      if (_ctx.getIsExpTrashView?.()) return false;
 
-    const activeEmail = _ctx.getLastAuthEmail?.() || "";
-    if (targetEmail && activeEmail && targetEmail !== activeEmail) return false;
-    if (_ctx.getIsExpTrashView?.()) return false;
+      const stack = _ctx.getExpStack?.() || [];
+      const curFolderId = stack[stack.length - 1]?.id || "root";
+      const matching = itemsToRestore.filter((it) => {
+        const meta = undoEntry.items.find((m) => m.id === it.id);
+        return !meta?.parent_id || meta.parent_id === curFolderId;
+      });
+      if (!matching.length) return false;
 
-    const stack = _ctx.getExpStack?.() || [];
-    const curFolderId = stack[stack.length - 1]?.id || "root";
-    const matching = itemsToRestore.filter((it) => {
-      const meta = undoEntry.items.find((m) => m.id === it.id);
-      return !meta?.parent_id || meta.parent_id === curFolderId;
-    });
-    if (!matching.length) return false;
-
-    const listEl = document.getElementById("explorerList");
-    const prevTop = listEl ? listEl.scrollTop : 0;
-    const curCache = _ctx.getExpItemsCache?.() || [];
-    const existingIds = new Set(curCache.map((x) => x.id));
-    for (const it of matching) {
-      if (!existingIds.has(it.id)) {
-        curCache.push(it);
-        existingIds.add(it.id);
-      }
-    }
-    _ctx.setExpItemsCache?.(curCache);
-    const backup = _ctx.getExpFolderItemsBackup?.();
-    if (Array.isArray(backup)) {
-      const bIds = new Set(backup.map((x) => x.id));
+      const listEl = document.getElementById("explorerList");
+      const prevTop = listEl ? listEl.scrollTop : 0;
+      const curCache = _ctx.getExpItemsCache?.() || [];
+      const existingIds = new Set(curCache.map((x) => x.id));
       for (const it of matching) {
-        if (!bIds.has(it.id)) backup.push(it);
-      }
-      _ctx.setExpFolderItemsBackup?.(backup);
-    }
-
-    const sorted = _ctx.getSortedItems?.() || curCache;
-    _ctx.setExpSortedCache?.(sorted);
-
-    if (listEl) {
-      if (isGalleryVirtualized()) {
-        renderVirtualizedGallery(listEl, sorted, { preserveScroll: true });
-      } else {
-        const emptyEl = listEl.querySelector(".empty-state");
-        if (emptyEl) emptyEl.remove();
-        for (const it of matching) {
-          if (listEl.querySelector(`.exp-item[data-id="${CSS.escape(it.id)}"]`)) continue;
-          const newIdx = sorted.findIndex((x) => x.id === it.id);
-          const tmp = document.createElement("div");
-          tmp.innerHTML = (_ctx.renderExplorerItemHtml?.(it) || "").trim();
-          const newEl = tmp.firstElementChild;
-          if (newEl) {
-            const domItems = listEl.querySelectorAll(".exp-item");
-            const refNode = newIdx >= 0 ? domItems[newIdx] || null : null;
-            if (refNode) listEl.insertBefore(newEl, refNode);
-            else listEl.appendChild(newEl);
-          }
+        if (!existingIds.has(it.id)) {
+          curCache.push(it);
+          existingIds.add(it.id);
         }
-        _ctx.setExpRenderedCount?.(listEl.querySelectorAll(".exp-item").length);
-        listEl.scrollTop = prevTop;
       }
-    }
-    _ctx.updateExplorerQuotaText?.();
+      _ctx.setExpItemsCache?.(curCache);
+      const backup = _ctx.getExpFolderItemsBackup?.();
+      if (Array.isArray(backup)) {
+        const bIds = new Set(backup.map((x) => x.id));
+        for (const it of matching) {
+          if (!bIds.has(it.id)) backup.push(it);
+        }
+        _ctx.setExpFolderItemsBackup?.(backup);
+      }
 
-    // Update open Lightbox if applicable
+      const sorted = _ctx.getSortedItems?.() || curCache;
+      _ctx.setExpSortedCache?.(sorted);
+
+      if (listEl) {
+        if (isGalleryVirtualized()) {
+          renderVirtualizedGallery(listEl, sorted, { preserveScroll: true });
+        } else {
+          const emptyEl = listEl.querySelector(".empty-state");
+          if (emptyEl) emptyEl.remove();
+          for (const it of matching) {
+            if (listEl.querySelector(`.exp-item[data-id="${CSS.escape(it.id)}"]`)) continue;
+            const newIdx = sorted.findIndex((x) => x.id === it.id);
+            const domItems = listEl.querySelectorAll(".exp-item");
+            if (newIdx >= domItems.length && domItems.length < sorted.length) {
+              continue;
+            }
+            const tmp = document.createElement("div");
+            tmp.innerHTML = (_ctx.renderExplorerItemHtml?.(it) || "").trim();
+            const newEl = tmp.firstElementChild;
+            if (newEl) {
+              const refNode = newIdx >= 0 ? domItems[newIdx] || null : null;
+              if (refNode) listEl.insertBefore(newEl, refNode);
+              else listEl.appendChild(newEl);
+            }
+          }
+          _ctx.setExpRenderedCount?.(listEl.querySelectorAll(".exp-item").length);
+          listEl.scrollTop = prevTop;
+        }
+      }
+      if (matching.some((it) => it.is_folder)) {
+        _ctx.syncTreeAfterFolderChange?.();
+      }
+      _ctx.updateExplorerQuotaText?.();
+      handled = true;
+    }
+
+    // Update open Lightbox if applicable (both single-pane and dual-pane)
     const lb = _ctx.getLightboxState?.();
     if (lb && lb.open && (!lb.accountEmail || !targetEmail || lb.accountEmail === targetEmail)) {
       const lbExisting = new Set(lb.items.map((x) => x.id));
       const nextLb = [...lb.items];
-      for (const it of matching) {
-        if (!it.is_folder && it.thumbnailLink && !lbExisting.has(it.id)) {
+      for (const it of itemsToRestore) {
+        if (!it.is_folder && isLightboxInspectable(it) && !lbExisting.has(it.id)) {
           nextLb.push(it);
         }
       }
       _ctx.setLightboxItems?.(nextLb, lb.index);
       _ctx.renderStudioLightboxCurrent?.();
     }
-    return true;
+    return handled;
   }
 
   async function triggerUndoTrash() {
     if (!_undoState || _undoInFlight) return;
+    if (Date.now() > _undoState.expiresAt) {
+      dismissUndoToast();
+      return;
+    }
     const entry = _undoState;
     _undoInFlight = true;
     dismissUndoToast();
@@ -1168,13 +1201,8 @@
     return it.thumbnailLink || "";
   }
 
-  const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|tiff?|heic|heif|cr2|cr3|arw|nef|dng|raf|orf|rw2|psd)$/i;
-
   function isImageLikeItem(it) {
-    if (!it || it.is_folder) return false;
-    const mime = String(it.mimeType || "").toLowerCase();
-    if (mime.startsWith("image/")) return true;
-    return IMAGE_EXT_RE.test(String(it.name || ""));
+    return Boolean(it && !it.is_folder && isLightboxInspectable(it));
   }
 
   function renderThumbHtml(it, isSmall = false, accountEmail = "") {
@@ -1202,7 +1230,7 @@
   }
 
   async function onThumbError(imgEl) {
-    if (!imgEl || imgEl.dataset.pdHandlingError === "1") return;
+    if (!imgEl || !imgEl.isConnected || imgEl.dataset.pdHandlingError === "1") return;
     imgEl.dataset.pdHandlingError = "1";
     imgEl.style.display = "none";
 
@@ -1223,8 +1251,9 @@
         status = "transient_error";
       }
     }
+    if (!imgEl.isConnected) return;
 
-    if (status === "transient_error") {
+    if (status === "transient_error" || status === "unknown") {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "pd-thumb-retry-btn";
@@ -1238,7 +1267,7 @@
         imgEl.style.display = "";
         imgEl.src = _appendCacheBust(imgEl.getAttribute("src") || imgEl.src);
       });
-      host.appendChild(btn);
+      imgEl.insertAdjacentElement("afterend", btn);
       return;
     }
 
@@ -1249,7 +1278,7 @@
     } else {
       placeholder.innerHTML = FILE_SVG;
     }
-    host.appendChild(placeholder);
+    imgEl.insertAdjacentElement("afterend", placeholder);
   }
 
   function formatCacheStats(stats) {
@@ -1590,6 +1619,7 @@
         <input type="text" id="pdEditorPathInput" class="text-input" placeholder="Đường dẫn Photoshop / Lightroom (.exe hoặc .app)..." value="${escapeHtml(edPath)}" />
       </div>
       <div class="cred-hint">Gợi ý: Hỗ trợ Photoshop, Lightroom Classic (dùng Hiện trong Explorer/Finder nếu cần import Catalog).</div>
+      <div class="pd-editor-settings-row hidden" id="pdDetectedEditorsRow" style="flex-wrap:wrap;gap:6px;"></div>
       <div class="pd-editor-settings-row" style="margin-top:10px;">
         <span class="cred-hint" id="pdEditCachePathText" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Edit Cache mặc định</span>
         <button type="button" class="btn-secondary btn-sm" id="pdChooseEditCacheBtn">Đổi thư mục</button>
@@ -1614,6 +1644,30 @@
           pathInput.value = val.slice("bundle:".length);
         }
       });
+    }
+
+    if (!isMac && window.pywebview?.api?.gallery_detect_editors) {
+      window.pywebview.api.gallery_detect_editors().then((res) => {
+        const row = document.getElementById("pdDetectedEditorsRow");
+        const list = Array.isArray(res?.editors) ? res.editors : [];
+        if (!row || !list.length) return;
+        row.classList.remove("hidden");
+        row.innerHTML = list
+          .map(
+            (ed, i) =>
+              `<button type="button" class="btn-mini pd-detected-editor-btn" data-idx="${i}" title="${escapeHtml(ed.path)}">⚡ ${escapeHtml(ed.label)}</button>`
+          )
+          .join("");
+        row.querySelectorAll(".pd-detected-editor-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const ed = list[Number(btn.dataset.idx)];
+            if (!ed) return;
+            if (modeSelect) modeSelect.value = "path";
+            if (pathInput) pathInput.value = ed.path;
+            syncSettings({ local_editor_mode: "path", local_editor_path: ed.path });
+          });
+        });
+      }).catch(() => {});
     }
 
     document.getElementById("pdChooseEditorBtn")?.addEventListener("click", async () => {
@@ -1748,9 +1802,12 @@
     } else if (type === "explorer_op" && payload && payload.op === "trash") {
       if (payload.busy) {
         showProgressToast(payload.message || "Đang xoá...");
-      } else if (!_undoState) {
-        const el = document.getElementById("pdUndoToast");
-        if (el) el.classList.add("hidden");
+      } else if (_undoState && Date.now() < _undoState.expiresAt) {
+        clearUndoTimers();
+        renderUndoCountdown();
+        _undoTimerId = setInterval(renderUndoCountdown, 1000);
+      } else {
+        dismissUndoToast();
       }
     } else if (type === "explorer_trashed" && payload) {
       const items = Array.isArray(payload.items) ? payload.items : [];
@@ -1844,8 +1901,8 @@
   }
 
   function findNextSlideshowIndex(items, fromIdx) {
-    if (!Array.isArray(items) || !items.length) return -1;
-    for (let off = 1; off <= items.length; off++) {
+    if (!Array.isArray(items) || items.length <= 1) return -1;
+    for (let off = 1; off < items.length; off++) {
       const idx = (fromIdx + off) % items.length;
       if (isPreviewableLightboxItem(items[idx])) return idx;
     }

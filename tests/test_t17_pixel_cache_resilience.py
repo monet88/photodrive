@@ -219,7 +219,11 @@ def test_drive_auth_transient_retention_invalid_grant_and_nonblocking_refresh(
     t.start()
     assert started.wait(timeout=1.0)
     # Must not deadlock on self._lock while refresh is in-flight
+    t0 = time.monotonic()
     assert mgr.get_active_email() == "user@example.com"
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert t.is_alive()
     release.set()
     t.join(timeout=2.0)
     assert res_box.get("tok") == "tok-unblocked"
@@ -673,3 +677,62 @@ def test_drive_auth_remove_account_during_refresh_and_revoked_quarantine(tmp_pat
     assert not rev_tp.exists()
     assert mgr.get_access_token_for_account("rev@example.com") is None
     assert refresh_calls["n"] == 1
+
+
+def test_pacer_and_retry_edge_cases_capacity_cooldown_and_closed_stream():
+    from datetime import datetime, timezone
+    from core.pacer import AdaptivePacer, TokenBucket
+    from core.retry import ErrorClass, RetryPolicy, execute_with_retry, parse_http_error, parse_retry_after
+
+    bucket = TokenBucket(rate=2.0, capacity=2.0)
+    with pytest.raises(ValueError, match="exceeds bucket capacity"):
+        bucket.acquire(tokens=5.0)
+
+    # AdaptivePacer re-checks cooldown after bucket wait
+    pacer = AdaptivePacer(max_rate=2.0, min_rate=1.0, max_cooldown=5.0)
+    assert pacer.acquire() is True
+    assert pacer.acquire() is True  # drain bucket capacity=2
+
+    def _trigger_cooldown():
+        time.sleep(0.05)
+        pacer.record_throttle(retry_after=0.35)
+
+    t = threading.Thread(target=_trigger_cooldown, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    assert pacer.acquire() is True
+    assert (time.monotonic() - t0) >= 0.25
+    t.join(timeout=1.0)
+
+    # parse_retry_after rejects inf/nan and normalizes naive HTTP dates to UTC
+    assert parse_retry_after({"Retry-After": "inf"}) is None
+    assert parse_retry_after({"Retry-After": "nan"}) is None
+    now_ts = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+    delta = parse_retry_after({"Retry-After": "Fri, 11 Dec 2026 12:00:10"}, now=now_ts)
+    assert delta is not None and 9.5 <= delta <= 10.5
+
+    # Closed chunked response whose .content raises still classifies status_code
+    class _BrokenResp:
+        status_code = 503
+        headers = {"Retry-After": "2"}
+        @property
+        def content(self):
+            raise RuntimeError("The content for this response was already consumed")
+
+    status, reason, _msg, ra = parse_http_error(requests.HTTPError("503", response=_BrokenResp()))
+    assert status == 503
+    assert reason == ""
+    assert ra == 2.0
+
+    # execute_with_retry caps Retry-After at policy.max_retry_after
+    seen_delays: list[float] = []
+    calls = {"n": 0}
+    def _flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise requests.HTTPError("429", response=type("R", (), {"status_code": 429, "headers": {"Retry-After": "9999"}, "content": b""})())
+        return "ok"
+
+    assert execute_with_retry(_flaky, policy=RetryPolicy(max_attempts=2, base_delay=0.0, max_delay=0.0, max_retry_after=1.5), sleep_fn=seen_delays.append) == "ok"
+    assert seen_delays == [1.5]
+    assert ErrorClass.TRANSIENT.value == "transient"

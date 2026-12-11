@@ -230,3 +230,25 @@ def test_mac_release_smoke_test_gate_documented_and_linked():
 
     readme_mac = (REPO_ROOT / "README_MAC.md").read_text(encoding="utf-8")
     assert "docs/mac-release-smoke-test.md" in readme_mac
+    assert "DriveFlow-macOS-arm64" in readme_mac
+    assert "DriveFlow-macOS-x86_64" in readme_mac
+
+
+def test_notifier_windows_aumid_registry_registration():
+    import core.notifier as notifier
+
+    writes: list[tuple[str, str, str]] = []
+    class _FakeKey:
+        def __init__(self, path): self.path = path
+        def __enter__(self): return self
+        def __exit__(self, *_a): pass
+    class _FakeWinreg:
+        HKEY_CURRENT_USER = "HKCU"
+        REG_SZ = 1
+        def CreateKey(self, _hive, path):
+            return _FakeKey(path)
+        def SetValueEx(self, key, name, _res, _typ, val):
+            writes.append((key.path, name, val))
+
+    assert notifier._ensure_windows_aumid_registered(winreg_mod=_FakeWinreg(), force=True) is True
+    assert writes == [(r"Software\Classes\AppUserModelId\PhotoDrive.Gallery", "DisplayName", "PhotoDrive Gallery")]

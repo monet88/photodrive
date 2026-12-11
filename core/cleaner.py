@@ -276,7 +276,10 @@ def analyze_drive_items(
     }
 
 
-_SCAN_FILE_FIELDS = "nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, modifiedTime)"
+_SCAN_FILE_FIELDS = (
+    "nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, modifiedTime, "
+    "thumbnailVersion, imageMediaMetadata(width,height,rotation,time), resourceKey)"
+)
 
 
 def _parse_rfc3339(ts: str) -> Optional[datetime]:
@@ -416,8 +419,9 @@ class DriveCleaner:
         if not cache_file.exists():
             return
         try:
-            with gzip.open(cache_file, "rt", encoding="utf-8") as f:
-                data = json.load(f)
+            with _get_cache_path_lock(cache_file):
+                with gzip.open(cache_file, "rt", encoding="utf-8") as f:
+                    data = json.load(f)
             if not isinstance(data, dict):
                 return
             result = data.get("result")
@@ -778,7 +782,11 @@ class DriveCleaner:
                     "pageSize": 1000,
                     "supportsAllDrives": "true",
                     "includeItemsFromAllDrives": "true",
-                    "fields": "nextPageToken, newStartPageToken, changes(fileId, removed, file(id, name, mimeType, size, md5Checksum, parents, modifiedTime, trashed, ownedByMe))",
+                    "fields": (
+                        "nextPageToken, newStartPageToken, changes(fileId, removed, "
+                        "file(id, name, mimeType, size, md5Checksum, parents, modifiedTime, "
+                        "thumbnailVersion, imageMediaMetadata(width,height,rotation,time), resourceKey, trashed, ownedByMe))"
+                    ),
                 },
             )
             for chg in resp.get("changes") or []:
@@ -800,6 +808,7 @@ class DriveCleaner:
                         "modifiedTimeRaw": f.get("modifiedTime") or "",
                         "thumbnailVersion": f.get("thumbnailVersion") or "",
                         "imageMediaMetadata": f.get("imageMediaMetadata") or {},
+                        "resourceKey": f.get("resourceKey") or "",
                     }
                 changes_applied += 1
 
@@ -1352,9 +1361,16 @@ class DriveCleaner:
                         root_id=data.get("root_id"),
                     )
                 tmp_path = target_path.with_name(f"{target_path.name}.tmp.{uuid.uuid4().hex}")
-                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=4) as f:
-                    json.dump(data, f, ensure_ascii=False)
-                os.replace(tmp_path, target_path)
+                try:
+                    with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=4) as f:
+                        json.dump(data, f, ensure_ascii=False)
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
             except Exception:
                 pass
 

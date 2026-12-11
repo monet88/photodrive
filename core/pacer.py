@@ -72,6 +72,8 @@ class TokenBucket:
             if stop_event is not None and stop_event.is_set():
                 return False
             with self._lock:
+                if needed > self._capacity:
+                    raise ValueError(f"Requested {needed} tokens exceeds bucket capacity {self._capacity}")
                 now = time.monotonic()
                 self._refill_locked(now)
                 if self._tokens >= needed:
@@ -127,11 +129,18 @@ class AdaptivePacer:
                 return False
             with self._state_lock:
                 remaining = self._cooldown_until - time.monotonic()
-            if remaining <= 0:
-                break
-            if not _interruptible_sleep(remaining, stop_event):
+            if remaining > 0:
+                if not _interruptible_sleep(remaining, stop_event):
+                    return False
+                continue
+            if not self._bucket.acquire(tokens=tokens, stop_event=stop_event):
                 return False
-        return self._bucket.acquire(tokens=tokens, stop_event=stop_event)
+            with self._state_lock:
+                post_remaining = self._cooldown_until - time.monotonic()
+            if post_remaining <= 0:
+                return True
+            if not _interruptible_sleep(post_remaining, stop_event):
+                return False
 
     def record_success(self) -> float:
         """Record a clean upstream request; recover rate after ``recover_after`` successes."""

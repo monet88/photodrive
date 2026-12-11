@@ -252,10 +252,16 @@ window.onBackendEvent = function (type, payload) {
     if (newEmail !== lastAuthEmail) {
       const prevEmail = lastAuthEmail;
       lastAuthEmail = newEmail;
+      expLoadSeq++;
       expTreeLoaded = false;
       treeChildrenMap = {};
       treeExpanded = new Set(["root"]);
       expStack = [{ id: "root", name: "My Drive" }];
+      expItemsCache = [];
+      expItemsById.clear();
+      expSortedCache = [];
+      expFolderItemsBackup = null;
+      expPendingThumbIds.clear();
       expSelectedIds.clear();
       cleanerResult = null;
       cleanerSelectedIds.clear();
@@ -1270,6 +1276,27 @@ async function init() {
       expRenderedCount = Number(n) || 0;
     },
     syncExplorerSelectionClasses: () => syncExplorerSelectionClasses(),
+    pruneSelectionToVisible: () => {
+      const visible = new Set(expSortedCache.map((x) => x.id));
+      let changed = false;
+      for (const id of Array.from(expSelectedIds)) {
+        if (!visible.has(id)) {
+          expSelectedIds.delete(id);
+          changed = true;
+        }
+      }
+      if (expSelectionAnchorId && !visible.has(expSelectionAnchorId)) expSelectionAnchorId = null;
+      if (expSelectionFocusId && !visible.has(expSelectionFocusId)) expSelectionFocusId = null;
+      if (changed) updateExplorerQuotaText();
+    },
+    syncTreeAfterFolderChange: () => {
+      const cur = expStack[expStack.length - 1];
+      if (!cur || !cur.id || isExpTrashView || cur.id === "__drives__" || cur.id === "__shared__") return;
+      treeChildrenMap[cur.id] = sortTreeChildren(
+        expItemsCache.filter((x) => x.is_folder).map((x) => ({ id: x.id, name: x.name }))
+      );
+      renderTree();
+    },
     getDualState: () => dualState,
     renderDualPaneInPlace: (side) => {
       const listEl = $(DUAL_DOM[side]?.list);
@@ -1579,7 +1606,7 @@ function renderTreeNode(id, name, icon = "📁", expandable = true) {
     : "";
   return `
     <div>
-      <div class="tree-node-row ${curId === id ? "active" : ""}" onclick="selectTreeFolder('${id}', '${escapeHtml(name).replace(/'/g, "\\'")}')">
+      <div class="tree-node-row ${curId === id ? "active" : ""}" data-tree-id="${escapeHtml(id)}" data-tree-name="${escapeHtml(name)}">
         ${caretHtml}
         <span>${icon}</span>
         <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(name)}</span>
@@ -1590,13 +1617,22 @@ function renderTreeNode(id, name, icon = "📁", expandable = true) {
 }
 
 function renderTree() {
-  $("explorerTree").innerHTML =
+  const treeEl = $("explorerTree");
+  treeEl.innerHTML =
     renderTreeNode("root", treeRootName, "📁", true) +
     `<div class="tree-section-sep"></div>` +
     renderTreeNode("__shared__", "Được chia sẻ với tôi", "👥", true) +
     renderTreeNode("__drives__", "Bộ nhớ dùng chung", "🏢", true) +
     `<div class="tree-section-sep"></div>` +
     renderTreeNode("__trash__", "Thùng rác", "🗑", false);
+  if (!treeEl._pdDelegatedClick) {
+    treeEl._pdDelegatedClick = true;
+    treeEl.addEventListener("click", (e) => {
+      if (e.target.closest(".tree-caret")) return;
+      const row = e.target.closest(".tree-node-row[data-tree-id]");
+      if (row) window.selectTreeFolder(row.dataset.treeId, row.dataset.treeName || "");
+    });
+  }
 }
 
 window.toggleTreeFolder = async (id) => {
@@ -2057,7 +2093,13 @@ function handleExplorerItemAdded(payload) {
   }
 
   // If newly uploaded image didn't have Drive thumbnail generated at exact PUT 200ms, poll targeted files.get for its ID
-  if (!item.is_folder && !item.thumbnailLink && /\.(jpe?g|png|webp|gif|bmp|heic|nef|cr2|cr3|arw|dng|raw|raf|orf|rw2|mp4|mov)$/i.test(item.name || "")) {
+  const mediaKind = window.PhotoDriveHooks?.classifyMedia?.(item);
+  if (
+    !item.is_folder &&
+    !item.thumbnailLink &&
+    (["photos", "raw", "video"].includes(mediaKind) ||
+      /\.(jpe?g|png|webp|gif|bmp|tiff?|heic|heif|avif|cr2|cr3|arw|nef|nrw|dng|psd|psb|raf|orf|rw2|pef|srw|3fr|iiq|mp4|mov|mkv|avi|webm|m4v|mts|m2ts|mxf)$/i.test(item.name || ""))
+  ) {
     expPendingThumbIds.add(item.id);
     expThumbSyncAttempts = 0;
     scheduleExplorerThumbnailSync(parentId);
@@ -2106,7 +2148,7 @@ function handleExplorerItemsBatch(batch) {
     singleTouched = true;
   });
   if (singleTouched) {
-    renderExplorerItems();
+    renderExplorerItems({ preserveScroll: true });
     updateExplorerQuotaText();
   }
 }
@@ -2987,6 +3029,16 @@ let lbAccountEmail = "";
 let lbRenderSeq = 0;
 let lbImageLoaded = false;
 let lbDragActive = false;
+let lbHiImg = null;
+let lbActionInFlight = false;
+
+function abortLightboxHiImg() {
+  if (!lbHiImg) return;
+  lbHiImg.onload = null;
+  lbHiImg.onerror = null;
+  lbHiImg.removeAttribute("src");
+  lbHiImg = null;
+}
 
 function getLightboxPreviewUrl(item, size = 2048) {
   if (!item) return "";
@@ -3033,6 +3085,7 @@ function renderStudioLightboxCurrent() {
   if ($("lightboxMeta")) $("lightboxMeta").textContent = parts.join(" · ");
 
   const handleNoThumb = async () => {
+    if (lbImageLoaded) return;
     let status = "no_thumb";
     if (cur.id && window.pywebview?.api?.gallery_thumb_status) {
       try {
@@ -3042,7 +3095,7 @@ function renderStudioLightboxCurrent() {
         status = "transient_error";
       }
     }
-    if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+    if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden") || lbImageLoaded || status === "ok") return;
     if (status === "no_thumb") {
       lbImageLoaded = true;
       window.PhotoDriveHooks?.handleLightboxNoThumb?.(cur);
@@ -3053,6 +3106,7 @@ function renderStudioLightboxCurrent() {
     window.PhotoDriveHooks?.scheduleLightboxSlideshowStep?.();
   };
 
+  abortLightboxHiImg();
   const img = $("lightboxImg");
   if (img) {
     const previewable = window.PhotoDriveHooks?.isPreviewableLightboxItem
@@ -3068,13 +3122,11 @@ function renderStudioLightboxCurrent() {
       const s2048Url = getLightboxPreviewUrl(cur, 2048);
       img.style.display = "";
       img.classList.add("pd-lb-blurup");
-      img.onerror = () => {
-        if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
-        handleNoThumb();
-      };
+      img.onerror = null;
       img.src = s400Url;
 
       const hi = new Image();
+      lbHiImg = hi;
       hi.referrerPolicy = "no-referrer";
       hi.onload = () => {
         if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
@@ -3116,6 +3168,7 @@ function openStudioLightbox(item, customList = null, accountEmail = "") {
 
 function closeStudioLightbox() {
   lbRenderSeq++;
+  abortLightboxHiImg();
   window.PhotoDriveHooks?.abortLightboxPrefetch?.();
   window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
   window.PhotoDriveHooks?.hideLightboxRawPlaceholder?.();
@@ -3151,6 +3204,7 @@ $("lbSlideshowSec")?.addEventListener("change", (e) => {
   if (currentSettings) currentSettings.lb_slideshow_sec = savedSec;
   window.PhotoDriveGallery?.syncSettings?.({ lb_slideshow_sec: savedSec });
   window.pywebview?.api?.save_ui_state?.({ lb_slideshow_sec: savedSec })?.catch?.(() => {});
+  e.target.blur();
 });
 $("lbEditorBtn")?.addEventListener("click", () => {
   const cur = lbItems[lbIndex];
@@ -3193,52 +3247,72 @@ $("lbShareBtn")?.addEventListener("click", async () => {
   }
 });
 $("lbRenameBtn")?.addEventListener("click", async () => {
+  if (lbActionInFlight) return;
   const cur = lbItems[lbIndex];
   if (!cur) return;
-  window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
-  const next = await openExpNameModal({
-    title: "Đổi tên",
-    label: "Nhập tên mới:",
-    initialValue: cur.name,
-    selectStem: !cur.is_folder,
-    confirmLabel: "Lưu tên mới",
-  });
-  if (!next || next === cur.name) return;
-  const res = lbAccountEmail
-    ? await window.pywebview.api.explorer_rename(cur.id, next, lbAccountEmail)
-    : await window.pywebview.api.explorer_rename(cur.id, next);
-  if (res && res.ok) {
-    lbItems[lbIndex] = { ...cur, name: next };
-    $("lightboxTitle").textContent = next;
-    if (typeof expPendingRenames !== "undefined") {
-      expPendingRenames.set(cur.id, { name: next, ts: Date.now() });
+  lbActionInFlight = true;
+  try {
+    window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
+    const next = await openExpNameModal({
+      title: "Đổi tên",
+      label: "Nhập tên mới:",
+      initialValue: cur.name,
+      selectStem: !cur.is_folder,
+      confirmLabel: "Lưu tên mới",
+    });
+    if (!next || next === cur.name) return;
+    const res = lbAccountEmail
+      ? await window.pywebview.api.explorer_rename(cur.id, next, lbAccountEmail)
+      : await window.pywebview.api.explorer_rename(cur.id, next);
+    if (res && res.ok) {
+      const idx = lbItems.findIndex((x) => x.id === cur.id);
+      if (idx >= 0) lbItems[idx] = { ...lbItems[idx], name: next };
+      if (typeof expPendingRenames !== "undefined") {
+        expPendingRenames.set(cur.id, { name: next, ts: Date.now() });
+      }
+      window.PhotoDriveHooks?.renameExplorerItemInPlace?.(cur.id, next, lbAccountEmail || lastAuthEmail);
+      if (!$("lightboxModal")?.classList.contains("hidden") && lbItems[lbIndex]?.id === cur.id) {
+        $("lightboxTitle").textContent = next;
+        const rawName = $("lbRawPlaceholder")?.querySelector(".pd-lb-raw-name");
+        if (rawName) rawName.textContent = next;
+      }
+    } else {
+      alert(res?.error || "Không thể đổi tên.");
     }
-    window.PhotoDriveHooks?.renameExplorerItemInPlace?.(cur.id, next, lbAccountEmail || lastAuthEmail);
-    const rawName = $("lbRawPlaceholder")?.querySelector(".pd-lb-raw-name");
-    if (rawName) rawName.textContent = next;
-  } else {
-    alert(res?.error || "Không thể đổi tên.");
+  } finally {
+    lbActionInFlight = false;
   }
 });
 $("lbTrashBtn")?.addEventListener("click", async () => {
+  if (lbActionInFlight) return;
   const cur = lbItems[lbIndex];
   if (!cur) return;
-  window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
-  if (!confirm(`Chuyển '${cur.name}' vào thùng rác Drive?`)) return;
-  const res = lbAccountEmail
-    ? await window.pywebview.api.explorer_trash(cur.id, lbAccountEmail)
-    : await window.pywebview.api.explorer_trash(cur.id);
-  if (!res || !res.ok) {
-    alert(res?.error || "Không thể xoá.");
-    return;
-  }
-  window.PhotoDriveHooks?.removeExplorerItemsInPlace?.([cur.id], lbAccountEmail || lastAuthEmail);
-  lbItems.splice(lbIndex, 1);
-  if (!lbItems.length) {
-    closeStudioLightbox();
-  } else {
-    if (lbIndex >= lbItems.length) lbIndex = lbItems.length - 1;
-    renderStudioLightboxCurrent();
+  lbActionInFlight = true;
+  try {
+    window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
+    if (!confirm(`Chuyển '${cur.name}' vào thùng rác Drive?`)) return;
+    const res = lbAccountEmail
+      ? await window.pywebview.api.explorer_trash(cur.id, lbAccountEmail)
+      : await window.pywebview.api.explorer_trash(cur.id);
+    if (!res || !res.ok) {
+      alert(res?.error || "Không thể xoá.");
+      return;
+    }
+    window.PhotoDriveHooks?.removeExplorerItemsInPlace?.([cur.id], lbAccountEmail || lastAuthEmail);
+    const idx = lbItems.findIndex((x) => x.id === cur.id);
+    if (idx >= 0) {
+      lbItems.splice(idx, 1);
+      if (idx < lbIndex) lbIndex = Math.max(0, lbIndex - 1);
+    }
+    if ($("lightboxModal")?.classList.contains("hidden")) return;
+    if (!lbItems.length) {
+      closeStudioLightbox();
+    } else {
+      if (lbIndex >= lbItems.length) lbIndex = lbItems.length - 1;
+      renderStudioLightboxCurrent();
+    }
+  } finally {
+    lbActionInFlight = false;
   }
 });
 
@@ -3325,6 +3399,7 @@ function foldSearchText(str) {
 function clearExplorerSearch({ reload = false } = {}) {
   clearTimeout(expSearchTimer);
   expSearchSeq++;
+  expLoadSeq++;
   if ($("expSearchInput")) $("expSearchInput").value = "";
   $("expSearchClearBtn")?.classList.add("hidden");
   const hadBackup = Array.isArray(expFolderItemsBackup);
@@ -3362,8 +3437,14 @@ async function revealItemInFolder(it) {
   expSelectionAnchorId = it.id;
   expSelectionFocusId = it.id;
   syncExplorerSelectionClasses();
-  const row = document.querySelector(`#explorerList .exp-item[data-id="${it.id}"]`);
-  if (row) row.scrollIntoView({ block: "center" });
+  if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    const idx = expSortedCache.findIndex((x) => x.id === it.id);
+    if (idx >= 0) window.PhotoDriveHooks.scrollVirtualGalleryToIndex?.(idx);
+    syncExplorerSelectionClasses();
+  } else {
+    const row = document.querySelector(`#explorerList .exp-item[data-id="${CSS.escape(it.id)}"]`);
+    if (row) row.scrollIntoView({ block: "center" });
+  }
 }
 
 async function runExplorerSearch(rawQuery, opts = {}) {
@@ -3412,6 +3493,7 @@ async function runExplorerSearch(rawQuery, opts = {}) {
   if (mySeq !== expSearchSeq) return;
 
   if (res && res.ok && res.data && res.data.has_cache) {
+    expLoadSeq++;
     const d = res.data;
     isExpTrashView = false;
     expSearchMode = "cache";
@@ -3438,6 +3520,7 @@ async function runExplorerSearch(rawQuery, opts = {}) {
   }
 
   // Fallback when user hasn't scanned Storage Cleaner yet: instant local filter in current folder + 1-click index scan
+  expLoadSeq++;
   expSearchMode = "local";
   const baseItems = expFolderItemsBackup || [];
   const tokens = foldSearchText(q).split(/\s+/).filter(Boolean);
@@ -3496,6 +3579,7 @@ function normalizeLoadedItems(rawItems, applyPinnedFolderId = null) {
 
 function handleExplorerListPage(payload) {
   if (!payload || Number(payload.load_seq || 0) !== expLoadSeq) return;
+  if (expSearchMode === "cache" || expSearchMode === "local") return;
   const pageIndex = Number(payload.page_index || 0);
   const fid = payload.folder_id || "root";
   const pageItems = normalizeLoadedItems(payload.items || [], pageIndex === 0 ? fid : null);
@@ -3555,12 +3639,12 @@ function handleExplorerListPage(payload) {
   if (isVirtualized) {
     renderExplorerItems(anchor ? { anchorId: anchor.anchorId, anchorOffset: anchor.anchorOffset } : { preserveScroll: true });
   } else {
-    expSortedCache = getSortedItems();
-    updateExplorerQuotaText();
-    if (expRenderedCount < EXP_BATCH_SIZE) {
+    const prevRendered = Math.max(EXP_BATCH_SIZE, expRenderedCount);
+    renderExplorerItems({ preserveScroll: true });
+    while (expRenderedCount < prevRendered && expRenderedCount < expSortedCache.length) {
       appendExplorerBatch();
-      if (listEl) listEl.scrollTop = prevTop;
     }
+    if (listEl) listEl.scrollTop = prevTop;
   }
 }
 
@@ -3627,8 +3711,9 @@ async function loadExplorer(folderId, search, opts = {}) {
       if (idx >= 0) window.PhotoDriveHooks.scrollVirtualGalleryToIndex?.(idx);
       syncExplorerSelectionClasses();
     } else {
-      const row = document.querySelector(`#explorerList .exp-item[data-id="${opts.selectId}"]`);
+      const row = document.querySelector(`#explorerList .exp-item[data-id="${CSS.escape(opts.selectId)}"]`);
       if (row) row.scrollIntoView({ block: "nearest" });
+      syncExplorerSelectionClasses();
     }
   }
 }
@@ -4519,10 +4604,17 @@ function renderCleanerResult() {
             <div class="cleaner-row-path">${escapeHtml(fld.path)} · ${fld.file_count.toLocaleString("vi-VN")} file</div>
           </div>
           <span class="cleaner-row-size">${formatBytes(fld.bytes)}</span>
-          <button class="btn-mini" onclick="window.openCleanerFolderInExplorer('${fld.id}', '${escapeHtml(fld.name).replace(/'/g, "\\'")}')">Mở Explorer</button>
+          <button class="btn-mini pd-cleaner-open-btn" data-cleaner-fid="${escapeHtml(fld.id)}" data-cleaner-fname="${escapeHtml(fld.name)}">Mở Explorer</button>
         </div>`
       )
       .join("");
+    if (!listEl._pdDelegatedCleanerClick) {
+      listEl._pdDelegatedCleanerClick = true;
+      listEl.addEventListener("click", (e) => {
+        const btn = e.target.closest(".pd-cleaner-open-btn[data-cleaner-fid]");
+        if (btn) window.openCleanerFolderInExplorer(btn.dataset.cleanerFid, btn.dataset.cleanerFname || "");
+      });
+    }
   }
 }
 

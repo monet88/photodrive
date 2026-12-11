@@ -437,20 +437,23 @@ def test_browser_explorer_shortcuts_windows_and_macos_parity_and_guards():
         page.wait_for_timeout(50)
         assert len(h.api_calls("explorer_trash_many")) == 1
 
-        # Special views (__drives__ and __trash__) ignore Mod+L and Delete without swallowing
+        # Special views (__drives__ and __trash__) ignore Mod+L and Delete even with a selected item
         for special_id, special_name in (("__drives__", "Bộ nhớ dùng chung"), ("__trash__", "Thùng rác")):
             page.evaluate("([id, name]) => selectTreeFolder(id, name)", [special_id, special_name])
             page.wait_for_timeout(50)
             res = page.evaluate(
                 """() => {
+                  const first = document.querySelector('#explorerList .exp-item');
+                  if (first) first.click();
                   const lEv = new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true });
                   document.dispatchEvent(lEv);
                   const dEv = new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true });
                   document.dispatchEvent(dEv);
-                  return { l: lEv.defaultPrevented, d: dEv.defaultPrevented };
+                  return { sel: expSelectedIds.size, l: lEv.defaultPrevented, d: dEv.defaultPrevented };
                 }"""
             )
-            assert res == {"l": False, "d": False}
+            assert res["sel"] >= 1
+            assert res["l"] is False and res["d"] is False
         assert len(h.api_calls("explorer_share")) == 2
         assert len(h.api_calls("explorer_trash_many")) == 1
 

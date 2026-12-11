@@ -12,7 +12,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 import pyperclip
 try:
@@ -96,12 +96,14 @@ class AppBridge(GalleryBridgeMixin):
         self._clipboard_copy: Callable[[str], None] = clipboard_copy or pyperclip.copy
         self._clipboard_paste: Callable[[], str] = clipboard_paste or pyperclip.paste
         self._ignored_clipboard_text: Optional[str] = None
+        self._clipboard_lock = threading.Lock()
+        self._shutdown_done = False
         self._auto_copy_share_next: bool = bool(self._settings.get("auto_copy_share_link", True))
         self._notified_update_tag = ""
         self._last_update_check_ts = 0.0
         self._update_check_lock = threading.Lock()
         self._undo_trash_stash: dict[tuple[str, str], dict[str, Any]] = {}
-        self._undo_trash_descendants: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._undo_trash_descendants: dict[tuple[str, str], list[str]] = {}
         self._undo_trash_lock = threading.Lock()
         self._account_root_ids: dict[str, str] = {}
         self._pixel_cache = PixelCacheServer(
@@ -135,7 +137,23 @@ class AppBridge(GalleryBridgeMixin):
             self._instance_sock = None
 
     def shutdown(self) -> None:
-        """Stop Pixel Cache server, flush job histories, and release single-instance socket."""
+        """Stop Pixel Cache, cancel active handoffs, flush timers/histories, and release socket."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        try:
+            self._editor_handoff.cancel()
+        except Exception:
+            pass
+        try:
+            with self._save_lock:
+                pending_timer = self._save_timer
+                self._save_timer = None
+                if pending_timer is not None:
+                    pending_timer.cancel()
+                    save_settings(dict(self._settings))
+        except Exception:
+            pass
         try:
             self._pixel_cache.shutdown()
         except Exception:
@@ -149,8 +167,14 @@ class AppBridge(GalleryBridgeMixin):
 
     def _copy_clipboard_ignored(self, text: str) -> None:
         # Store ignored text before writing so the 1.5s watcher never self-captures it.
-        self._ignored_clipboard_text = text
-        self._clipboard_copy(text)
+        with self._clipboard_lock:
+            prev = self._ignored_clipboard_text
+            self._ignored_clipboard_text = text
+            try:
+                self._clipboard_copy(text)
+            except Exception:
+                self._ignored_clipboard_text = prev
+                raise
 
     def _emit_to_ui(self, event_type: str, payload: Any) -> None:
         if event_type == "queue_idle" and payload.get("status") == "done":
@@ -224,8 +248,12 @@ class AppBridge(GalleryBridgeMixin):
             text = self._clipboard_paste() or ""
         except Exception:
             return ""
-        if for_watcher and self._ignored_clipboard_text is not None and text == self._ignored_clipboard_text:
-            return ""
+        if for_watcher:
+            with self._clipboard_lock:
+                if self._ignored_clipboard_text is not None:
+                    if text == self._ignored_clipboard_text:
+                        return ""
+                    self._ignored_clipboard_text = None
         return text
 
     def gallery_set_auto_share_opt_out(self, enabled: bool) -> dict[str, Any]:
@@ -613,8 +641,16 @@ class AppBridge(GalleryBridgeMixin):
     def add_google_account(self) -> dict[str, Any]:
         return self.connect_oauth()
 
+    def _cancel_single_pane_load(self) -> None:
+        with self._single_pane_load_lock:
+            self._single_pane_load_seq += 1
+            if self._single_pane_cancel_event is not None:
+                self._single_pane_cancel_event.set()
+        self._pixel_cache.cancel_pending()
+
     def switch_google_account(self, email: str) -> dict[str, Any]:
         try:
+            self._cancel_single_pane_load()
             self._auth.switch_account(email)
             self._cleaner.cancel_scan()
             self._cleaner.switch_account(self._auth.get_active_email())
@@ -626,8 +662,11 @@ class AppBridge(GalleryBridgeMixin):
 
     def remove_google_account(self, email: str = "") -> dict[str, Any]:
         try:
+            self._cancel_single_pane_load()
             self._cleaner.cancel_scan()
-            was_active = not email or email.strip().lower() == self._auth.get_active_email()
+            target_email = (email or self._auth.get_active_email() or "").strip().lower()
+            was_active = not email or target_email == (self._auth.get_active_email() or "").strip().lower()
+            self._clear_undo_stash_for_account(target_email)
             self._auth.remove_account(email)
             new_active = self._auth.get_active_email()
             if was_active:
@@ -703,15 +742,16 @@ class AppBridge(GalleryBridgeMixin):
                 )
                 if cancel_ev.is_set() or data.get("cancelled") or seq != self._single_pane_load_seq:
                     return {"ok": False, "cancelled": True, "load_seq": seq}
-                if not account_email or account_email == self._auth.get_active_email():
+                if not account_email or account_email.strip().lower() == (self._auth.get_active_email() or "").strip().lower():
                     self._current_exp_folder_id = data["folder_id"]
                     self._current_exp_folder_name = data["folder_name"]
                 return {"ok": True, "data": data, "load_seq": seq, "streamed": True}
 
-            self._pixel_cache.cancel_pending()
+            if not account_email:
+                self._pixel_cache.cancel_pending()
             data = self._explorer.list_folder(fid, search_query, account_email=account_email)
             self._pixel_cache.register_items(data.get("items", []), account_email=account_email)
-            if not account_email or account_email == self._auth.get_active_email():
+            if not account_email or account_email.strip().lower() == (self._auth.get_active_email() or "").strip().lower():
                 self._current_exp_folder_id = data["folder_id"]
                 self._current_exp_folder_name = data["folder_name"]
             return {"ok": True, "data": data}
@@ -761,7 +801,7 @@ class AppBridge(GalleryBridgeMixin):
 
     def explorer_search_cached(self, query: str = "") -> dict[str, Any]:
         try:
-            self._pixel_cache.cancel_pending()
+            self._cancel_single_pane_load()
             res = self._cleaner.search_cached_items(query)
             self._pixel_cache.register_items(res.get("items", []))
             return {"ok": True, "data": res}
@@ -975,6 +1015,35 @@ class AppBridge(GalleryBridgeMixin):
             "parent_id": self._normalize_parent_id(meta.get("parents"), root_id),
         }
 
+    def _prune_undo_stash_locked(self, now_ts: float | None = None) -> None:
+        now = time.monotonic() if now_ts is None else now_ts
+        expired = [
+            k for k, v in self._undo_trash_stash.items()
+            if (now - float(v.get("_stash_ts") or 0.0)) > 300.0
+        ]
+        for k in expired:
+            self._undo_trash_stash.pop(k, None)
+            self._undo_trash_descendants.pop(k, None)
+        if len(self._undo_trash_stash) > 5000:
+            excess = len(self._undo_trash_stash) - 4000
+            for k in list(self._undo_trash_stash.keys())[:excess]:
+                self._undo_trash_stash.pop(k, None)
+                self._undo_trash_descendants.pop(k, None)
+
+    def _clear_undo_stash_for_account(self, account_email: str = "", file_ids: list[str] | None = None) -> None:
+        email_key = (account_email or "").strip().lower()
+        with self._undo_trash_lock:
+            if file_ids is not None:
+                for fid in file_ids:
+                    self._undo_trash_stash.pop((email_key, fid), None)
+                    for did in self._undo_trash_descendants.pop((email_key, fid), []):
+                        self._undo_trash_stash.pop((email_key, did), None)
+            else:
+                for k in [k for k in self._undo_trash_stash if not email_key or k[0] == email_key]:
+                    self._undo_trash_stash.pop(k, None)
+                for k in [k for k in self._undo_trash_descendants if not email_key or k[0] == email_key]:
+                    self._undo_trash_descendants.pop(k, None)
+
     def _stash_removed_cleaner_items(
         self,
         resolved_email: str,
@@ -984,30 +1053,37 @@ class AppBridge(GalleryBridgeMixin):
         if not removed_items:
             return
         email_key = (resolved_email or "").strip().lower()
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
+        children_by_parent: dict[str, list[str]] = {}
         for it in removed_items:
+            cid = it.get("id")
+            if not cid:
+                continue
             for pid in it.get("parents") or []:
                 if pid:
-                    children_by_parent.setdefault(pid, []).append(it)
+                    children_by_parent.setdefault(pid, []).append(cid)
+        now_ts = time.monotonic()
         with self._undo_trash_lock:
+            self._prune_undo_stash_locked(now_ts)
             for it in removed_items:
                 fid = it.get("id")
                 if fid:
-                    self._undo_trash_stash[(email_key, fid)] = dict(it)
+                    entry = dict(it)
+                    entry["_stash_ts"] = now_ts
+                    self._undo_trash_stash[(email_key, fid)] = entry
             for root_fid in trashed_ids:
-                desc: list[dict[str, Any]] = []
+                desc_ids: list[str] = []
                 seen = {root_fid}
                 queue = [root_fid]
                 while queue:
                     cur = queue.pop(0)
-                    for ch in children_by_parent.get(cur, ()):
-                        cid = ch.get("id")
-                        if cid and cid not in seen:
+                    for cid in children_by_parent.get(cur, ()):
+                        if cid not in seen:
                             seen.add(cid)
-                            desc.append(dict(ch))
+                            desc_ids.append(cid)
                             queue.append(cid)
-                if desc:
-                    self._undo_trash_descendants[(email_key, root_fid)] = desc
+                if desc_ids:
+                    self._undo_trash_descendants[(email_key, root_fid)] = desc_ids
+            self._prune_undo_stash_locked(now_ts)
 
     def explorer_trash(self, file_id: str, account_email: str = "") -> dict[str, Any]:
         resolved_email = self._resolve_account_email(account_email)
@@ -1388,12 +1464,13 @@ class AppBridge(GalleryBridgeMixin):
                 for fid in restored:
                     raw = self._undo_trash_stash.pop((email_key, fid), None)
                     if raw:
+                        raw.pop("_stash_ts", None)
                         restored_raw_items.append(raw)
-                    for desc in self._undo_trash_descendants.pop((email_key, fid), []):
-                        did = desc.get("id")
-                        if did:
-                            self._undo_trash_stash.pop((email_key, did), None)
-                        restored_raw_items.append(desc)
+                    for did in self._undo_trash_descendants.pop((email_key, fid), []):
+                        desc = self._undo_trash_stash.pop((email_key, did), None)
+                        if desc:
+                            desc.pop("_stash_ts", None)
+                            restored_raw_items.append(desc)
             if restored_raw_items:
                 self._cleaner.sync_cache_restore(restored_raw_items, account_email=resolved_email)
 
@@ -1413,6 +1490,7 @@ class AppBridge(GalleryBridgeMixin):
         ids = [x for x in (file_ids or []) if x]
         if not ids:
             return {"ok": False}
+        self._clear_undo_stash_for_account(self._auth.get_active_email() or "", ids)
         self._emit_to_ui("explorer_permanent_delete", {"action": "delete_permanent_many"})
 
         def _run() -> None:
@@ -1437,6 +1515,7 @@ class AppBridge(GalleryBridgeMixin):
         return {"ok": True, "async": True}
 
     def explorer_empty_trash(self) -> dict[str, Any]:
+        self._clear_undo_stash_for_account(self._auth.get_active_email() or "")
         self._emit_to_ui("explorer_permanent_delete", {"action": "explorer_empty_trash"})
 
         def _run() -> None:
@@ -1624,6 +1703,7 @@ class AppBridge(GalleryBridgeMixin):
         return self._cleaner.trash_files(file_ids)
 
     def cleaner_empty_trash(self) -> dict[str, Any]:
+        self._clear_undo_stash_for_account(self._auth.get_active_email() or "")
         self._emit_to_ui("explorer_permanent_delete", {"action": "cleaner_empty_trash"})
         return self._cleaner.empty_trash()
 
@@ -1645,6 +1725,7 @@ def _setup_tray(bridge: AppBridge, window: webview.Window) -> Any:
 
         def on_quit(icon, item) -> None:
             bridge._force_quit = True
+            bridge._save_window_geometry()
             bridge.shutdown()
             icon.stop()
             window.destroy()

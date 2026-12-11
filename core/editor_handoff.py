@@ -36,7 +36,7 @@ _WINDOWS_MAX_PATH_BUDGET = 240
 _INDEX_FILENAME = ".edit_cache_index.json"
 _DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 _WORKSPACE_MIME_PREFIX = "application/vnd.google-apps."
-_TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+_TRANSIENT_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -254,6 +254,79 @@ def reveal_in_file_manager(local_path: Path | str, *, runner: Any = None) -> dic
         return {"ok": True, "path": abs_path}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def detect_windows_editors(
+    *,
+    env: dict[str, str] | None = None,
+    program_files_dirs: list[Path] | None = None,
+    registry_reader: Callable[[], list[str]] | None = None,
+    is_file_fn: Callable[[str], bool] | None = None,
+    system_fn: Callable[[], str] | None = None,
+) -> list[dict[str, str]]:
+    """Auto-detect Adobe Photoshop and Lightroom executables on Windows."""
+    if (system_fn or platform.system)() != "Windows":
+        return []
+    is_file = is_file_fn or os.path.isfile
+    env_map = env if env is not None else os.environ
+    roots = program_files_dirs
+    if roots is None:
+        roots = [
+            Path(p)
+            for p in (env_map.get("ProgramFiles"), env_map.get("ProgramFiles(x86)"))
+            if p
+        ]
+
+    candidates: list[str] = []
+    for root in roots:
+        adobe_dir = root / "Adobe"
+        try:
+            if adobe_dir.is_dir():
+                for sub in sorted(adobe_dir.iterdir()):
+                    if not sub.is_dir():
+                        continue
+                    low = sub.name.lower()
+                    if "photoshop" in low:
+                        candidates.append(str(sub / "Photoshop.exe"))
+                    elif "lightroom" in low:
+                        candidates.append(str(sub / "Lightroom.exe"))
+                        candidates.append(str(sub / "lightroom.exe"))
+        except OSError:
+            pass
+
+    if registry_reader is not None:
+        candidates.extend(registry_reader() or [])
+    else:
+        try:
+            import winreg
+
+            for root_hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                for exe_name in ("Photoshop.exe", "Lightroom.exe"):
+                    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+                    try:
+                        with winreg.OpenKey(root_hive, subkey) as k:
+                            val, _ = winreg.QueryValueEx(k, "")
+                            if val:
+                                candidates.append(str(val).strip('"'))
+                    except OSError:
+                        pass
+        except ImportError:
+            pass
+
+    seen: set[str] = set()
+    found: list[dict[str, str]] = []
+    for raw in candidates:
+        cleaned = str(raw or "").strip()
+        if not cleaned or not is_file(cleaned):
+            continue
+        norm = os.path.normcase(cleaned)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        low = Path(cleaned).name.lower()
+        label = "Adobe Photoshop" if "photoshop" in low else "Adobe Lightroom"
+        found.append({"label": label, "path": cleaned})
+    return found
 
 
 def _compute_file_md5(path: Path) -> str:
@@ -526,26 +599,35 @@ class EditorHandoffManager:
             "&supportsAllDrives=true"
         )
         retried_401 = False
-        while True:
-            resp = session.get(
-                url,
-                headers=self._headers(
-                    acct_email,
-                    file_id=file_id,
-                    resource_key=resource_key,
-                    use_refreshed=retried_401,
-                ),
-                timeout=20,
-            )
-            try:
-                if resp.status_code == 401 and not retried_401 and self._auth is not None:
-                    retried_401 = True
-                    continue
-                if resp.status_code != 200:
-                    raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
-                return dict(resp.json() or {})
-            finally:
-                resp.close()
+
+        def _get_meta() -> dict[str, Any]:
+            nonlocal retried_401
+            while True:
+                resp = session.get(
+                    url,
+                    headers=self._headers(
+                        acct_email,
+                        file_id=file_id,
+                        resource_key=resource_key,
+                        use_refreshed=retried_401,
+                    ),
+                    timeout=20,
+                )
+                try:
+                    if resp.status_code == 401 and not retried_401 and self._auth is not None:
+                        retried_401 = True
+                        continue
+                    if resp.status_code != 200:
+                        try:
+                            _ = resp.content
+                        except Exception:
+                            pass
+                        raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
+                    return dict(resp.json() or {})
+                finally:
+                    resp.close()
+
+        return execute_with_retry(_get_meta, policy=self._retry_policy)
 
     def _is_abuse_403(self, resp: Any) -> bool:
         if getattr(resp, "status_code", None) != 403:
@@ -599,7 +681,11 @@ class EditorHandoffManager:
                             continue
                         if not ack_abuse and self._is_abuse_403(resp):
                             return "__ABUSE__"
-                        if resp.status_code in _TRANSIENT_STATUSES:
+                        if resp.status_code in _TRANSIENT_STATUSES or resp.status_code == 403:
+                            try:
+                                _ = resp.content
+                            except Exception:
+                                pass
                             raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
                         if resp.status_code != 200:
                             raise ValueError(f"Drive trả về HTTP {resp.status_code} khi tải '{resolved.get('name')}'.")
@@ -612,7 +698,12 @@ class EditorHandoffManager:
                                 if chunk:
                                     fh.write(chunk)
                                     hasher.update(chunk)
-                        return hasher.hexdigest()
+                        digest = hasher.hexdigest()
+                        expected_md5 = str(resolved.get("md5Checksum") or "").strip().lower()
+                        if expected_md5 and digest != expected_md5:
+                            part_path.unlink(missing_ok=True)
+                            raise ConnectionError(f"Sai MD5 khi tải '{resolved.get('name')}' ({digest} != {expected_md5}).")
+                        return digest
                     finally:
                         resp.close()
 
@@ -766,12 +857,15 @@ class EditorHandoffManager:
                             "local_md5": local_md5,
                         })
                         continue
-                    # Drive omitted md5Checksum: fall back to index local_md5 + size + modifiedTimeRaw
+                    # Drive omitted md5Checksum: fall back to index local_md5 + size + modifiedTimeRaw/modifiedTime
+                    raw_size = it.get("size")
+                    cmp_size = str(raw_size) if raw_size not in (None, "", 0, "0") else str(dest.stat().st_size)
+                    cmp_mtime = str(it.get("modifiedTimeRaw") or it.get("modifiedTime") or "")
                     if (
                         entry
                         and local_md5 == entry.get("local_md5")
-                        and str(it.get("size") or "") == str(entry.get("size") or "")
-                        and str(it.get("modifiedTimeRaw") or "") == str(entry.get("modified_time_raw") or "")
+                        and cmp_size == str(entry.get("size") or "")
+                        and cmp_mtime == str(entry.get("modified_time_raw") or "")
                     ):
                         to_launch_local.append(dest)
                         continue

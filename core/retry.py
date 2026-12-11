@@ -5,12 +5,14 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import math
 import random
 import ssl
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any, TypeVar
@@ -71,6 +73,7 @@ class RetryPolicy:
     max_attempts: int = 4
     base_delay: float = 0.5
     max_delay: float = 30.0
+    max_retry_after: float = 60.0
     jitter: bool = True
 
 
@@ -128,13 +131,16 @@ def parse_retry_after(source: Any, now: float | None = None) -> float | None:
     if not val:
         return None
     try:
-        return max(0.0, float(val))
+        parsed = float(val)
+        return max(0.0, parsed) if math.isfinite(parsed) else None
     except ValueError:
         pass
     try:
         dt = parsedate_to_datetime(val)
         if dt is None:
             return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
         ref_now = time.time() if now is None else now
         return max(0.0, dt.timestamp() - ref_now)
     except Exception:
@@ -187,16 +193,18 @@ def parse_http_error(error: BaseException) -> tuple[int | None, str, str, float 
             status = int(raw_status) if raw_status is not None else None
         except (TypeError, ValueError):
             status = None
-        reason, message = _extract_reason_and_message(getattr(response, "content", None))
+        try:
+            raw_content = getattr(response, "content", None)
+        except Exception:
+            raw_content = None
+        reason, message = _extract_reason_and_message(raw_content)
         retry_after = parse_retry_after(response)
         return status, reason, message or str(error), retry_after
 
     return None, "", str(error), None
 
 
-def classify_error(error: BaseException) -> ErrorClass:
-    """Classify Google API, requests, and network exceptions into retryable vs fatal classes."""
-    status, reason, _msg, _ra = parse_http_error(error)
+def _classify_from_parsed(error: BaseException, status: int | None, reason: str) -> ErrorClass:
     if status is not None:
         if status in _TRANSIENT_HTTP_STATUSES:
             return ErrorClass.TRANSIENT
@@ -215,6 +223,12 @@ def classify_error(error: BaseException) -> ErrorClass:
         return ErrorClass.TRANSIENT
 
     return ErrorClass.FATAL_OTHER
+
+
+def classify_error(error: BaseException) -> ErrorClass:
+    """Classify Google API, requests, and network exceptions into retryable vs fatal classes."""
+    status, reason, _msg, _ra = parse_http_error(error)
+    return _classify_from_parsed(error, status, reason)
 
 
 def full_jitter_delay(attempt: int, base_delay: float = 0.5, max_delay: float = 30.0) -> float:
@@ -241,8 +255,8 @@ def execute_with_retry(
         try:
             return fn()
         except BaseException as exc:
-            err_class = classify_error(exc)
             status_code, reason, _msg, retry_after = parse_http_error(exc)
+            err_class = _classify_from_parsed(exc, status_code, reason)
             if err_class != ErrorClass.TRANSIENT or attempt >= max_attempts:
                 raise
 
@@ -252,7 +266,8 @@ def execute_with_retry(
                 backoff_delay = min(pol.max_delay, pol.base_delay * (2 ** max(0, attempt - 1)))
 
             if retry_after is not None:
-                delay = max(retry_after, backoff_delay)
+                capped_ra = min(retry_after, max(0.0, pol.max_retry_after))
+                delay = max(capped_ra, backoff_delay)
             else:
                 delay = backoff_delay
 

@@ -189,7 +189,7 @@ class DriveExplorer:
             parents = meta.get("parents") or []
 
         if search_query.strip():
-            escaped = search_query.strip().replace("'", "\\'")
+            escaped = search_query.strip().replace("\\", "\\\\").replace("'", "\\'")
             q = f"name contains '{escaped}' and trashed = {'true' if is_trash else 'false'}"
         elif folder_id == VIRTUAL_SHARED:
             q = "sharedWithMe = true and trashed = false"
@@ -305,9 +305,12 @@ class DriveExplorer:
         return False
 
     def get_or_create_share_link_detail(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+        from core.retry import ErrorClass, RetryPolicy, classify_error, execute_with_retry
+
         svc = self._require_service(account_email)
         permission_warning = False
-        try:
+
+        def _ensure_public_perm() -> None:
             perms = (
                 svc.permissions()
                 .list(fileId=file_id, fields="permissions(id,type,role)", supportsAllDrives=True)
@@ -320,8 +323,11 @@ class DriveExplorer:
                     body={"type": "anyone", "role": "reader"},
                     supportsAllDrives=True,
                 ).execute()
+
+        try:
+            execute_with_retry(_ensure_public_perm, policy=RetryPolicy(max_attempts=3, base_delay=0.3, max_delay=4.0))
         except Exception as exc:
-            if self._is_http_403(exc):
+            if self._is_http_403(exc) and classify_error(exc) == ErrorClass.FATAL_PERMISSION:
                 permission_warning = True
             else:
                 raise
@@ -1160,7 +1166,7 @@ class UploadManager:
         key = (parent_id, name)
         if key in cache:
             return cache[key]
-        escaped = name.replace("'", "\\'")
+        escaped = name.replace("\\", "\\\\").replace("'", "\\'")
         q = (
             f"'{parent_id}' in parents and name = '{escaped}' "
             f"and mimeType = '{FOLDER_MIME}' and trashed = false"
@@ -1841,7 +1847,8 @@ class UploadManager:
                         init_url = (
                             f"https://www.googleapis.com/upload/drive/v3/files/{overwrite_id}"
                             "?uploadType=resumable&supportsAllDrives=true"
-                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail"
+                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail,"
+                            "md5Checksum,thumbnailVersion,imageMediaMetadata(width,height,rotation,time),resourceKey"
                         )
                         init_resp = sess.patch(
                             init_url,
@@ -1853,7 +1860,8 @@ class UploadManager:
                         init_url = (
                             "https://www.googleapis.com/upload/drive/v3/files"
                             "?uploadType=resumable&supportsAllDrives=true"
-                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail"
+                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail,"
+                            "md5Checksum,thumbnailVersion,imageMediaMetadata(width,height,rotation,time),resourceKey"
                         )
                         init_resp = sess.post(
                             init_url,
