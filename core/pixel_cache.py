@@ -292,7 +292,6 @@ class PixelCacheStore:
                 self._persist_index_locked()
                 return None
             self._pools[pool].move_to_end(key)
-            self._persist_index_locked()
             return data, rec["content_type"], rec["etag"]
 
     def put(
@@ -361,6 +360,10 @@ class PixelCacheStore:
                 self._pool_bytes[pool] = 0
             self._persist_index_locked()
             return self._stats_locked()
+
+    def flush_index(self) -> None:
+        with self._lock:
+            self._persist_index_locked()
 
 
 class _LoopbackHTTPServer(ThreadingHTTPServer):
@@ -881,5 +884,9 @@ class PixelCacheServer:
             pass
         try:
             self._httpd.server_close()
+        except Exception:
+            pass
+        try:
+            self.store.flush_index()
         except Exception:
             pass

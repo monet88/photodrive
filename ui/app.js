@@ -3077,6 +3077,8 @@ function renderStudioLightboxCurrent() {
       hi.referrerPolicy = "no-referrer";
       hi.onload = () => {
         if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+        window.PhotoDriveHooks?.hideLightboxRawPlaceholder?.();
+        img.style.display = "";
         img.onerror = null;
         img.src = s2048Url;
         img.classList.remove("pd-lb-blurup");
