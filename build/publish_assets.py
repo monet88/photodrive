@@ -12,6 +12,7 @@ Two explicit modes enforce the mandatory 5-point real-Mac .dmg smoke-test gate
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -20,16 +21,19 @@ import time
 from pathlib import Path
 from typing import Sequence
 
+CHECKSUMS_FILENAME = "SHA256SUMS.txt"
+REQUIRED_RELEASE_ASSETS = (
+    "DriveFlow-Setup.exe",
+    "DriveFlow.exe",
+    "DriveFlow-macOS-arm64.dmg",
+    "DriveFlow-macOS-x86_64.dmg",
+)
+
 
 def _validate_release_assets(names: Sequence[str]) -> None:
-    """Ensure staged release assets include both Windows and macOS deliverables."""
-    has_windows = any(n.lower().endswith(".exe") for n in names)
-    has_macos = any(n.lower().endswith(".dmg") for n in names)
-    missing: list[str] = []
-    if not has_windows:
-        missing.append("Windows (.exe)")
-    if not has_macos:
-        missing.append("macOS (.dmg)")
+    """Ensure staged release assets include all 4 required Windows and macOS deliverables."""
+    lower_names = {n.lower() for n in names}
+    missing = [req for req in REQUIRED_RELEASE_ASSETS if req.lower() not in lower_names]
     if missing:
         raise RuntimeError(
             f"Cannot promote incomplete release; missing {', '.join(missing)} asset(s) "
@@ -37,8 +41,71 @@ def _validate_release_assets(names: Sequence[str]) -> None:
         )
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_checksums(files: Sequence[Path], out_path: Path) -> str:
+    lines = [
+        f"{_sha256_file(p)}  {p.name}"
+        for p in sorted(files, key=lambda p: p.name.lower())
+        if p.name.lower() != CHECKSUMS_FILENAME.lower()
+    ]
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return _sha256_file(out_path)
+
+
+def _verify_checksums(tmp_dir: Path, expected_manifest_sha256: str = "") -> list[Path]:
+    checksums_path = tmp_dir / CHECKSUMS_FILENAME
+    if not checksums_path.is_file():
+        raise RuntimeError(f"Missing {CHECKSUMS_FILENAME} in Draft Release {tmp_dir}.")
+    if expected_manifest_sha256.strip():
+        actual_manifest = _sha256_file(checksums_path)
+        expected_clean = expected_manifest_sha256.strip().lower()
+        if actual_manifest != expected_clean:
+            raise RuntimeError(
+                f"{CHECKSUMS_FILENAME} SHA-256 mismatch: expected {expected_clean}, got {actual_manifest}."
+            )
+
+    expected_hashes: dict[str, str] = {}
+    for raw_line in checksums_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or len(parts[0]) != 64:
+            raise RuntimeError(f"Malformed line in {CHECKSUMS_FILENAME}: {raw_line!r}")
+        expected_hashes[parts[1].strip()] = parts[0].lower()
+
+    if not expected_hashes:
+        raise RuntimeError(f"{CHECKSUMS_FILENAME} is empty.")
+
+    binary_files = sorted(
+        (p for p in tmp_dir.iterdir() if p.is_file() and p.name.lower() != CHECKSUMS_FILENAME.lower()),
+        key=lambda p: p.name.lower(),
+    )
+    _validate_release_assets([p.name for p in binary_files])
+    found_names = {p.name for p in binary_files}
+    if found_names != set(expected_hashes.keys()):
+        raise RuntimeError(
+            f"Draft assets {sorted(found_names)} do not match {CHECKSUMS_FILENAME} {sorted(expected_hashes)}."
+        )
+    for p in binary_files:
+        actual = _sha256_file(p)
+        if actual != expected_hashes[p.name]:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {p.name}: expected {expected_hashes[p.name]}, got {actual}."
+            )
+    return binary_files
+
+
 def _stage_github_draft_release(tag: str, files: list[Path]) -> None:
-    _validate_release_assets([p.name for p in files])
+    bin_files = [p for p in files if p.name.lower() != CHECKSUMS_FILENAME.lower()]
+    _validate_release_assets([p.name for p in bin_files])
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     token = os.environ.get("GH_TOKEN", "").strip()
     if not repo or not token:
@@ -85,20 +152,24 @@ def _stage_github_draft_release(tag: str, files: list[Path]) -> None:
                 f"Release {tag} is already published; refusing to overwrite published assets in --draft mode."
             )
 
-    file_args = [str(p) for p in files]
-    last_rc = 1
-    for attempt in range(4):
-        res = subprocess.run(
-            ["gh", "release", "upload", tag, *file_args, "--repo", repo, "--clobber"],
-            check=False,
-        )
-        last_rc = res.returncode
-        if last_rc == 0:
-            break
-        time.sleep(2 * (attempt + 1))
-    if last_rc != 0:
-        raise RuntimeError(f"gh release upload failed with exit code {last_rc}")
-    print(f"Staged {len(files)} asset(s) to Draft GitHub Release {tag} (not published).")
+    with tempfile.TemporaryDirectory(prefix="photodrive-stage-") as tmp_dir:
+        checksums_path = Path(tmp_dir) / CHECKSUMS_FILENAME
+        manifest_sha = _write_checksums(bin_files, checksums_path)
+        print(f"Generated {CHECKSUMS_FILENAME} (sha256={manifest_sha}) for {len(bin_files)} release asset(s).")
+        file_args = [str(p) for p in [*bin_files, checksums_path]]
+        last_rc = 1
+        for attempt in range(4):
+            res = subprocess.run(
+                ["gh", "release", "upload", tag, *file_args, "--repo", repo, "--clobber"],
+                check=False,
+            )
+            last_rc = res.returncode
+            if last_rc == 0:
+                break
+            time.sleep(2 * (attempt + 1))
+        if last_rc != 0:
+            raise RuntimeError(f"gh release upload failed with exit code {last_rc}")
+    print(f"Staged {len(bin_files)} asset(s) + {CHECKSUMS_FILENAME} to Draft GitHub Release {tag} (not published).")
 
 
 def _publish_r2(tag: str, files: list[Path]) -> None:
@@ -157,7 +228,12 @@ def _publish_r2(tag: str, files: list[Path]) -> None:
     print(f"Updated R2 manifest latest/version.json with {len(assets)} asset(s): {[a['name'] for a in assets]}")
 
 
-def _promote_release(tag: str, *, mac_smoke_test_verified: bool) -> None:
+def _promote_release(
+    tag: str,
+    *,
+    mac_smoke_test_verified: bool,
+    expected_sha256: str = "",
+) -> None:
     if not mac_smoke_test_verified:
         raise RuntimeError(
             "Promotion blocked: mandatory 5-point real-Mac .dmg smoke test "
@@ -185,6 +261,10 @@ def _promote_release(tag: str, *, mac_smoke_test_verified: bool) -> None:
         )
     asset_names = [str(a.get("name") or "") for a in (meta.get("assets") or []) if a.get("name")]
     _validate_release_assets(asset_names)
+    if not any(n.lower() == CHECKSUMS_FILENAME.lower() for n in asset_names):
+        raise RuntimeError(
+            f"Cannot promote incomplete release; missing {CHECKSUMS_FILENAME} (found: {sorted(asset_names)})."
+        )
 
     with tempfile.TemporaryDirectory(prefix="photodrive-promote-") as tmp_dir:
         dl_res = subprocess.run(
@@ -193,16 +273,16 @@ def _promote_release(tag: str, *, mac_smoke_test_verified: bool) -> None:
         )
         if dl_res.returncode != 0:
             raise RuntimeError(f"gh release download failed with exit code {dl_res.returncode}")
-        files = sorted((p for p in Path(tmp_dir).iterdir() if p.is_file()), key=lambda p: p.name.lower())
-        _validate_release_assets([p.name for p in files])
-        _publish_r2(tag, files)
+        binary_files = _verify_checksums(Path(tmp_dir), expected_manifest_sha256=expected_sha256)
 
-    pub_res = subprocess.run(
-        ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"],
-        check=False,
-    )
-    if pub_res.returncode != 0:
-        raise RuntimeError(f"gh release edit --draft=false failed with exit code {pub_res.returncode}")
+        # Publish GitHub Release before updating R2 latest/ so failed gh edit never strands R2 ahead of Draft.
+        pub_res = subprocess.run(
+            ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"],
+            check=False,
+        )
+        if pub_res.returncode != 0:
+            raise RuntimeError(f"gh release edit --draft=false failed with exit code {pub_res.returncode}")
+        _publish_r2(tag, binary_files)
     print(f"Promoted release {tag} live on GitHub Releases and Cloudflare R2.")
 
 
@@ -238,6 +318,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Confirm the 5-point real-Mac .dmg smoke test checklist passed before promotion.",
     )
+    parser.add_argument(
+        "--expected-sha256",
+        default="",
+        help="Optional SHA-256 of SHA256SUMS.txt from the smoke-tested Draft Release.",
+    )
     parser.add_argument("files", nargs="*", help="Asset paths or globs for --draft mode.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -252,7 +337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         verified = args.mac_smoke_test_verified or (
             os.environ.get("MAC_SMOKE_TEST_VERIFIED", "").strip().lower() == "true"
         )
-        _promote_release(tag, mac_smoke_test_verified=verified)
+        expected_sha = (args.expected_sha256 or os.environ.get("EXPECTED_SHA256", "")).strip()
+        _promote_release(tag, mac_smoke_test_verified=verified, expected_sha256=expected_sha)
         return 0
 
     files = _collect_files(args.files)

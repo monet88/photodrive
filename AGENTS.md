@@ -12,10 +12,22 @@ Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `
 
 Single-context (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/agents/domain.md`.
 
-### Local test runner (Windows)
+### Coding standards (review)
 
-Always run `pytest` via the repo virtualenv (`.\.venv\Scripts\python.exe -m pytest`) rather than global `python -m pytest`, which loads a system `xonsh` pytest plugin that fails under non-console runners (`NoConsoleScreenBufferError`). Seam 3 headless browser tests also use `.venv`'s Python `playwright`.
+See `CODING_STANDARDS.md` for review-time judgement calls (security boundaries, multi-account isolation, test fidelity).
 
-### Wave 1 safety gate (upstream auto-updater)
+### Architecture seams
 
-Disable or retarget all three upstream `hoangdiep99/DriveFlow` auto-updater seams (`core/updater.py`, `ui/app.js` `triggerFocusUpdateCheck` / `#updateWebBtn`, and `main.py` `_bg_update_loop` / `on_shown`) in the **first implementation wave** so stock `DriveFlow` releases can never overwrite PhotoDrive or send external telemetry.
+See `docs/research/driveflow-extension-seams.md` (symbol-keyed map for `ui/app.js`, `ui/gallery.js`, `core/gallery_bridge.py`, `main.py`). Outline files >1,500 LOC once with `quick_outline` before reading slices.
+
+### Release gate
+
+See `docs/mac-release-smoke-test.md` (required before promoting any `v*` Draft Release).
+
+### Local checks & test runner (Windows)
+
+Always run Python checks and tests via `.venv` (`.\.venv\Scripts\python.exe`) rather than global `python`, which loads a system `xonsh` pytest plugin that fails under non-console runners (`NoConsoleScreenBufferError`).
+- Static gate (also run by `.githooks/pre-commit`): `.\.venv\Scripts\python.exe scripts/check.py`
+- Python tests: `.\.venv\Scripts\python.exe -m pytest -q -m "not browser"` (~16s)
+- Browser tests (Seam 3 Playwright): `.\.venv\Scripts\python.exe -m pytest -q -m "browser"` (~45–60s; set timeout >=90s)
+- CI status: use `gh pr checks --watch` instead of polling.

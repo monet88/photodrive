@@ -470,10 +470,12 @@ def test_dual_pane_account_forwarding_and_macos_shortcuts() -> None:
             assert len(rev_calls) == 1
             assert rev_calls[0]["args"][4] == "secondary@example.com"
 
-            # Button-focused Enter on macOS must NOT open Rename modal
+            # Button-focused Enter and Space on macOS must NOT open Rename modal or toggle Slideshow
             page.focus("#lbZoomInBtn")
             page.keyboard.press("Enter")
             assert page.locator("#expNameModal:not(.hidden)").count() == 0
+            page.keyboard.press("Space")
+            assert page.evaluate("() => document.getElementById('lbSlideshowBtn')?.getAttribute('aria-pressed')") == "false"
 
             # Unfocused Enter on macOS opens Rename modal and forwards secondary@example.com
             page.evaluate("() => document.activeElement?.blur()")

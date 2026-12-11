@@ -235,29 +235,38 @@
 }
 
 body.pd-gallery-active .app-shell {
-  padding-top: 8px;
-  padding-bottom: 8px;
-  gap: 6px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  gap: 4px;
+}
+
+body.pd-gallery-active .mode-tabs {
+  padding-top: 2px;
+  padding-bottom: 2px;
 }
 
 body.pd-gallery-active #tabExplorer {
-  gap: 6px;
+  gap: 4px;
 }
 
 body.pd-gallery-active #explorerCard,
 #explorerCard.pd-gallery-active {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 8px 12px;
+  padding: 6px 10px;
 }
 
 body.pd-gallery-active .explorer-topbar {
-  margin-bottom: 4px;
-  padding-bottom: 4px;
+  margin-bottom: 2px;
+  padding-bottom: 2px;
+}
+
+body.pd-gallery-active .explorer-nav {
+  margin-bottom: 0;
 }
 
 body.pd-gallery-active .exp-single-view {
-  gap: 5px;
+  gap: 4px;
 }
 
 body.pd-gallery-active .explorer-toolbar {
@@ -266,6 +275,11 @@ body.pd-gallery-active .explorer-toolbar {
 
 body.pd-gallery-active .pd-gallery-bar {
   padding: 2px 8px;
+}
+
+body.pd-gallery-active .log-card {
+  padding-top: 4px;
+  padding-bottom: 4px;
 }
 
 body.pd-gallery-active #uploadQueueCard:not(.expanded) {

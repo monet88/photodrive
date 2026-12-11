@@ -811,13 +811,13 @@ class PixelCacheServer:
             for candidate in candidates:
                 retried_401 = False
 
-                def _attempt_get() -> tuple[str, Any]:
+                def _attempt_get(url: str = candidate) -> tuple[str, Any]:
                     nonlocal retried_401
                     while True:
                         if not self._pacer.acquire(stop_event=stop_event):
                             raise InterruptedError("Cancelled")
                         resp = session.get(
-                            candidate,
+                            url,
                             headers=self._auth_headers(
                                 acct_email,
                                 resource_key,
@@ -833,7 +833,7 @@ class PixelCacheServer:
                             if not self._pacer.acquire(stop_event=stop_event):
                                 raise InterruptedError("Cancelled")
                             resp = session.get(
-                                candidate,
+                                url,
                                 headers=self._auth_headers(
                                     acct_email,
                                     resource_key,

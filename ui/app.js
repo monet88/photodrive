@@ -2343,7 +2343,7 @@ function showBlankContextMenu(x, y) {
     $("ctxEmptyTrash").onclick = async () => {
       hideContextMenu();
       if (!confirm("Xoá vĩnh viễn toàn bộ file trong Thùng rác Google Drive? Hành động này không thể hoàn tác!")) return;
-      await window.pywebview.api.explorer_empty_trash();
+      await window.pywebview.api.explorer_empty_trash(lastAuthEmail);
     };
     $("ctxRefresh").onclick = () => { hideContextMenu(); refreshExplorerAll(); };
     return;
@@ -2414,7 +2414,7 @@ async function deletePermanentSelectedItems(fallbackItem) {
   if (!confirm(`Xoá vĩnh viễn ${label}? Hành động này không thể hoàn tác!`)) return;
   expSelectedIds.clear();
   syncExplorerSelectionClasses();
-  await window.pywebview.api.explorer_delete_permanent_many(ids);
+  await window.pywebview.api.explorer_delete_permanent_many(ids, lastAuthEmail);
 }
 
 async function pasteHere() {
@@ -2765,7 +2765,10 @@ window.addEventListener(
         targetEl && (["INPUT", "SELECT", "TEXTAREA"].includes(targetEl.tagName) || targetEl.isContentEditable)
       );
       if (isTyping) return;
-      const isBtnFocused = Boolean(document.activeElement && document.activeElement.tagName === "BUTTON");
+      const isBtnFocused = Boolean(
+        (targetEl && targetEl.tagName === "BUTTON") ||
+        (document.activeElement && document.activeElement.tagName === "BUTTON")
+      );
       const macRename = isMacPlatform() && key === "Enter" && !isBtnFocused && !e.ctrlKey && !e.metaKey && !e.altKey;
       const macDelete = isMacPlatform() && isModKey(e) && key === "Backspace";
 
@@ -2773,7 +2776,7 @@ window.addEventListener(
         e.preventDefault();
         e.stopPropagation();
         closeStudioLightbox();
-      } else if (key === " ") {
+      } else if (key === " " && !isBtnFocused) {
         e.preventDefault();
         e.stopPropagation();
         window.PhotoDriveHooks?.toggleLightboxSlideshow?.();

@@ -290,10 +290,16 @@ class GalleryBridgeMixin:
 
     def gallery_choose_edit_cache_dir(self) -> dict[str, Any]:
         """Pick a custom Edit Cache directory and persist edit_cache_dir."""
+        from core.editor_handoff import validate_edit_cache_dir
+
         picked = open_single_file_dialog(getattr(self, "_window", None), "folder")
         if not picked:
             return {"ok": False, "cancelled": True}
         settings = getattr(self, "_settings", None)
+        dl_dir = str(settings.get("download_dir") or "") if isinstance(settings, dict) else ""
+        ok, err = validate_edit_cache_dir(picked, dl_dir)
+        if not ok:
+            return {"ok": False, "error": err}
         if isinstance(settings, dict):
             lock = getattr(self, "_save_lock", None) or nullcontext()
             with lock:
@@ -318,7 +324,7 @@ class GalleryBridgeMixin:
 
     def gallery_clear_edit_cache(self) -> dict[str, Any]:
         """Clear all files and index entries inside Edit Cache."""
-        return {"ok": True, **self._editor_handoff.clear()}
+        return self._editor_handoff.clear()
 
     def gallery_edit_cache_stats(self) -> dict[str, Any]:
         """Return Edit Cache directory path, file count, and disk usage."""

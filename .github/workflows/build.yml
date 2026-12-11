@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      expected_sha256:
+        description: "Optional SHA-256 of SHA256SUMS.txt from the smoke-tested Draft Release"
+        required: false
+        default: ""
+        type: string
   pull_request:
   push:
     branches: ["main"]
@@ -31,9 +36,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install -r requirements.txt ruff pyright
+      - run: python -m pip install -r requirements.txt "ruff==0.15.18" pyright
       - run: ruff check .
-      - run: pyright
+      - run: pyright --pythonpath "$(which python)"
+      - run: node --check ui/app.js && node --check ui/gallery.js && node --check worker/src/index.js
+      - run: python scripts/check.py --glossary-only
 
   test-python:
     if: github.event_name != 'workflow_dispatch' || inputs.promote_tag == ''
@@ -181,6 +188,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.promote_tag }}
           MAC_SMOKE_TEST_VERIFIED: ${{ inputs.mac_smoke_test_verified }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
