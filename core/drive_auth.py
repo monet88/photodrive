@@ -33,9 +33,11 @@ def _is_invalid_grant_error(exc: BaseException) -> bool:
     if isinstance(exc, (requests.RequestException, OSError, TimeoutError, ConnectionError)):
         return False
     msg = str(exc).lower()
-    if "invalid_grant" in msg or "token has been expired or revoked" in msg or "revoked" in msg:
+    if "invalid_grant" in msg or "token has been expired or revoked" in msg:
         return True
     if isinstance(exc, RefreshError):
+        if "revoked" in msg:
+            return True
         for arg in getattr(exc, "args", ()):
             if isinstance(arg, dict) and str(arg.get("error") or "").lower() == "invalid_grant":
                 return True
@@ -62,6 +64,7 @@ class DriveAuthManager:
         self._account_profiles: dict[str, dict[str, str]] = {}
         self._account_order: list[str] = []
         self._last_refresh_ts: dict[str, float] = {}
+        self._revoked_accounts: set[str] = set()
 
         # Auto-adopt credentials.json if bundled in project root
         bundled = self.project_root / "credentials.json"
@@ -104,15 +107,26 @@ class DriveAuthManager:
             tmp_root.write_text(creds.to_json(), encoding="utf-8")
             os.replace(tmp_root, self.token_path)
 
-    def _load_creds_file(self, path: Path, persist_email: str = "") -> Optional[Credentials]:
+    def _load_creds_file(
+        self,
+        path: Path,
+        persist_email: str = "",
+        *,
+        allow_refresh: bool = True,
+    ) -> Optional[Credentials]:
         if not path.exists():
             return None
         try:
             creds = Credentials.from_authorized_user_file(str(path), SCOPES)
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-                self._save_token(creds, email=persist_email)
-            if creds and creds.valid:
+            if not creds:
+                return None
+            if creds.expired and creds.refresh_token:
+                if allow_refresh:
+                    creds.refresh(Request())
+                    self._save_token(creds, email=persist_email)
+                else:
+                    return creds
+            if creds.valid:
                 return creds
         except Exception:
             return None
@@ -203,10 +217,10 @@ class DriveAuthManager:
                 target = self._active_email
             else:
                 creds = self._account_creds.get(target)
-                if creds is None and target:
+                if creds is None and target and target not in self._revoked_accounts:
                     tp = self._account_token_path(target)
                     if tp.exists():
-                        creds = self._load_creds_file(tp, persist_email=target)
+                        creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
                         if creds is not None:
                             self._account_creds[target] = creds
             if creds is None:
@@ -231,17 +245,41 @@ class DriveAuthManager:
                 creds.refresh(Request())
             except Exception as exc:
                 if _is_invalid_grant_error(exc):
-                    with self._lock:
-                        if not target or target == self._active_email:
-                            self._creds = None
-                        if target:
-                            self._account_creds.pop(target, None)
+                    self._quarantine_revoked(target)
                 return None
 
             with self._lock:
+                still_registered = (
+                    (not target and self._creds is creds)
+                    or (
+                        bool(target)
+                        and (
+                            self._account_creds.get(target) is creds
+                            or (target == self._active_email and self._creds is creds)
+                        )
+                    )
+                )
+                if not still_registered:
+                    return None
                 self._save_token(creds, email=target)
                 self._last_refresh_ts[key] = time.monotonic()
             return creds if creds.valid else None
+
+    def _quarantine_revoked(self, target: str) -> None:
+        with self._lock:
+            if not target or target == self._active_email:
+                self._creds = None
+                try:
+                    self.token_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if target:
+                self._account_creds.pop(target, None)
+                self._revoked_accounts.add(target)
+                try:
+                    self._account_token_path(target).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def is_connected(self, email: str = "") -> bool:
         return self._ensure_valid_creds(email) is not None
@@ -273,6 +311,7 @@ class DriveAuthManager:
         with self._lock:
             self._creds = creds
             if email:
+                self._revoked_accounts.discard(email)
                 self._active_email = email
                 self._account_creds[email] = creds
                 self._account_profiles[email] = {"email": email, "name": name}
@@ -308,14 +347,24 @@ class DriveAuthManager:
         target = (email or "").strip().lower()
         if not target:
             raise ValueError("Thiếu địa chỉ email tài khoản cần chuyển.")
+        needs_refresh = False
         with self._lock:
             creds = self._account_creds.get(target)
-            if creds is None:
+            if creds is None and target not in self._revoked_accounts:
                 tp = self._account_token_path(target)
                 if tp.exists():
-                    creds = self._load_creds_file(tp, persist_email=target)
+                    creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
+                    if creds is not None:
+                        self._account_creds[target] = creds
             if creds is None:
                 raise RuntimeError(f"Tài khoản '{target}' chưa đăng nhập hoặc đã hết hạn.")
+            if creds.expired and creds.refresh_token:
+                needs_refresh = True
+        if needs_refresh:
+            creds = self._ensure_valid_creds(target)
+            if creds is None:
+                raise RuntimeError(f"Tài khoản '{target}' chưa đăng nhập hoặc đã hết hạn.")
+        with self._lock:
             self._active_email = target
             self._creds = creds
             if target not in self._account_order:
@@ -338,6 +387,8 @@ class DriveAuthManager:
 
             self._account_creds.pop(target, None)
             self._account_profiles.pop(target, None)
+            self._last_refresh_ts.pop(target, None)
+            self._revoked_accounts.discard(target)
             if target in self._account_order:
                 self._account_order.remove(target)
             try:
@@ -387,10 +438,10 @@ class DriveAuthManager:
                 target = self._active_email
             else:
                 creds = self._account_creds.get(target)
-                if creds is None and target:
+                if creds is None and target and target not in self._revoked_accounts:
                     tp = self._account_token_path(target)
                     if tp.exists():
-                        creds = self._load_creds_file(tp, persist_email=target)
+                        creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
                         if creds is not None:
                             self._account_creds[target] = creds
             if not creds or not creds.refresh_token:
@@ -414,14 +465,22 @@ class DriveAuthManager:
                 creds.refresh(Request())
             except Exception as exc:
                 if _is_invalid_grant_error(exc):
-                    with self._lock:
-                        if not target or target == self._active_email:
-                            self._creds = None
-                        if target:
-                            self._account_creds.pop(target, None)
+                    self._quarantine_revoked(target)
                 return None
 
             with self._lock:
+                still_registered = (
+                    (not target and self._creds is creds)
+                    or (
+                        bool(target)
+                        and (
+                            self._account_creds.get(target) is creds
+                            or (target == self._active_email and self._creds is creds)
+                        )
+                    )
+                )
+                if not still_registered:
+                    return None
                 self._save_token(creds, email=target)
                 self._last_refresh_ts[key] = time.monotonic()
                 self._thread_local = threading.local()

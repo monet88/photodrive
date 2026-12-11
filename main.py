@@ -15,7 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import pyperclip
-import pystray
+try:
+    import pystray
+except Exception:
+    pystray = None  # type: ignore[assignment]
 import webview
 from PIL import Image
 from webview.dom import DOMEventHandler
@@ -1625,9 +1628,9 @@ class AppBridge(GalleryBridgeMixin):
         return self._cleaner.empty_trash()
 
 
-def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | None:
+def _setup_tray(bridge: AppBridge, window: webview.Window) -> Any:
     # On macOS, AppKit forbids running pystray on a background thread alongside Cocoa WKWebView.
-    if platform.system() == "Darwin":
+    if platform.system() == "Darwin" or pystray is None:
         return None
     try:
         icon_path = get_resource_base() / "assets" / "icon.png"

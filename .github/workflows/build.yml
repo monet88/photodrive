@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
   pull_request:
   push:
-    branches: ["**"]
+    branches: ["main"]
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test-python:
@@ -39,6 +39,9 @@ jobs:
 
   build-windows:
     needs: [test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +86,9 @@ jobs:
 
   build-macos-arm64:
     needs: [test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,6 +123,9 @@ jobs:
 
   build-macos-intel:
     needs: [test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4

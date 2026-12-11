@@ -11,7 +11,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from core.uploader import DriveExplorer
-from main import AppBridge
 from tests.browser_harness import PhotoDriveBrowserHarness, default_initial_state
 
 
@@ -97,6 +96,8 @@ def test_list_folder_uses_page_size_1000_and_streams_pages():
 
 
 def test_explorer_list_load_seq_streaming_and_cancellation():
+    from main import AppBridge
+
     bridge = AppBridge.__new__(AppBridge)
     bridge._single_pane_load_lock = threading.Lock()
     bridge._single_pane_load_seq = 0
@@ -164,6 +165,8 @@ def test_explorer_list_load_seq_streaming_and_cancellation():
 
 
 def test_dual_pane_isolation_stream_pages_false():
+    from main import AppBridge
+
     bridge = AppBridge.__new__(AppBridge)
     bridge._single_pane_load_lock = threading.Lock()
     bridge._single_pane_load_seq = 5
@@ -192,6 +195,8 @@ def test_dual_pane_isolation_stream_pages_false():
 
 
 def test_explorer_fetch_thumbnails_targeted_files_get():
+    from main import AppBridge
+
     bridge = AppBridge.__new__(AppBridge)
     svc = MagicMock()
     bridge._explorer = SimpleNamespace(_require_service=MagicMock(return_value=svc))
@@ -507,3 +512,50 @@ def test_inline_card_button_excluded_from_selection_and_cross_account_root_guard
         )
         assert res["selectedAfterBtn"] == 0
         assert res["afterLen"] == res["beforeLen"]
+
+
+@pytest.mark.browser
+def test_patch_thumbnails_in_details_and_list_preserves_item_name():
+    items = [
+        {
+            "id": "raw_img",
+            "name": "DSC_0042.JPG",
+            "mimeType": "image/jpeg",
+            "is_folder": False,
+            "size": 2048,
+            "modifiedTime": "2026-12-01 10:00",
+            "modifiedTimeRaw": "2026-12-01T10:00:00.000Z",
+            "thumbnailLink": "",
+            "hasThumbnail": False,
+            "thumbnailVersion": "",
+            "shared": False,
+        }
+    ]
+    for mode in ("details", "list"):
+        with _harness_for_items(items, exp_view_mode=mode, gallery_mode=False) as h:
+            h.page.wait_for_selector("#explorerList .exp-item[data-id='raw_img']")
+            h.evaluate(
+                """() => {
+                  patchExplorerThumbnailsFromServer([{
+                    id: 'raw_img',
+                    thumbnailLink: 'https://lh3.googleusercontent.com/fresh/raw_img',
+                    hasThumbnail: true,
+                    thumbnailVersion: '2',
+                    modifiedTime: '2026-12-01 10:05',
+                    modifiedTimeRaw: '2026-12-01T10:05:00.000Z'
+                  }]);
+                }"""
+            )
+            row_state = h.evaluate(
+                """() => {
+                  const row = document.querySelector("#explorerList .exp-item[data-id='raw_img']");
+                  return {
+                    hasImg: Boolean(row && row.querySelector('img')),
+                    text: row ? row.textContent : '',
+                  };
+                }"""
+            )
+            assert row_state["hasImg"] is True
+            assert "DSC_0042.JPG" in row_state["text"]
+            assert "undefined" not in row_state["text"]
+            assert h.page_errors == []

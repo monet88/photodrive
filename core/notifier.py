@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import platform
 import subprocess
 import threading
@@ -30,14 +31,16 @@ def build_macos_osascript_command(title: str, message: str) -> list[str]:
 
 def build_windows_toast_script(title: str, message: str) -> str:
     """Build the PowerShell WinRT toast script using PhotoDrive's AppUserModelID."""
-    safe_t = title.replace("'", "''")
-    safe_m = message.replace("'", "''")
+    b64_t = base64.b64encode(str(title or "").encode("utf-8")).decode("ascii")
+    b64_m = base64.b64encode(str(message or "").encode("utf-8")).decode("ascii")
     return (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
         "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
         "$textNodes = $template.GetElementsByTagName('text');"
-        f"$textNodes.Item(0).AppendChild($template.CreateTextNode('{safe_t}')) > $null;"
-        f"$textNodes.Item(1).AppendChild($template.CreateTextNode('{safe_m}')) > $null;"
+        f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64_t}'));"
+        f"$m = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64_m}'));"
+        "$textNodes.Item(0).AppendChild($template.CreateTextNode($t)) > $null;"
+        "$textNodes.Item(1).AppendChild($template.CreateTextNode($m)) > $null;"
         "$toast = [Windows.UI.Notifications.ToastNotification]::new($template);"
         f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{WINDOWS_APP_USER_MODEL_ID}').Show($toast);"
     )

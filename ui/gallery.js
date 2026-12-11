@@ -1147,7 +1147,10 @@
   }
 
   function normalizeAccountKey(email) {
-    const raw = String(email || (_state && _state.auth && _state.auth.email) || "")
+    const ctxEmail = _ctx?.getLastAuthEmail?.() || "";
+    const liveEmail = ctxEmail && ctxEmail !== "__connected__" ? ctxEmail : "";
+    const stateEmail = (_state && _state.auth && _state.auth.email) || "";
+    const raw = String(email || liveEmail || stateEmail || "")
       .trim()
       .toLowerCase();
     const cleaned = raw.replace(/[^a-zA-Z0-9._@-]+/g, "_");
@@ -1643,6 +1646,20 @@
     });
 
     document.getElementById("settingsBtn")?.addEventListener("click", () => {
+      const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
+      if (settingCb && _settings) {
+        settingCb.checked = _settings.auto_copy_share_link !== false;
+      }
+      if (modeSelect && _settings) {
+        const curMode = _settings.local_editor_mode || "default";
+        const curPath = _settings.local_editor_path || "";
+        if (curMode === "bundle_id" && curPath && isMac) {
+          modeSelect.value = `bundle:${curPath}`;
+        } else {
+          modeSelect.value = curMode === "path" ? "path" : "default";
+        }
+        if (pathInput) pathInput.value = curPath;
+      }
       refreshEditCacheStats();
     });
   }
@@ -1667,15 +1684,16 @@
   function onSaveSettings(settings) {
     if (settings && typeof settings === "object") {
       const modal = document.getElementById("settingsModal");
+      const modalOpen = Boolean(modal && !modal.classList.contains("hidden"));
       const input = document.getElementById("pdPixelCacheMaxMbInput");
-      if (input && modal && !modal.classList.contains("hidden")) {
+      if (input && modalOpen) {
         const clamped = Math.max(100, Math.min(200, Number(input.value || 150) || 150));
         input.value = String(clamped);
         settings.pixel_cache_max_mb = clamped;
       }
       const modeSelect = document.getElementById("pdEditorModeSelect");
       const pathInput = document.getElementById("pdEditorPathInput");
-      if (modeSelect && modal && !modal.classList.contains("hidden")) {
+      if (modeSelect && modalOpen) {
         const val = modeSelect.value || "default";
         if (val.startsWith("bundle:")) {
           settings.local_editor_mode = "bundle_id";
@@ -1686,11 +1704,13 @@
         }
       }
       const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
-      if (settingCb) {
+      if (settingCb && modalOpen) {
         settings.auto_copy_share_link = Boolean(settingCb.checked);
+        _settings = settings;
+        syncAutoShareCheckboxes(_settings.auto_copy_share_link !== false, true);
+      } else {
+        _settings = settings;
       }
-      _settings = settings;
-      syncAutoShareCheckboxes(_settings.auto_copy_share_link !== false, true);
     }
   }
 
@@ -1722,7 +1742,10 @@
 
   // --- 2. Backend Events & Account Switching ---
   function onBackendEvent(type, payload) {
-    if (type === "explorer_op" && payload && payload.op === "trash") {
+    if (type === "auth" && payload && typeof payload === "object") {
+      _state = _state || {};
+      _state.auth = Object.assign({}, _state.auth || {}, payload);
+    } else if (type === "explorer_op" && payload && payload.op === "trash") {
       if (payload.busy) {
         showProgressToast(payload.message || "Đang xoá...");
       } else if (!_undoState) {
@@ -1763,7 +1786,15 @@
     }
   }
 
-  function onAccountChanged(_newEmail, _prevEmail) {
+  function onAccountChanged(newEmail, _prevEmail) {
+    _state = _state || {};
+    _state.auth = _state.auth || {};
+    _state.auth.connected = Boolean(newEmail);
+    if (!newEmail) {
+      _state.auth.email = "";
+    } else if (newEmail !== "__connected__") {
+      _state.auth.email = String(newEmail);
+    }
     // Keep _undoState intact across account switches so Undo restores on the originating account.
     if (_ctx?.getLightboxState?.()?.open) {
       _ctx?.closeStudioLightbox?.();

@@ -329,6 +329,7 @@ class DriveCleaner:
         self._account_email = (getattr(auth, "get_active_email", lambda: "")() or "").strip().lower()
         self._cache_path = self._resolve_account_cache_path(self._account_email)
         self._cache_loaded = False
+        self._account_gen = 0
 
     def _resolve_account_cache_path(self, email: str) -> Path:
         if self._explicit_cache_path:
@@ -340,16 +341,20 @@ class DriveCleaner:
         acc_cache = cfg_dir / f"cleaner_cache_{clean_email}.json.gz"
         if not acc_cache.exists() and self._default_cache_path.exists():
             try:
-                import shutil
-                shutil.copy2(self._default_cache_path, acc_cache)
-            except Exception:
-                pass
+                os.replace(self._default_cache_path, acc_cache)
+            except OSError:
+                try:
+                    import shutil
+                    shutil.move(str(self._default_cache_path), str(acc_cache))
+                except Exception:
+                    pass
         return acc_cache
 
     def switch_account(self, email: str) -> None:
         """Switch in-memory & on-disk cleaner index to the specified Google account."""
         new_path = self._resolve_account_cache_path(email)
         with self._lock:
+            self._account_gen += 1
             self._cancel_event.set()
             self._raw_items = []
             self._quota_info = {}
@@ -372,12 +377,17 @@ class DriveCleaner:
         root_id: Optional[str],
         result: Optional[dict[str, Any]],
         change_token: str = "",
+        cache_path: Optional[Path] = None,
     ) -> None:
         if not result:
             return
+        target_path = cache_path
+        if target_path is None:
+            with self._lock:
+                target_path = self._cache_path
+        tmp_path = target_path.with_name(f"{target_path.name}.tmp.{uuid.uuid4().hex}")
         try:
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self._cache_path.with_name(f"{self._cache_path.name}.tmp.{uuid.uuid4().hex}")
+            target_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "version": 2,
                 "root_id": root_id,
@@ -386,12 +396,15 @@ class DriveCleaner:
                 "raw_items": raw_items,
                 "result": result,
             }
-            with _get_cache_path_lock(self._cache_path):
+            with _get_cache_path_lock(target_path):
                 with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=4) as f:
                     json.dump(payload, f, ensure_ascii=False)
-                os.replace(tmp_path, self._cache_path)
+                os.replace(tmp_path, target_path)
         except Exception:
-            pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _ensure_cache_loaded(self) -> None:
         with self._lock:
@@ -812,6 +825,8 @@ class DriveCleaner:
                 return {"ok": False, "error": "Đang quét dung lượng, vui lòng chờ..."}
             self._scanning = True
             self._cancel_event.clear()
+            scan_gen = self._account_gen
+            scan_cache_path = self._cache_path
             snap_items = list(self._raw_items)
             snap_token = self._change_token
             snap_root = self._root_id
@@ -852,6 +867,9 @@ class DriveCleaner:
                 result = analyze_drive_items(items, quota_info=quota, root_id=root_id)
                 result["scan_mode"] = "delta" if used_delta else "full"
                 with self._lock:
+                    if self._cancel_event.is_set() or self._account_gen != scan_gen:
+                        self.on_event("cleaner_state", {"stage": "cancelled"})
+                        return
                     self._raw_items = items
                     self._quota_info = quota
                     self._root_id = root_id
@@ -859,7 +877,7 @@ class DriveCleaner:
                     self._last_result = result
                     self._search_dirty = True
                     self._cache_loaded = True
-                self._save_cache(items, quota, root_id, result, change_token=new_token)
+                self._save_cache(items, quota, root_id, result, change_token=new_token, cache_path=scan_cache_path)
                 self.on_event("cleaner_state", {"stage": "done", "result": result, "mode": result["scan_mode"]})
             except Exception as exc:
                 self.on_event("cleaner_state", {"stage": "error", "error": str(exc)})
@@ -877,6 +895,10 @@ class DriveCleaner:
 
         def _worker() -> None:
             self._ensure_cache_loaded()
+            with self._lock:
+                op_gen = self._account_gen
+                op_cache_path = self._cache_path
+                size_map = {it.get("id"): int(it.get("size") or it.get("quotaBytesUsed") or 0) for it in self._raw_items}
             self.on_event(
                 "cleaner_state",
                 {"stage": "trashing", "done": 0, "total": len(ids)},
@@ -884,7 +906,6 @@ class DriveCleaner:
             trashed_ids: set[str] = set()
             trashed_bytes = 0
             err_msg = ""
-            size_map = {it.get("id"): int(it.get("size") or it.get("quotaBytesUsed") or 0) for it in self._raw_items}
 
             def _trash_one(fid: str) -> tuple[str, bool, str]:
                 try:
@@ -915,6 +936,8 @@ class DriveCleaner:
                     )
 
             with self._lock:
+                if self._account_gen != op_gen:
+                    return
                 if trashed_ids and self._raw_items:
                     self._raw_items = [it for it in self._raw_items if it.get("id") not in trashed_ids]
                     self._search_dirty = True
@@ -933,7 +956,14 @@ class DriveCleaner:
                 snap_token = self._change_token
 
             if trashed_ids and updated_res:
-                self._save_cache(snap_items, snap_quota, snap_root, updated_res, change_token=snap_token)
+                self._save_cache(
+                    snap_items,
+                    snap_quota,
+                    snap_root,
+                    updated_res,
+                    change_token=snap_token,
+                    cache_path=op_cache_path,
+                )
 
             self.on_event(
                 "cleaner_state",

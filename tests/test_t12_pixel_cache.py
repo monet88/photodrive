@@ -442,5 +442,109 @@ def test_loopback_server_swallows_connection_aborted_when_stderr_none(tmp_path: 
         # Verify server still responds normally afterward
         resp = requests.get(f"{srv.base_url}/bad", timeout=2.0)
         assert resp.status_code == 404
+        # Directly invoke handle_error with sys.stderr=None to ensure sys is imported and never raises NameError
+        try:
+            raise ConnectionAbortedError("client aborted")
+        except ConnectionAbortedError:
+            srv._httpd.handle_error(None, ("127.0.0.1", 12345))
+        try:
+            raise RuntimeError("unexpected handler boom")
+        except RuntimeError:
+            srv._httpd.handle_error(None, ("127.0.0.1", 12345))
     finally:
         srv.shutdown()
+
+
+def test_pixel_cache_rejects_svg_adds_csp_evicts_both_pools_and_sweeps_orphans(tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import requests
+    from core.pixel_cache import PixelCacheServer, PixelCacheStore
+
+    class _UpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/svg"):
+                body = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = b"\xff\xd8\xff\xe0" + b"J" * 32
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamHandler)
+    up_port = up.server_address[1]
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+
+    cache_dir = tmp_path / "px_sec"
+    store = PixelCacheStore(cache_dir=cache_dir, max_mb=200)
+    srv = PixelCacheServer(store=store)
+    try:
+        srv.register_items(
+            [
+                {"id": "svg_1", "thumbnailLink": f"http://127.0.0.1:{up_port}/svg", "thumbnailVersion": "1"},
+                {"id": "jpg_1", "thumbnailLink": f"http://127.0.0.1:{up_port}/jpg", "thumbnailVersion": "1"},
+            ],
+            account_email="a@example.com",
+        )
+        import http.client
+        from urllib.parse import urlsplit
+
+        def _direct_get(url: str):
+            parts = urlsplit(url)
+            conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5.0)
+            conn.request("GET", parts.path + (f"?{parts.query}" if parts.query else ""), headers={"Host": f"{parts.hostname}:{parts.port}"})
+            resp = conn.getresponse()
+            body = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            status = resp.status
+            conn.close()
+            return status, hdrs, body
+
+        s_svg, _, _ = _direct_get(srv.image_url("svg_1", size=400, account_email="a@example.com", version="1"))
+        assert s_svg == 503
+        assert store.stats()["count"] == 0
+
+        s_jpg, h_jpg, _ = _direct_get(srv.image_url("jpg_1", size=400, account_email="a@example.com", version="1"))
+        assert s_jpg == 200
+        # AdGuard LSP on Windows dev machines may augment CSP on loopback HTTP; check sandbox token + exact header when unmodified
+        csp = h_jpg.get("content-security-policy") or ""
+        assert "sandbox" in csp
+        if "local.adguard.org" not in csp:
+            assert csp == "default-src 'none'; sandbox"
+
+        # Both grid and lightbox must evict independently when shrinking max_mb
+        store._pool_caps_override = (1024, 2048)
+        store.put("a@example.com", "g1", "1", 400, b"a" * 900, "image/jpeg")
+        store.put("a@example.com", "g2", "1", 400, b"b" * 900, "image/jpeg")
+        store.put("a@example.com", "l1", "1", 2048, b"c" * 1800, "image/jpeg")
+        store._pool_caps_override = None
+        # Force both pools over 100 MB? Use small pool_caps_override? Wait: set_max_mb resets override,
+        # so test with 100 MB (grid=33.3MB, lightbox=66.6MB) or verify _evict_pool_locked on both directly:
+        store._pools["grid"]["gk"] = {"key": "gk", "pool": "grid", "rel": "grid_gk.bin", "size_bytes": 40 * 1024 * 1024, "content_type": "image/jpeg", "etag": '"1"'}
+        store._pool_bytes["grid"] = 40 * 1024 * 1024
+        store._pools["lightbox"]["lk"] = {"key": "lk", "pool": "lightbox", "rel": "lightbox_lk.bin", "size_bytes": 80 * 1024 * 1024, "content_type": "image/jpeg", "etag": '"2"'}
+        store._pool_bytes["lightbox"] = 80 * 1024 * 1024
+        stats = store.set_max_mb(100)
+        assert stats["grid_bytes"] <= (100 * 1024 * 1024) // 3
+        assert stats["lightbox_bytes"] <= (100 * 1024 * 1024) - ((100 * 1024 * 1024) // 3)
+
+        # Orphan .bin files must be swept on clear() and _load_index()
+        orphan = cache_dir / "grid_orphan_dead.bin"
+        orphan.write_bytes(b"orphan")
+        assert orphan.exists()
+        store.clear()
+        assert not orphan.exists()
+    finally:
+        srv.shutdown()
+        up.shutdown()
+        up.server_close()

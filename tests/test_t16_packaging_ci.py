@@ -82,6 +82,44 @@ def test_notifier_windows_uses_photodrive_app_user_model_id(monkeypatch: pytest.
     assert "Drive Downloader" not in ps_script
 
 
+def test_notifier_windows_neutralizes_unicode_smart_quote_injection():
+    import base64
+    import platform
+    import re
+    import subprocess
+    import core.notifier as notifier
+
+    evil_title = "Shoot\u2019)); Write-Output PWNED; #"
+    evil_msg = "Client\u2018s \u2019Photo\u2019 'test'\r\nLine 2"
+    ps_script = notifier.build_windows_toast_script(evil_title, evil_msg)
+
+    assert "Write-Output" not in ps_script
+    assert "PWNED" not in ps_script
+    assert "\u2019" not in ps_script
+    b64_matches = re.findall(r"FromBase64String\('([^']+)'\)", ps_script)
+    assert len(b64_matches) == 2
+    assert base64.b64decode(b64_matches[0]).decode("utf-8") == evil_title
+    assert base64.b64decode(b64_matches[1]).decode("utf-8") == evil_msg
+
+    if platform.system() == "Windows":
+        check_cmd = (
+            "$errs = $null; "
+            "$ast = [System.Management.Automation.Language.Parser]::ParseInput($env:PD_PS_TEST, [ref]$null, [ref]$errs); "
+            "if ($errs.Count -gt 0) { Write-Error ('PARSE_ERRORS=' + $errs.Count); exit 1 }; "
+            "Write-Output 'AST_OK'"
+        )
+        env = dict(**__import__("os").environ, PD_PS_TEST=ps_script)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", check_cmd],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+        assert proc.returncode == 0
+        assert "AST_OK" in proc.stdout
+
+
 def test_installer_iss_stamps_matching_app_user_model_id():
     import core.notifier as notifier
 
@@ -159,10 +197,17 @@ def test_build_yml_gates_packaging_with_python_and_browser_tests():
     for forbidden_node in ("setup-node", "npm ", "npx ", "package.json", "node-version"):
         assert forbidden_node not in tb
 
-    # Packaging jobs gated on both test jobs, and macos-arm64 is strict
+    # Packaging jobs gated on both test jobs + trusted refs, workflow-level read-only permissions
+    top_header = yml.split("\njobs:\n", 1)[0]
+    assert "contents: read" in top_header
+    assert "contents: write" not in top_header
+    assert 'branches: ["**"]' not in top_header
+
     for pkg_job in ("build-windows", "build-macos-arm64", "build-macos-intel"):
         assert pkg_job in job_blocks
         assert "needs: [test-python, test-browser]" in job_blocks[pkg_job]
+        assert "startsWith(github.ref, 'refs/tags/v')" in job_blocks[pkg_job]
+        assert "workflow_dispatch" in job_blocks[pkg_job]
 
     assert "continue-on-error: true" not in job_blocks["build-macos-arm64"]
 

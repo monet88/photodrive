@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-from playwright.sync_api import Page, sync_playwright
+if TYPE_CHECKING:
+    from playwright.sync_api import Page
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INDEX_URL = (REPO_ROOT / "ui" / "index.html").as_uri()
@@ -96,6 +97,8 @@ class PhotoDriveBrowserHarness:
         self.console_errors: list[str] = []
 
     def __enter__(self) -> "PhotoDriveBrowserHarness":
+        from playwright.sync_api import sync_playwright
+
         self._pw_cm = sync_playwright()
         self._pw = self._pw_cm.__enter__()
         self._browser = self._pw.chromium.launch(headless=True)

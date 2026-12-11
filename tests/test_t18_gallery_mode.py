@@ -347,3 +347,44 @@ def test_special_views_and_cached_search_trash_hygiene():
         assert drives_ui == {"toggleHidden": True, "shareHidden": True}
 
 
+@pytest.mark.browser
+def test_account_switch_updates_proxy_thumbnail_account_key():
+    state = default_initial_state()
+    state["gallery_proxy"] = {"base_url": "http://127.0.0.1:45555", "token": "tok123"}
+    items = [
+        {
+            "id": "p1",
+            "name": "photo.jpg",
+            "mimeType": "image/jpeg",
+            "is_folder": False,
+            "size": 1024,
+            "modifiedTime": "2026-12-01 10:00",
+            "modifiedTimeRaw": "2026-12-01T10:00:00.000Z",
+            "thumbnailLink": "https://lh3.googleusercontent.com/p1",
+            "hasThumbnail": True,
+            "thumbnailVersion": "1",
+        }
+    ]
+    with PhotoDriveBrowserHarness(
+        initial_state=state,
+        api_responses={
+            "explorer_list": {
+                "ok": True,
+                "data": {"folder_id": "root", "folder_name": "My Drive", "parents": [], "is_trash": False, "items": items},
+            }
+        },
+    ) as h:
+        h.page.wait_for_selector("#explorerList .exp-item[data-id='p1'] img")
+        src_before = h.evaluate("() => document.querySelector('#explorerList .exp-item img').getAttribute('src')")
+        assert "photodrive%40example.com" in src_before
+
+        h.emit_backend_event("auth", {"connected": True, "email": "second@example.com"})
+        h.page.wait_for_function(
+            "() => document.querySelector('#explorerList .exp-item img')?.getAttribute('src')?.includes('second%40example.com')"
+        )
+        src_after = h.evaluate("() => document.querySelector('#explorerList .exp-item img').getAttribute('src')")
+        assert "second%40example.com" in src_after
+        assert "photodrive%40example.com" not in src_after
+        assert h.page_errors == []
+
+

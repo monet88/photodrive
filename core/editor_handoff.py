@@ -93,6 +93,11 @@ def sanitize_edit_segment(name: str, fallback: str = "untitled", max_bytes: int 
     return cleaned or fallback
 
 
+def _sanitize_id_tag(raw_id: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw_id or "")).strip("._-")
+    return cleaned[:6] or fallback
+
+
 def build_edit_cache_target(
     *,
     cache_root: Path,
@@ -104,8 +109,8 @@ def build_edit_cache_target(
     max_total_chars: int = _WINDOWS_MAX_PATH_BUDGET,
 ) -> Path:
     """Build a collision-safe, MAX_PATH-budgeted destination path inside Edit Cache."""
-    fid_tag = (file_id or "file")[:6]
-    dir_tag = (folder_id or "root")[:6]
+    fid_tag = _sanitize_id_tag(file_id, "file")
+    dir_tag = _sanitize_id_tag(folder_id, "root")
 
     root_str = str(cache_root).rstrip("\\/")
     if root_str.startswith("\\\\?\\"):
@@ -135,14 +140,18 @@ def build_edit_cache_target(
         owner = existing_owner_fn(candidate)
         if owner is not None and owner != file_id:
             base, ext = os.path.splitext(file_seg)
+            safe_ext = re.sub(r"[^A-Za-z0-9._-]+", "_", ext).rstrip(" .")
             suffix = f"_{fid_tag}"
-            max_stem = max(4, file_budget - len(ext) - len(suffix))
+            max_stem = max(4, file_budget - len(safe_ext) - len(suffix))
             disambig = sanitize_edit_segment(
-                f"{base[:max_stem].rstrip(' .')}{suffix}{ext}",
-                fallback=f"file{suffix}{ext}",
+                f"{base[:max_stem].rstrip(' .')}{suffix}{safe_ext}",
+                fallback=f"file{suffix}{safe_ext}",
                 max_bytes=file_budget,
             )
             candidate = folder_dir / disambig
+
+    if not candidate.resolve().is_relative_to(clean_root.resolve()):
+        raise ValueError("Edit Cache path escaped cache root.")
 
     return candidate
 
@@ -300,13 +309,13 @@ class EditCacheIndex:
             return dict(entry) if isinstance(entry, dict) else None
 
     def find_owner_for_path(self, candidate: Path) -> str | None:
-        norm = _clean_abs_path(candidate) if candidate.exists() else str(candidate)
+        norm = _clean_abs_path(candidate)
         with self._lock:
             for entry in self._entries.values():
                 if not isinstance(entry, dict):
                     continue
                 lp = str(entry.get("local_path") or "")
-                if lp and os.path.normcase(lp) == os.path.normcase(norm):
+                if lp and os.path.normcase(_clean_abs_path(lp)) == os.path.normcase(norm):
                     return str(entry.get("file_id") or "")
         return None
 
@@ -651,7 +660,7 @@ class EditorHandoffManager:
                 "file_id": resolved["id"],
                 "target_id": target_id,
                 "account_email": acct_email,
-                "local_path": str(dest_path),
+                "local_path": _clean_abs_path(dest_path),
                 "drive_md5": str(resolved.get("md5Checksum") or ""),
                 "local_md5": local_md5,
                 "modified_time_raw": str(resolved.get("modifiedTimeRaw") or resolved.get("modifiedTime") or ""),
@@ -704,6 +713,14 @@ class EditorHandoffManager:
             to_reveal_local: list[Path] = []
             to_download: list[tuple[dict[str, Any], Path]] = []
 
+            planned_owners: dict[str, str] = {}
+
+            def _find_owner(candidate: Path) -> str | None:
+                norm = os.path.normcase(_clean_abs_path(candidate))
+                if norm in planned_owners:
+                    return planned_owners[norm]
+                return index.find_owner_for_path(candidate)
+
             for it in resolved_items:
                 fid = it["id"]
                 entry = index.get(acct_email, fid)
@@ -716,8 +733,15 @@ class EditorHandoffManager:
                         folder_name=str(it.get("parent_name") or "My Drive"),
                         file_id=fid,
                         filename=str(it.get("name") or "untitled"),
-                        existing_owner_fn=index.find_owner_for_path,
+                        existing_owner_fn=_find_owner,
                     )
+                    # Guard against two uncached items in the same batch sharing a 6-char id prefix.
+                    dup_n = 2
+                    while (_find_owner(dest) not in (None, fid)) and dup_n < 1000:
+                        base, ext = os.path.splitext(dest.name)
+                        dest = dest.with_name(f"{base}_{dup_n}{ext}")
+                        dup_n += 1
+                planned_owners[os.path.normcase(_clean_abs_path(dest))] = fid
 
                 choice = res_map.get(fid)
                 if choice == "open_local" and dest.is_file():

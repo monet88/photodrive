@@ -1904,15 +1904,16 @@ function patchExplorerThumbnailsFromServer(freshItems) {
   }
   document.querySelectorAll("#explorerList .exp-item").forEach((el) => {
     const f = freshById.get(el.dataset.id);
-    if (!f || !f.thumbnailLink || f.is_folder) return;
+    const merged = expItemsById.get(el.dataset.id);
+    if (!f || !merged || !merged.thumbnailLink || merged.is_folder) return;
     const box = el.querySelector(".exp-thumb-box");
     if (box && !box.querySelector("img")) {
-      box.innerHTML = renderThumbHtml(f, false);
+      box.innerHTML = renderThumbHtml(merged, false);
     } else if (!box && (expViewMode === "details" || expViewMode === "list")) {
       // List / details rows have small inline img/span; skip flicker unless missing img
       if (!el.querySelector("img")) {
         const tmp = document.createElement("div");
-        tmp.innerHTML = renderExplorerItemHtml(f).trim();
+        tmp.innerHTML = renderExplorerItemHtml(merged).trim();
         if (tmp.firstElementChild) el.replaceWith(tmp.firstElementChild);
       }
     }

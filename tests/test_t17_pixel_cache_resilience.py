@@ -603,3 +603,73 @@ def test_seam3_503_transient_error_retry_tile_vs_no_thumb_placeholder(tmp_path: 
             assert img.is_visible()
     finally:
         server.shutdown()
+
+
+def test_drive_auth_remove_account_during_refresh_and_revoked_quarantine(tmp_path: Path, monkeypatch):
+    import threading
+    from google.auth.exceptions import RefreshError
+    import core.config as cfg
+    from core.drive_auth import DriveAuthManager
+
+    monkeypatch.setattr(cfg, "get_config_dir", lambda: tmp_path)
+    mgr = DriveAuthManager(project_root=tmp_path)
+    tp = mgr._account_token_path("race@example.com")
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    tp.write_text("{}", encoding="utf-8")
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowCreds:
+        expired = True
+        valid = False
+        refresh_token = "rt"
+        token = "new_tok"
+
+        def refresh(self, _req):
+            started.set()
+            release.wait(timeout=3.0)
+            self.expired = False
+            self.valid = True
+
+        def to_json(self):
+            return '{"token": "new_tok"}'
+
+    with mgr._lock:
+        mgr._active_email = "race@example.com"
+        mgr._creds = _SlowCreds()
+        mgr._account_creds["race@example.com"] = mgr._creds
+        mgr._account_order = ["race@example.com"]
+
+    res_box = {}
+    t = threading.Thread(target=lambda: res_box.__setitem__("tok", mgr.get_access_token_for_account("race@example.com")), daemon=True)
+    t.start()
+    assert started.wait(timeout=2.0)
+
+    mgr.remove_account("race@example.com")
+    release.set()
+    t.join(timeout=2.0)
+
+    assert res_box["tok"] is None
+    assert not tp.exists()
+
+    # Revoked non-active account should quarantine token file so subsequent reads do zero network refreshes
+    rev_tp = mgr._account_token_path("rev@example.com")
+    rev_tp.write_text("{}", encoding="utf-8")
+    refresh_calls = {"n": 0}
+
+    class _RevokedCreds:
+        expired = True
+        valid = False
+        refresh_token = "rt"
+        token = None
+
+        def refresh(self, _req):
+            refresh_calls["n"] += 1
+            raise RefreshError("invalid_grant: Token has been expired or revoked.")
+
+    monkeypatch.setattr(mgr, "_load_creds_file", lambda p, persist_email="", allow_refresh=True: _RevokedCreds())
+    assert mgr.get_access_token_for_account("rev@example.com") is None
+    assert not rev_tp.exists()
+    assert mgr.get_access_token_for_account("rev@example.com") is None
+    assert refresh_calls["n"] == 1

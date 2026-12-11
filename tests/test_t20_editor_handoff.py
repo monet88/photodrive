@@ -706,4 +706,65 @@ class TestEditorHandoffUI:
             assert h.console_errors == []
 
 
+def test_editor_handoff_sanitizes_traversal_folder_id_and_disambiguates_same_batch_duplicates(tmp_path: Path):
+    from types import SimpleNamespace
+    from core.editor_handoff import EditorHandoffManager, build_edit_cache_target
+
+    cache_root = tmp_path / "edit_cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    evil = build_edit_cache_target(
+        cache_root=cache_root,
+        folder_id="/../../escape",
+        folder_name="Wedding",
+        file_id="../bad",
+        filename="photo.jpg",
+    )
+    assert evil.resolve().is_relative_to(cache_root.resolve())
+
+    class _FakeResp:
+        def __init__(self, data: bytes):
+            self.status_code = 200
+            self.headers = {}
+            self._data = data
+        def iter_content(self, chunk_size=65536):
+            yield self._data
+        def close(self):
+            pass
+
+    class _FakeSession:
+        def get(self, url, **_kw):
+            return _FakeResp(b"FILE_A" if "id_aaa" in url else b"FILE_B")
+        def close(self):
+            pass
+
+    launched = []
+
+    class _FakeRunner:
+        system = "Windows"
+        def popen(self, cmd, **_kw):
+            launched.append(cmd[-1])
+        def startfile(self, path):
+            launched.append(path)
+
+    mgr = EditorHandoffManager(
+        auth=SimpleNamespace(get_active_email=lambda: "u@example.com", get_access_token_for_account=lambda _e: "tok"),
+        settings={"edit_cache_dir": str(cache_root)},
+        session_factory=lambda: _FakeSession(),
+        runner=_FakeRunner(),
+    )
+    res = mgr.handoff_batch(
+        [
+            {"id": "id_aaa_1", "name": "IMG_0001.JPG", "mimeType": "image/jpeg", "parent_id": "fld1", "parent_name": "Shoot", "size": 6},
+            {"id": "id_bbb_2", "name": "IMG_0001.JPG", "mimeType": "image/jpeg", "parent_id": "fld1", "parent_name": "Shoot", "size": 6},
+        ]
+    )
+    assert res["ok"] is True
+    assert len(res["launched"]) == 2
+    assert len(set(res["launched"])) == 2
+    p_a, p_b = Path(res["launched"][0]), Path(res["launched"][1])
+    assert p_a.read_bytes() != p_b.read_bytes()
+    assert len(launched) == 2
+    assert len(set(launched)) == 2
+
+
 

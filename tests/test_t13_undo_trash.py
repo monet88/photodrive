@@ -486,3 +486,51 @@ def test_browser_permanent_delete_dismisses_undo_toast():
         page.evaluate("() => window.onBackendEvent('explorer_permanent_delete', { action: 'explorer_empty_trash' })")
         assert not page.locator("#pdUndoToast").is_visible()
 
+
+def test_cleaner_switch_account_cancels_inflight_scan_and_moves_legacy_cache_once(tmp_path: Path, monkeypatch):
+    import threading
+    from core.cleaner import DriveCleaner
+    import core.config as cfg
+
+    monkeypatch.setattr(cfg, "get_config_dir", lambda: tmp_path)
+    legacy = tmp_path / "cleaner_cache.json.gz"
+    import gzip, json
+    with gzip.open(legacy, "wt", encoding="utf-8") as f:
+        json.dump({"version": 2, "raw_items": [{"id": "leg_1", "name": "legacy.jpg", "parents": []}], "quota_info": {}, "result": {"total_files": 1}}, f)
+
+    class _FakeAuth:
+        config_dir = tmp_path
+        def get_active_email(self):
+            return "a@example.com"
+        def get_access_token(self):
+            return "tok"
+
+    cleaner = DriveCleaner(auth=_FakeAuth(), on_event=lambda *_a: None)
+    assert (tmp_path / "cleaner_cache_a@example.com.json.gz").exists()
+    assert not legacy.exists()
+
+    entered_scan = threading.Event()
+    release_scan = threading.Event()
+    monkeypatch.setattr(cleaner, "_api_request", lambda *a, **kw: {"storageQuota": {}, "id": "root"})
+    monkeypatch.setattr(cleaner, "_fetch_change_start_token", lambda: "tok2")
+
+    def _slow_scan():
+        entered_scan.set()
+        release_scan.wait(timeout=3.0)
+        return [{"id": "a_only", "name": "secret_a.jpg", "parents": []}]
+
+    monkeypatch.setattr(cleaner, "_scan_all_items_parallel", _slow_scan)
+    cleaner.start_scan(force_full=True)
+    assert entered_scan.wait(timeout=2.0)
+
+    cleaner.switch_account("b@example.com")
+    release_scan.set()
+    import time
+    for _ in range(50):
+        if not cleaner._scanning:
+            break
+        time.sleep(0.02)
+
+    assert not (tmp_path / "cleaner_cache_b@example.com.json.gz").exists()
+    assert cleaner._raw_items == []
+

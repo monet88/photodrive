@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import uuid
@@ -31,6 +32,15 @@ _TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
 _FALLBACK_STATUSES = {400, 403, 404, 410}
 _EXPIRED_THUMB_STATUSES = {403, 404, 410}
 _QUOTA_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+_ALLOWED_IMAGE_CONTENT_TYPES = {
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/avif",
+}
 _IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
     ".heic", ".heif", ".cr2", ".cr3", ".arw", ".nef", ".dng", ".raf",
@@ -167,6 +177,7 @@ class PixelCacheStore:
             "lightbox": OrderedDict(),
         }
         self._pool_bytes: dict[str, int] = {"grid": 0, "lightbox": 0}
+        self._clear_gen = 0
         self._sweep_orphan_temps()
         self._load_index()
 
@@ -201,20 +212,41 @@ class PixelCacheStore:
     def normalize_account(self, account_email: str = "") -> str:
         return normalize_account_key(account_email, auth=self._auth)
 
+    def _sweep_orphan_blobs_locked(self) -> None:
+        referenced = {
+            str(rec.get("rel") or "")
+            for pool in ("grid", "lightbox")
+            for rec in self._pools[pool].values()
+            if rec.get("rel")
+        }
+        try:
+            for item in self.cache_dir.iterdir():
+                if item.suffix == ".bin" and item.is_file() and item.name not in referenced:
+                    try:
+                        item.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
     def _load_index(self) -> None:
         with self._lock:
             self._pools = {"grid": OrderedDict(), "lightbox": OrderedDict()}
             self._pool_bytes = {"grid": 0, "lightbox": 0}
             if not self._index_path.exists():
+                self._sweep_orphan_blobs_locked()
                 return
             try:
                 data = json.loads(self._index_path.read_text(encoding="utf-8"))
             except Exception:
+                self._sweep_orphan_blobs_locked()
                 return
             if not isinstance(data, dict):
+                self._sweep_orphan_blobs_locked()
                 return
             entries = data.get("entries")
             if not isinstance(entries, list):
+                self._sweep_orphan_blobs_locked()
                 return
             for entry in entries:
                 if not isinstance(entry, dict):
@@ -231,19 +263,23 @@ class PixelCacheStore:
                     size_bytes = blob_path.stat().st_size
                 except OSError:
                     continue
+                raw_ctype = str(entry.get("content_type") or "image/jpeg").split(";")[0].strip().lower()
+                safe_ctype = raw_ctype if raw_ctype in _ALLOWED_IMAGE_CONTENT_TYPES else "image/jpeg"
                 rec = {
                     "key": key,
                     "pool": pool,
                     "rel": rel,
                     "size_bytes": size_bytes,
-                    "content_type": str(entry.get("content_type") or "image/jpeg"),
+                    "content_type": safe_ctype,
                     "etag": str(entry.get("etag") or f'"{key[:16]}"'),
                 }
                 self._pools[pool][key] = rec
                 self._pool_bytes[pool] += size_bytes
-            evicted = self._evict_pool_locked("grid") or self._evict_pool_locked("lightbox")
-            if evicted:
+            evicted_grid = self._evict_pool_locked("grid")
+            evicted_lb = self._evict_pool_locked("lightbox")
+            if evicted_grid or evicted_lb:
                 self._persist_index_locked()
+            self._sweep_orphan_blobs_locked()
 
     def _persist_index_locked(self) -> None:
         entries = list(self._pools["grid"].values()) + list(self._pools["lightbox"].values())
@@ -269,8 +305,9 @@ class PixelCacheStore:
         with self._lock:
             self._max_mb = clamp_pixel_cache_mb(max_mb)
             self._pool_caps_override = None
-            changed = self._evict_pool_locked("grid") or self._evict_pool_locked("lightbox")
-            if changed:
+            evicted_grid = self._evict_pool_locked("grid")
+            evicted_lb = self._evict_pool_locked("lightbox")
+            if evicted_grid or evicted_lb:
                 self._persist_index_locked()
             return self._stats_locked()
 
@@ -308,27 +345,43 @@ class PixelCacheStore:
         etag = f'"{hashlib.sha256(data).hexdigest()[:32]}"'
         rel = f"{pool}_{key}.bin"
         blob_path = self.cache_dir / rel
-        cap = self._cap_for_pool(pool)
+        with self._lock:
+            start_gen = self._clear_gen
+            cap = self._cap_for_pool(pool)
         if len(data) > cap:
             return etag
 
-        _atomic_write_bytes(blob_path, data)
-        with self._lock:
-            existing = self._pools[pool].pop(key, None)
-            if existing:
-                self._pool_bytes[pool] = max(0, self._pool_bytes[pool] - int(existing.get("size_bytes") or 0))
-            rec = {
-                "key": key,
-                "pool": pool,
-                "rel": rel,
-                "size_bytes": len(data),
-                "content_type": content_type,
-                "etag": etag,
-            }
-            self._pools[pool][key] = rec
-            self._pool_bytes[pool] += len(data)
-            self._evict_pool_locked(pool)
-            self._persist_index_locked()
+        tmp_path = self.cache_dir / f"{rel}.tmp.{uuid.uuid4().hex}"
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            with tmp_path.open("wb") as fh:
+                fh.write(data)
+            with self._lock:
+                if self._clear_gen != start_gen or len(data) > self._cap_for_pool(pool):
+                    tmp_path.unlink(missing_ok=True)
+                    return etag
+                os.replace(tmp_path, blob_path)
+                existing = self._pools[pool].pop(key, None)
+                if existing:
+                    self._pool_bytes[pool] = max(0, self._pool_bytes[pool] - int(existing.get("size_bytes") or 0))
+                rec = {
+                    "key": key,
+                    "pool": pool,
+                    "rel": rel,
+                    "size_bytes": len(data),
+                    "content_type": content_type,
+                    "etag": etag,
+                }
+                self._pools[pool][key] = rec
+                self._pool_bytes[pool] += len(data)
+                self._evict_pool_locked(pool)
+                self._persist_index_locked()
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return etag
 
     def _stats_locked(self) -> dict[str, int]:
@@ -348,6 +401,7 @@ class PixelCacheStore:
 
     def clear(self) -> dict[str, int]:
         with self._lock:
+            self._clear_gen += 1
             for pool in ("grid", "lightbox"):
                 for rec in self._pools[pool].values():
                     blob_path = self.cache_dir / str(rec.get("rel") or "")
@@ -358,6 +412,7 @@ class PixelCacheStore:
                         pass
                 self._pools[pool].clear()
                 self._pool_bytes[pool] = 0
+            self._sweep_orphan_blobs_locked()
             self._persist_index_locked()
             return self._stats_locked()
 
@@ -412,6 +467,7 @@ class _PixelCacheHandler(BaseHTTPRequestHandler):
             "ETag": etag,
             "Cache-Control": "private, max-age=86400, immutable",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
             "Cross-Origin-Resource-Policy": "cross-origin",
         }
         if inm and (inm == etag or inm == "*"):
@@ -760,7 +816,7 @@ class PixelCacheServer:
                             return "fallback", resp
                         if resp.status_code == 200:
                             ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                            if not ctype.startswith("image/"):
+                            if ctype not in _ALLOWED_IMAGE_CONTENT_TYPES:
                                 return "bad_ctype", resp
                             return "ok", (resp, ctype)
                         return "other_error", resp

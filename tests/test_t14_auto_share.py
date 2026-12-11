@@ -491,5 +491,18 @@ def test_seam3_auto_share_ui_watcher_and_toasts():
         warn_text = page.locator("#photodriveToastContainer .pd-toast-warn").last.inner_text()
         assert "2 file lỗi" in warn_text
 
+        # 6. Toggling #clipWatchBtn must NOT clobber per-upload Auto-Share opt-out
+        page.locator('.mode-tab[data-tab="explorer"]').click()
+        page.locator("#expAutoShareCheck").uncheck()
+        assert page.locator("#expAutoShareCheck").is_checked() is False
+        opt_before = len(h.api_calls("gallery_set_auto_share_opt_out"))
+        page.locator('.mode-tab[data-tab="download"]').click()
+        page.locator("#clipWatchBtn").click()
+        page.locator('.mode-tab[data-tab="explorer"]').click()
+        assert page.locator("#expAutoShareCheck").is_checked() is False
+        assert page.locator("#queueAutoShareCheck").is_checked() is False
+        opt_after = h.api_calls("gallery_set_auto_share_opt_out")
+        assert len(opt_after) == opt_before
+
         assert h.page_errors == []
         assert h.console_errors == []
