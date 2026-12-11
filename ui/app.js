@@ -143,9 +143,6 @@ let previewPendingText = "";
 let previewScanSeq = 0;
 let expTreeLoaded = false;
 let isExpTrashView = false;
-let pendingUpdateInfo = null;
-let dismissedUpdateTag = "";
-let lastFocusUpdateCheck = 0;
 let treeChildrenMap = {};
 let treeExpanded = new Set(["root"]);
 let treeRootName = "Drive của tôi";
@@ -312,10 +309,6 @@ window.onBackendEvent = function (type, payload) {
     }
   } else if (type === "transfer_jobs") {
     renderTransferJobs(payload);
-  } else if (type === "update_available") {
-    showUpdateBanner(payload);
-  } else if (type === "update_progress") {
-    handleUpdateProgress(payload);
   } else if (type === "cleaner_state") {
     handleCleanerEvent(payload);
   } else if (type === "upload_conflict_prompt") {
@@ -329,57 +322,6 @@ window.onBackendEvent = function (type, payload) {
   }
   window.PhotoDriveHooks?.onBackendEvent?.(type, payload);
 };
-
-function showUpdateBanner(info, force = false) {
-  const banner = $("updateBanner");
-  if (!banner || !info || !info.has_update) return;
-  if (!force && info.tag && dismissedUpdateTag === info.tag) return;
-  pendingUpdateInfo = info;
-  const dlBtn = $("updateDownloadBtn");
-  if (dlBtn) {
-    dlBtn.disabled = false;
-    dlBtn.textContent = info.can_auto_install ? "⚡ Cập nhật ngay" : "Tải bản mới";
-  }
-  const textEl = $("updateBannerText");
-  if (textEl) textEl.textContent = `✨ Đã có bản mới DriveFlow v${info.latest_version} (hiện tại v${info.current_version})`;
-  banner.classList.remove("hidden");
-}
-
-function handleUpdateProgress(prog) {
-  const banner = $("updateBanner");
-  const textEl = $("updateBannerText");
-  const dlBtn = $("updateDownloadBtn");
-  if (!prog || !banner || !textEl || !dlBtn) return;
-  banner.classList.remove("hidden");
-  const ver = prog.version ? ` v${prog.version}` : "";
-
-  if (prog.stage === "downloading") {
-    dlBtn.disabled = true;
-    const pct = prog.percent || 0;
-    const spd = prog.speed_bps > 0 ? ` · ${formatSpeed(prog.speed_bps)}` : "";
-    const sz =
-      prog.total > 0
-        ? ` (${formatBytes(prog.downloaded)} / ${formatBytes(prog.total)}${spd})`
-        : prog.downloaded > 0
-          ? ` (${formatBytes(prog.downloaded)}${spd})`
-          : "";
-    const srcHint = prog.source ? ` [${prog.source.replace(/^Đang tải từ\s*/i, "").replace(/\.+$/, "")}]` : "";
-    textEl.textContent = `⏳ Đang tải bản cập nhật DriveFlow${ver}${srcHint}... ${pct}%${sz}`;
-    dlBtn.textContent = `Đang tải ${pct}%...`;
-  } else if (prog.stage === "switching") {
-    dlBtn.disabled = true;
-    dlBtn.textContent = "Đang đổi nguồn...";
-    textEl.textContent = `🔄 ${prog.message || "Đang kiểm tra và chuyển nguồn tải nhanh hơn..."}`;
-  } else if (prog.stage === "installing") {
-    dlBtn.disabled = true;
-    dlBtn.textContent = "Đang cài đặt...";
-    textEl.textContent = `🚀 Đã tải xong! Đang đóng app để tự động cài đặt DriveFlow${ver} và mở lại...`;
-  } else if (prog.stage === "error") {
-    dlBtn.disabled = false;
-    dlBtn.textContent = pendingUpdateInfo?.can_auto_install ? "⚡ Thử cập nhật lại" : "Tải bản mới";
-    textEl.textContent = `⚠️ Lỗi tải cập nhật: ${prog.error || "Không xác định"}`;
-  }
-}
 
 function renderAuthAccountDropdown() {
   const listEl = $("authAccountList");
@@ -2817,7 +2759,7 @@ window.addEventListener(
 
     // Handle Studio Lightbox shortcuts when open
     if ($("lightboxModal") && !$("lightboxModal").classList.contains("hidden")) {
-      if (hasNonLightboxModal() || window.PhotoDriveHooks?.hasNonLightboxModal?.()) return;
+      if (hasNonLightboxModal()) return;
       const targetEl = e.target && e.target.nodeType === 1 ? e.target : document.activeElement;
       const isTyping = Boolean(
         targetEl && (["INPUT", "SELECT", "TEXTAREA"].includes(targetEl.tagName) || targetEl.isContentEditable)
@@ -3952,36 +3894,6 @@ $("expUploadFolderBtn").addEventListener("click", async () => {
   if (res && !res.ok && res.error) alert(res.error);
 });
 
-// Auto-update banner & manual check
-$("updateDownloadBtn")?.addEventListener("click", async () => {
-  if (!pendingUpdateInfo?.download_url) return;
-  if (pendingUpdateInfo.can_auto_install) {
-    const active = await window.pywebview.api.get_active_transfers_count();
-    if (active > 0) {
-      const ok = confirm(
-        `Đang có ${active} tác vụ tải lên/xuống đang chạy.\nCập nhật sẽ tạm đóng ứng dụng rồi tự cài và mở lại DriveFlow.\n\nBạn có muốn tiếp tục cập nhật ngay không?`
-      );
-      if (!ok) return;
-    }
-    const res = await window.pywebview.api.start_auto_update(
-      pendingUpdateInfo.download_url,
-      pendingUpdateInfo.latest_version || "",
-      pendingUpdateInfo.fallback_url || ""
-    );
-    if (res && !res.ok && res.error) alert(res.error);
-  } else {
-    const res = await window.pywebview.api.start_auto_update(
-      pendingUpdateInfo.download_url,
-      pendingUpdateInfo.latest_version || "",
-      pendingUpdateInfo.fallback_url || ""
-    );
-    if (res && !res.ok && res.error) alert(res.error);
-  }
-});
-$("updateDismissBtn")?.addEventListener("click", () => {
-  if (pendingUpdateInfo?.tag) dismissedUpdateTag = pendingUpdateInfo.tag;
-  $("updateBanner")?.classList.add("hidden");
-});
 // PhotoDrive: upstream auto-updater focus/visibility checks and #checkUpdateBtn are disabled.
 
 $("clearUploadDoneBtn").addEventListener("click", async () => {

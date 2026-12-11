@@ -34,13 +34,6 @@ from core.gallery_bridge import GalleryBridgeMixin, open_file_dialog, open_singl
 from core.notifier import notify_desktop, trigger_power_action
 from core.pixel_cache import PixelCacheServer
 from core.transfer import CrossAccountTransferManager
-from core.updater import (
-    check_for_updates,
-    cleanup_old_installers,
-    download_installer,
-    launch_windows_installer,
-    record_download_hit,
-)
 from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
 
 
@@ -66,7 +59,6 @@ class AppBridge(GalleryBridgeMixin):
         self._tray: pystray.Icon | None = None
         self._instance_sock: socket.socket | None = None
         self._force_quit = False
-        self._updating = False
         self._save_timer: threading.Timer | None = None
         self._save_lock = threading.Lock()
         if getattr(sys, "frozen", False) and platform.system() == "Windows":
@@ -99,9 +91,6 @@ class AppBridge(GalleryBridgeMixin):
         self._clipboard_lock = threading.Lock()
         self._shutdown_done = False
         self._auto_copy_share_next: bool = bool(self._settings.get("auto_copy_share_link", True))
-        self._notified_update_tag = ""
-        self._last_update_check_ts = 0.0
-        self._update_check_lock = threading.Lock()
         self._undo_trash_stash: dict[tuple[str, str], dict[str, Any]] = {}
         self._undo_trash_descendants: dict[tuple[str, str], list[str]] = {}
         self._undo_trash_lock = threading.Lock()
@@ -1303,124 +1292,6 @@ class AppBridge(GalleryBridgeMixin):
             "disabled": True,
             "error": "Auto-updater is disabled in PhotoDrive.",
         }
-        if not download_url and not fallback_url:
-            return {"ok": False, "error": "Không tìm thấy link tải bản cập nhật."}
-
-        target_url = download_url or fallback_url
-        # macOS or non-installer asset: prefer reachable R2 mirror, else fallback GitHub URL in browser
-        if platform.system() != "Windows" or not target_url.lower().endswith("-setup.exe"):
-            open_url = target_url
-            if download_url and fallback_url and download_url != fallback_url:
-                try:
-                    import requests as _req
-
-                    hr = _req.head(download_url, allow_redirects=True, timeout=3)
-                    if not hr.ok:
-                        open_url = fallback_url
-                except Exception:
-                    open_url = fallback_url
-            threading.Thread(
-                target=record_download_hit, args=(open_url,), daemon=True
-            ).start()
-            self.open_external_url(open_url)
-            return {"ok": True, "mode": "browser"}
-
-        if self._updating:
-            return {"ok": False, "error": "Đang tải bản cập nhật, vui lòng chờ..."}
-        self._updating = True
-
-        def _worker() -> None:
-            try:
-                self._emit_to_ui(
-                    "update_progress",
-                    {"stage": "downloading", "percent": 0, "downloaded": 0, "total": 0, "version": version},
-                )
-
-                speed_state = [time.monotonic(), 0, 0.0, time.monotonic()]
-                status_msg = [""]
-
-                def _on_status(msg: str) -> None:
-                    status_msg[0] = msg
-                    if "chuyển" in msg.lower() or "kiểm tra" in msg.lower():
-                        self._emit_to_ui(
-                            "update_progress",
-                            {"stage": "switching", "message": msg, "version": version},
-                        )
-
-                def _on_prog(done: int, total: int) -> None:
-                    now = time.monotonic()
-                    if done < speed_state[1]:
-                        speed_state[0] = now
-                        speed_state[1] = done
-                        speed_state[2] = 0.0
-                        speed_state[3] = now
-                    dt = now - speed_state[0]
-                    delta = max(0, done - speed_state[1])
-                    if delta > 0:
-                        speed_state[3] = now
-                        if dt >= 0.4:
-                            inst = delta / dt
-                            speed_state[2] = (
-                                inst if speed_state[2] <= 0 else (0.4 * inst + 0.6 * speed_state[2])
-                            )
-                            speed_state[0] = now
-                            speed_state[1] = done
-                    elif now - speed_state[3] >= 2.0:
-                        speed_state[2] = 0.0
-                    pct = round((done / total) * 100, 1) if total > 0 else 0
-                    self._emit_to_ui(
-                        "update_progress",
-                        {
-                            "stage": "downloading",
-                            "percent": min(100, pct),
-                            "downloaded": done,
-                            "total": total,
-                            "speed_bps": speed_state[2],
-                            "source": status_msg[0],
-                            "version": version,
-                        },
-                    )
-
-                installer_path = download_installer(
-                    target_url,
-                    version=version,
-                    on_progress=_on_prog,
-                    fallback_url=fallback_url,
-                    on_status=_on_status,
-                )
-                record_download_hit(target_url, timeout=2.0)
-                self._emit_to_ui(
-                    "update_progress",
-                    {"stage": "installing", "percent": 100, "version": version},
-                )
-                self._manager.flush_history()
-                self._uploader.flush_history()
-                self._save_window_geometry()
-                self._close_instance_socket()
-                autostart_on = bool(self._settings.get("auto_start_minimized", True))
-                launch_windows_installer(installer_path, autostart_enabled=autostart_on)
-                time.sleep(0.45)
-                self._force_quit = True
-                if self._tray:
-                    try:
-                        self._tray.stop()
-                    except Exception:
-                        pass
-                if self._window:
-                    try:
-                        self._window.destroy()
-                    except Exception:
-                        pass
-                os._exit(0)
-            except Exception as exc:
-                self._updating = False
-                self._emit_to_ui(
-                    "update_progress",
-                    {"stage": "error", "error": str(exc), "version": version},
-                )
-
-        threading.Thread(target=_worker, daemon=True).start()
-        return {"ok": True, "mode": "auto"}
 
     def open_external_url(self, url: str) -> None:
         if url and url.startswith(("https://", "http://")):

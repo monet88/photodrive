@@ -19,16 +19,16 @@ from typing import Any, Callable
 
 import requests
 
-from core.config import FOLDER_MIME, SHORTCUT_MIME, atomic_write_json, get_default_edit_cache_dir
+from core.config import (
+    _WINDOWS_RESERVED,
+    FOLDER_MIME,
+    SHORTCUT_MIME,
+    atomic_write_json,
+    get_default_edit_cache_dir,
+)
 from core.retry import RetryPolicy, execute_with_retry
 
 logger = logging.getLogger(__name__)
-
-_WINDOWS_RESERVED = {
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
 
 _ILLEGAL_RE = re.compile(r'[<>:"/\\|?*]')
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")

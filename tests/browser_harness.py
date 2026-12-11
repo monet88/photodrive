@@ -158,7 +158,8 @@ class PhotoDriveBrowserHarness:
         window.__apiCalls.push({{ method: name, args }});
         if (Object.prototype.hasOwnProperty.call(__responses, name)) {{
           const val = __responses[name];
-          return typeof val === "function" ? val(...args) : JSON.parse(JSON.stringify(val));
+          // api_responses values must be JSON-serializable.
+          return JSON.parse(JSON.stringify(val));
         }}
         return {{ ok: true }};
       }};

@@ -6,7 +6,6 @@
   let _state = null;
   let _settings = null;
   const _registeredModals = [];
-  let _toastTimer = null;
 
   // --- Canonical Media Taxonomy ---
   const PHOTOS_EXTS = Object.freeze([
@@ -616,7 +615,6 @@
     toast.className = `pd-toast pd-toast-${kind}`;
     toast.textContent = String(message);
     container.appendChild(toast);
-    if (_toastTimer) clearTimeout(_toastTimer);
     setTimeout(() => {
       toast.classList.add("pd-toast-leave");
       setTimeout(() => toast.remove(), 220);
