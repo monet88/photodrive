@@ -22,8 +22,12 @@ Vì Apple yêu cầu đóng gói `.app`/`.dmg` trên môi trường macOS, bạn
 
 ## Cách 2: Không cần máy Mac — Build tự động bằng GitHub Actions (miễn phí)
 1. Đẩy thư mục dự án lên một **Private Repository** trên GitHub (nhớ đặt Private vì có file `credentials.json`).
-2. Vào tab **Actions** → chọn **Build DriveFlow (Windows & macOS)** → bấm **Run workflow**.
+2. Vào tab **Actions** → chọn **Build & Release DriveFlow (Windows & macOS)** → bấm **Run workflow**.
 3. Đợi ~3 phút, tải về cả 3 bản cài đặt hoàn chỉnh ở mục **Artifacts**:
    - `DriveFlow-Windows-x64` (`DriveFlow.exe`)
-   - `DriveFlow-macOS-AppleSilicon-arm64` (`.dmg` cho Mac M1/M2/M3/M4)
-   - `DriveFlow-macOS-Intel-x86_64` (`.dmg` cho Mac Intel)
+   - `DriveFlow-macOS-arm64` (`.dmg` cho Mac M1/M2/M3/M4)
+   - `DriveFlow-macOS-x86_64` (`.dmg` cho Mac Intel)
+
+## Kiểm thử phát hành trên Mac thật (Bắt buộc)
+
+Trước khi chốt bản phát hành `.dmg` trên macOS 14+, thực hiện đầy đủ 5 bước kiểm thử tại [docs/mac-release-smoke-test.md](docs/mac-release-smoke-test.md).

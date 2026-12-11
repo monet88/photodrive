@@ -2,15 +2,46 @@ name: Build & Release DriveFlow (Windows & macOS)
 
 on:
   workflow_dispatch:
+  pull_request:
   push:
+    branches: ["main"]
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements.txt pytest
+      - run: python -m pytest -q -m "not browser"
+
+  test-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements.txt pytest playwright
+      - run: python -m playwright install chromium --with-deps
+      - run: python -m pytest -q -m "browser"
+
   build-windows:
+    needs: [test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,8 +85,11 @@ jobs:
           python build/publish_assets.py dist/DriveFlow-Setup.exe dist/DriveFlow.exe
 
   build-macos-arm64:
+    needs: [test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -88,6 +122,10 @@ jobs:
           python3 build/publish_assets.py dist/DriveFlow-macOS-*.dmg
 
   build-macos-intel:
+    needs: [test-python, test-browser]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4

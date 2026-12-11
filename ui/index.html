@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DriveFlow — Tải nguyên thư mục</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="gallery.css" />
 </head>
 <body>
   <div class="app-shell" id="dropZone">
@@ -62,16 +63,6 @@
         </button>
       </div>
     </header>
-
-    <!-- Update Available Banner -->
-    <div class="update-banner hidden" id="updateBanner">
-      <span id="updateBannerText">✨ Đã có phiên bản DriveFlow mới!</span>
-      <div class="update-banner-actions">
-        <button class="btn-primary btn-sm" id="updateDownloadBtn">Tải bản mới</button>
-        <button class="btn-mini" id="updateWebBtn">Trang tải</button>
-        <button class="icon-close" id="updateDismissBtn" style="font-size:18px;">×</button>
-      </div>
-    </div>
 
     <!-- Mode Tabs -->
     <nav class="mode-tabs">
@@ -270,6 +261,7 @@
             </select>
             <button class="btn-secondary btn-sm bridge-btn" id="dualViewModeBtn" title="Đổi kiểu hiển thị Danh sách / Lưới ảnh">⊞ Dạng lưới</button>
             <button class="btn-secondary btn-sm bridge-btn" id="dualSwapBtn" title="Đổi chỗ 2 tài khoản Trái ↔ Phải">⇄ Đổi 2 bên</button>
+            <button class="btn-secondary btn-sm bridge-btn" id="dualOpenDriveLinkBtn" title="Mở DriveLink-Desktop để chuyển file giữa các tài khoản">↗ Mở DriveLink-Desktop</button>
           </div>
 
           <div class="dual-pane" id="dualPaneRight" data-pane="right">
@@ -529,10 +521,13 @@
             <input type="checkbox" id="notifyDoneCheck" checked />
             <span>Hiện thông báo hệ thống khi tải hoàn tất</span>
           </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="hideLegacyCrossCopyCheck" checked />
+            <span>Ẩn công cụ chuyển chéo tài khoản cũ</span>
+          </label>
         </div>
       </div>
-      <div class="modal-footer" style="justify-content: space-between;">
-        <button class="btn-secondary btn-sm" id="checkUpdateBtn">↻ Kiểm tra cập nhật</button>
+      <div class="modal-footer" style="justify-content: flex-end;">
         <button class="btn-primary" id="saveSettingsBtn">Lưu cài đặt</button>
       </div>
     </div>
@@ -612,31 +607,43 @@
           <span class="studio-lb-meta" id="lightboxMeta"></span>
         </div>
         <div class="studio-lb-tools">
+          <button class="btn-mini" id="lbSlideshowBtn" aria-pressed="false" title="Trình chiếu (Space)">▶ Trình chiếu</button>
+          <select class="text-input pd-lb-slideshow-select" id="lbSlideshowSec" title="Thời gian chuyển ảnh">
+            <option value="2">2s</option>
+            <option value="3" selected>3s</option>
+            <option value="5">5s</option>
+            <option value="10">10s</option>
+          </select>
+          <span class="studio-lb-sep"></span>
           <button class="btn-mini" id="lbZoomOutBtn" title="Thu nhỏ (-)">−</button>
           <span class="studio-lb-zoom" id="lightboxZoomText">100%</span>
           <button class="btn-mini" id="lbZoomInBtn" title="Phóng to (+)">+</button>
           <button class="btn-mini" id="lbZoomResetBtn" title="Vừa khung (0)">1:1</button>
           <span class="studio-lb-sep"></span>
+          <button class="btn-mini" id="lbEditorBtn" title="Mở trong Editor (E)">🎨 Editor</button>
+          <button class="btn-mini" id="lbRevealBtn" title="Hiện trong Explorer/Finder (R)">📂 Hiện</button>
           <button class="btn-mini" id="lbDownloadBtn" title="Tải ảnh này về máy">↓ Tải về</button>
           <button class="btn-mini" id="lbShareBtn" title="Lấy link share">🔗 Share</button>
           <button class="btn-mini" id="lbRenameBtn" title="Đổi tên (F2)">✎ Đổi tên</button>
           <button class="btn-mini btn-mini-danger" id="lbTrashBtn" title="Xoá vào thùng rác (Del)">🗑 Xoá</button>
-          <button class="icon-close" id="closeLightboxBtn" title="Đóng (Esc / Space)">×</button>
+          <button class="icon-close" id="closeLightboxBtn" title="Đóng (Esc)">×</button>
         </div>
       </div>
       <div class="modal-body studio-lb-stage">
         <button class="studio-nav-btn prev" id="lbPrevBtn" title="Ảnh trước (←)">‹</button>
         <div class="studio-lb-viewport" id="lightboxViewport">
           <img id="lightboxImg" class="lightbox-img" referrerpolicy="no-referrer" alt="Thumbnail" draggable="false" />
+          <div id="lbRawPlaceholder" class="pd-lb-raw-card hidden"></div>
         </div>
         <button class="studio-nav-btn next" id="lbNextBtn" title="Ảnh kế tiếp (→)">›</button>
       </div>
       <div class="studio-lb-footer">
-        ← / → Chuyển ảnh · Cuộn chuột hoặc +/- để Zoom · Kéo chuột soi chi tiết · Del Xoá · Esc / Space Đóng
+        ← / → Chuyển ảnh · Space Slideshow · Cuộn chuột hoặc +/- để Zoom · 0 Vừa khung · E Mở Editor · R Hiện file · F2 Đổi tên · Del Xoá · Esc Đóng
       </div>
     </div>
   </div>
 
+  <script src="gallery.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

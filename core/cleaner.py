@@ -9,6 +9,7 @@ import random
 import threading
 import time
 import unicodedata
+import uuid
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,19 @@ _VIDEO_EXTS = {
 _ARCHIVE_EXTS = {
     ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".dmg",
 }
+
+_CACHE_PATH_LOCKS: dict[Path, threading.Lock] = {}
+_CACHE_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _get_cache_path_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _CACHE_PATH_LOCKS_GUARD:
+        lock = _CACHE_PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _CACHE_PATH_LOCKS[resolved] = lock
+        return lock
 
 
 def _fold_search_text(text: str) -> str:
@@ -262,7 +276,10 @@ def analyze_drive_items(
     }
 
 
-_SCAN_FILE_FIELDS = "nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, modifiedTime)"
+_SCAN_FILE_FIELDS = (
+    "nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, modifiedTime, "
+    "thumbnailVersion, imageMediaMetadata(width,height,rotation,time), resourceKey)"
+)
 
 
 def _parse_rfc3339(ts: str) -> Optional[datetime]:
@@ -306,14 +323,16 @@ class DriveCleaner:
         self._change_token: str = ""
         self._last_result: Optional[dict[str, Any]] = None
         self._search_dirty: bool = True
-        self._search_index: list[tuple[str, str, str, str, bool, int, str, str, str, str, str]] = []
+        self._search_index: list[tuple[Any, ...]] = []
         self._search_folders: dict[str, dict[str, Any]] = {}
         self._search_trail_cache: dict[str, tuple[str, list[dict[str, str]]]] = {}
         cfg_dir = getattr(auth, "config_dir", None) or get_config_dir()
         self._explicit_cache_path = cache_path is not None
         self._default_cache_path = Path(cache_path) if cache_path is not None else (cfg_dir / "cleaner_cache.json.gz")
-        self._cache_path = self._resolve_account_cache_path(getattr(auth, "get_active_email", lambda: "")())
+        self._account_email = (getattr(auth, "get_active_email", lambda: "")() or "").strip().lower()
+        self._cache_path = self._resolve_account_cache_path(self._account_email)
         self._cache_loaded = False
+        self._account_gen = 0
 
     def _resolve_account_cache_path(self, email: str) -> Path:
         if self._explicit_cache_path:
@@ -325,16 +344,20 @@ class DriveCleaner:
         acc_cache = cfg_dir / f"cleaner_cache_{clean_email}.json.gz"
         if not acc_cache.exists() and self._default_cache_path.exists():
             try:
-                import shutil
-                shutil.copy2(self._default_cache_path, acc_cache)
-            except Exception:
-                pass
+                os.replace(self._default_cache_path, acc_cache)
+            except OSError:
+                try:
+                    import shutil
+                    shutil.move(str(self._default_cache_path), str(acc_cache))
+                except Exception:
+                    pass
         return acc_cache
 
     def switch_account(self, email: str) -> None:
         """Switch in-memory & on-disk cleaner index to the specified Google account."""
         new_path = self._resolve_account_cache_path(email)
         with self._lock:
+            self._account_gen += 1
             self._cancel_event.set()
             self._raw_items = []
             self._quota_info = {}
@@ -345,6 +368,7 @@ class DriveCleaner:
             self._search_index = []
             self._search_folders = {}
             self._search_trail_cache = {}
+            self._account_email = (email or "").strip().lower()
             self._cache_path = new_path
             self._cache_loaded = False
         self._ensure_cache_loaded()
@@ -356,12 +380,17 @@ class DriveCleaner:
         root_id: Optional[str],
         result: Optional[dict[str, Any]],
         change_token: str = "",
+        cache_path: Optional[Path] = None,
     ) -> None:
         if not result:
             return
+        target_path = cache_path
+        if target_path is None:
+            with self._lock:
+                target_path = self._cache_path
+        tmp_path = target_path.with_name(f"{target_path.name}.tmp.{uuid.uuid4().hex}")
         try:
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self._cache_path.with_name(f"{self._cache_path.name}.tmp")
+            target_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "version": 2,
                 "root_id": root_id,
@@ -370,11 +399,15 @@ class DriveCleaner:
                 "raw_items": raw_items,
                 "result": result,
             }
-            with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=4) as f:
-                json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp_path, self._cache_path)
+            with _get_cache_path_lock(target_path):
+                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=4) as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                os.replace(tmp_path, target_path)
         except Exception:
-            pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _ensure_cache_loaded(self) -> None:
         with self._lock:
@@ -386,8 +419,9 @@ class DriveCleaner:
         if not cache_file.exists():
             return
         try:
-            with gzip.open(cache_file, "rt", encoding="utf-8") as f:
-                data = json.load(f)
+            with _get_cache_path_lock(cache_file):
+                with gzip.open(cache_file, "rt", encoding="utf-8") as f:
+                    data = json.load(f)
             if not isinstance(data, dict):
                 return
             result = data.get("result")
@@ -748,7 +782,11 @@ class DriveCleaner:
                     "pageSize": 1000,
                     "supportsAllDrives": "true",
                     "includeItemsFromAllDrives": "true",
-                    "fields": "nextPageToken, newStartPageToken, changes(fileId, removed, file(id, name, mimeType, size, md5Checksum, parents, modifiedTime, trashed, ownedByMe))",
+                    "fields": (
+                        "nextPageToken, newStartPageToken, changes(fileId, removed, "
+                        "file(id, name, mimeType, size, md5Checksum, parents, modifiedTime, "
+                        "thumbnailVersion, imageMediaMetadata(width,height,rotation,time), resourceKey, trashed, ownedByMe))"
+                    ),
                 },
             )
             for chg in resp.get("changes") or []:
@@ -767,6 +805,10 @@ class DriveCleaner:
                         "md5Checksum": f.get("md5Checksum") or "",
                         "parents": list(f.get("parents") or []),
                         "modifiedTime": f.get("modifiedTime") or "",
+                        "modifiedTimeRaw": f.get("modifiedTime") or "",
+                        "thumbnailVersion": f.get("thumbnailVersion") or "",
+                        "imageMediaMetadata": f.get("imageMediaMetadata") or {},
+                        "resourceKey": f.get("resourceKey") or "",
                     }
                 changes_applied += 1
 
@@ -792,6 +834,8 @@ class DriveCleaner:
                 return {"ok": False, "error": "Đang quét dung lượng, vui lòng chờ..."}
             self._scanning = True
             self._cancel_event.clear()
+            scan_gen = self._account_gen
+            scan_cache_path = self._cache_path
             snap_items = list(self._raw_items)
             snap_token = self._change_token
             snap_root = self._root_id
@@ -832,6 +876,9 @@ class DriveCleaner:
                 result = analyze_drive_items(items, quota_info=quota, root_id=root_id)
                 result["scan_mode"] = "delta" if used_delta else "full"
                 with self._lock:
+                    if self._cancel_event.is_set() or self._account_gen != scan_gen:
+                        self.on_event("cleaner_state", {"stage": "cancelled"})
+                        return
                     self._raw_items = items
                     self._quota_info = quota
                     self._root_id = root_id
@@ -839,7 +886,7 @@ class DriveCleaner:
                     self._last_result = result
                     self._search_dirty = True
                     self._cache_loaded = True
-                self._save_cache(items, quota, root_id, result, change_token=new_token)
+                self._save_cache(items, quota, root_id, result, change_token=new_token, cache_path=scan_cache_path)
                 self.on_event("cleaner_state", {"stage": "done", "result": result, "mode": result["scan_mode"]})
             except Exception as exc:
                 self.on_event("cleaner_state", {"stage": "error", "error": str(exc)})
@@ -857,6 +904,10 @@ class DriveCleaner:
 
         def _worker() -> None:
             self._ensure_cache_loaded()
+            with self._lock:
+                op_gen = self._account_gen
+                op_cache_path = self._cache_path
+                size_map = {it.get("id"): int(it.get("size") or it.get("quotaBytesUsed") or 0) for it in self._raw_items}
             self.on_event(
                 "cleaner_state",
                 {"stage": "trashing", "done": 0, "total": len(ids)},
@@ -864,7 +915,6 @@ class DriveCleaner:
             trashed_ids: set[str] = set()
             trashed_bytes = 0
             err_msg = ""
-            size_map = {it.get("id"): int(it.get("size") or it.get("quotaBytesUsed") or 0) for it in self._raw_items}
 
             def _trash_one(fid: str) -> tuple[str, bool, str]:
                 try:
@@ -895,6 +945,8 @@ class DriveCleaner:
                     )
 
             with self._lock:
+                if self._account_gen != op_gen:
+                    return
                 if trashed_ids and self._raw_items:
                     self._raw_items = [it for it in self._raw_items if it.get("id") not in trashed_ids]
                     self._search_dirty = True
@@ -913,7 +965,14 @@ class DriveCleaner:
                 snap_token = self._change_token
 
             if trashed_ids and updated_res:
-                self._save_cache(snap_items, snap_quota, snap_root, updated_res, change_token=snap_token)
+                self._save_cache(
+                    snap_items,
+                    snap_quota,
+                    snap_root,
+                    updated_res,
+                    change_token=snap_token,
+                    cache_path=op_cache_path,
+                )
 
             self.on_event(
                 "cleaner_state",
@@ -976,7 +1035,7 @@ class DriveCleaner:
             scanned_at = (self._last_result or {}).get("scanned_at") or ""
 
             folders: dict[str, dict[str, Any]] = {}
-            index: list[tuple[str, str, str, str, bool, int, str, str, str, str, str]] = []
+            index: list[tuple[Any, ...]] = []
             for it in raw_items:
                 if it.get("trashed"):
                     continue
@@ -993,9 +1052,13 @@ class DriveCleaner:
                 if parent_id == root_id:
                     parent_id = "root"
                 size = int(it.get("size") or it.get("quotaBytesUsed") or 0)
-                mod_str = (it.get("modifiedTime") or "")[:16].replace("T", " ")
+                mod_raw = it.get("modifiedTimeRaw") or it.get("modifiedTime") or ""
+                mod_str = mod_raw[:16].replace("T", " ")
                 thumb = it.get("thumbnailLink") or ""
                 web_link = it.get("webViewLink") or f"https://drive.google.com/open?id={fid}"
+                md5 = it.get("md5Checksum") or ""
+                thumb_ver = it.get("thumbnailVersion") or ""
+                img_meta = it.get("imageMediaMetadata") or {}
                 index.append((
                     fid,
                     name,
@@ -1008,6 +1071,10 @@ class DriveCleaner:
                     parent_id or "root",
                     thumb,
                     web_link,
+                    mod_raw,
+                    md5,
+                    thumb_ver,
+                    img_meta,
                 ))
 
             self._search_index = index
@@ -1099,7 +1166,23 @@ class DriveCleaner:
         cap = max(1, limit)
         results: list[dict[str, Any]] = []
         for _, _, _, idx in scored[:cap]:
-            fid, name, _, _, is_folder, size, mod_str, mime, parent_id, thumb, web_link = index[idx]
+            (
+                fid,
+                name,
+                _,
+                _,
+                is_folder,
+                size,
+                mod_str,
+                mime,
+                parent_id,
+                thumb,
+                web_link,
+                mod_raw,
+                md5,
+                thumb_ver,
+                img_meta,
+            ) = index[idx]
             folder_path, breadcrumbs = resolve_location(parent_id)
             results.append(
                 {
@@ -1109,6 +1192,10 @@ class DriveCleaner:
                     "is_folder": is_folder,
                     "size": size,
                     "modifiedTime": mod_str,
+                    "modifiedTimeRaw": mod_raw,
+                    "md5Checksum": md5,
+                    "thumbnailVersion": thumb_ver,
+                    "imageMediaMetadata": img_meta,
                     "webViewLink": web_link,
                     "shared": False,
                     "thumbnailLink": thumb,
@@ -1153,24 +1240,49 @@ class DriveCleaner:
         if changed and snap_res:
             self._save_cache(snap_items, snap_quota, snap_root, snap_res, change_token=snap_token)
 
-    def sync_cache_trash(self, file_ids: list[str]) -> None:
-        """Keep cached scan in sync when items are trashed in Explorer."""
+    def sync_cache_trash(self, file_ids: list[str]) -> list[dict[str, Any]]:
+        """Keep cached scan in sync when items are trashed in Explorer, returning removed raw items."""
         ids = {x for x in (file_ids or []) if x}
         if not ids:
-            return
+            return []
         self._ensure_cache_loaded()
+        removed_items: list[dict[str, Any]] = []
         changed = False
         with self._lock:
             if not self._raw_items:
-                return
-            before = len(self._raw_items)
-            self._raw_items = [it for it in self._raw_items if it.get("id") not in ids]
-            changed = len(self._raw_items) != before
+                return []
+            children_by_parent: dict[str, list[str]] = defaultdict(list)
+            for it in self._raw_items:
+                fid = it.get("id")
+                if not fid:
+                    continue
+                for pid in it.get("parents") or []:
+                    if pid:
+                        children_by_parent[pid].append(fid)
+
+            to_remove = set(ids)
+            queue = deque(ids)
+            while queue:
+                cur = queue.popleft()
+                for child_id in children_by_parent.get(cur, ()):
+                    if child_id not in to_remove:
+                        to_remove.add(child_id)
+                        queue.append(child_id)
+
+            remaining: list[dict[str, Any]] = []
+            for it in self._raw_items:
+                if it.get("id") in to_remove:
+                    removed_items.append(dict(it))
+                else:
+                    remaining.append(it)
+            changed = len(remaining) != len(self._raw_items)
+            self._raw_items = remaining
             if changed:
                 self._search_dirty = True
-                self._last_result = analyze_drive_items(
-                    self._raw_items, quota_info=self._quota_info, root_id=self._root_id
-                )
+                if self._last_result is not None:
+                    self._last_result = analyze_drive_items(
+                        self._raw_items, quota_info=self._quota_info, root_id=self._root_id
+                    )
             snap_items = list(self._raw_items)
             snap_quota = dict(self._quota_info)
             snap_root = self._root_id
@@ -1178,6 +1290,89 @@ class DriveCleaner:
             snap_res = self._last_result
         if changed and snap_res:
             self._save_cache(snap_items, snap_quota, snap_root, snap_res, change_token=snap_token)
+        return removed_items
+
+    def sync_cache_restore(self, items: list[dict[str, Any]], account_email: str = "") -> None:
+        """Restore trashed raw items into the strictly matching account's cleaner cache."""
+        valid_items = [dict(it) for it in (items or []) if isinstance(it, dict) and it.get("id")]
+        if not valid_items:
+            return
+        target_email = (account_email or "").strip().lower()
+        active_email = (
+            self._account_email or getattr(self.auth, "get_active_email", lambda: "")() or ""
+        ).strip().lower()
+
+        if not target_email or target_email == active_email:
+            self._ensure_cache_loaded()
+            added = False
+            with self._lock:
+                existing_ids = {it.get("id") for it in self._raw_items if it.get("id")}
+                for it in valid_items:
+                    if it["id"] not in existing_ids:
+                        self._raw_items.append(it)
+                        existing_ids.add(it["id"])
+                        added = True
+                if added:
+                    self._search_dirty = True
+                    if self._last_result is not None:
+                        self._last_result = analyze_drive_items(
+                            self._raw_items, quota_info=self._quota_info, root_id=self._root_id
+                        )
+                snap_items = list(self._raw_items)
+                snap_quota = dict(self._quota_info)
+                snap_root = self._root_id
+                snap_token = self._change_token
+                snap_res = self._last_result
+            if added and snap_res:
+                self._save_cache(snap_items, snap_quota, snap_root, snap_res, change_token=snap_token)
+            return
+
+        if self._explicit_cache_path:
+            return
+        clean_email = "".join(ch if ch.isalnum() or ch in "._@-" else "_" for ch in target_email)
+        if not clean_email:
+            return
+        cfg_dir = getattr(self.auth, "config_dir", None) or get_config_dir()
+        target_path = cfg_dir / f"cleaner_cache_{clean_email}.json.gz"
+        if not target_path.exists():
+            return
+
+        with _get_cache_path_lock(target_path):
+            try:
+                with gzip.open(target_path, "rt", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    return
+                raw_items = list(data.get("raw_items") or [])
+                existing_ids = {it.get("id") for it in raw_items if isinstance(it, dict) and it.get("id")}
+                added = False
+                for it in valid_items:
+                    if it["id"] not in existing_ids:
+                        raw_items.append(it)
+                        existing_ids.add(it["id"])
+                        added = True
+                if not added:
+                    return
+                data["raw_items"] = raw_items
+                if data.get("result") is not None:
+                    data["result"] = analyze_drive_items(
+                        raw_items,
+                        quota_info=dict(data.get("quota_info") or {}),
+                        root_id=data.get("root_id"),
+                    )
+                tmp_path = target_path.with_name(f"{target_path.name}.tmp.{uuid.uuid4().hex}")
+                try:
+                    with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=4) as f:
+                        json.dump(data, f, ensure_ascii=False)
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            except Exception:
+                pass
 
     def sync_cache_add_folder(self, folder: dict[str, Any], parent_id: str) -> None:
         """Keep cached scan in sync when a new folder is created in Explorer."""

@@ -563,110 +563,14 @@ def test_updater_prefers_windows_setup_and_builds_silent_cmd(tmp_path: Path, mon
 
     assert "--minimized" in build_autostart_command()
 
-    # Verify download_installer validates PE MZ header and Content-Length against a local server
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-    import threading
+    # Verify download_installer and launch_windows_installer are disabled in PhotoDrive
+    import pytest
+    from core.updater import launch_windows_installer
 
-    fake_pe = b"MZ" + b"\x90" * 4094
-    class SetupHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(fake_pe)))
-            self.end_headers()
-            self.wfile.write(fake_pe)
-
-    srv = HTTPServer(("127.0.0.1", 0), SetupHandler)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    try:
-        prog_events = []
-        dl_path = download_installer(
-            f"http://127.0.0.1:{port}/DriveFlow-Setup.exe",
-            version="2.5.0-test",
-            on_progress=lambda d, tot: prog_events.append((d, tot)),
-        )
-        assert dl_path.exists()
-        assert dl_path.read_bytes() == fake_pe
-        assert prog_events[-1] == (len(fake_pe), len(fake_pe))
-        dl_path.unlink(missing_ok=True)
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # Verify multi-stream HTTP Range download path for >2 MiB PE installer
-    from http.server import ThreadingHTTPServer
-    import re as _re
-
-    big_pe = b"MZ" + bytes((i * 19 + 5) % 256 for i in range(2_500_000))
-    ms_state = {"range_calls": 0}
-
-    class RangeSetupHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-        def do_HEAD(self):
-            if self.path == "/missing":
-                self.send_response(404)
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(big_pe)))
-            self.send_header("Accept-Ranges", "bytes")
-            self.end_headers()
-
-        def do_GET(self):
-            if self.path == "/missing":
-                self.send_response(404)
-                self.end_headers()
-                return
-            rng = self.headers.get("Range", "")
-            m = _re.match(r"bytes=(\d+)-(\d*)", rng)
-            if not m:
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(big_pe)))
-                self.end_headers()
-                self.wfile.write(big_pe)
-                return
-            ms_state["range_calls"] += 1
-            start = int(m.group(1))
-            end = int(m.group(2)) if m.group(2) else len(big_pe) - 1
-            body = big_pe[start : end + 1]
-            self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{end}/{len(big_pe)}")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    srv2 = ThreadingHTTPServer(("127.0.0.1", 0), RangeSetupHandler)
-    port2 = srv2.server_address[1]
-    t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
-    t2.start()
-    try:
-        dl2 = download_installer(
-            f"http://127.0.0.1:{port2}/DriveFlow-Setup.exe",
-            version="2.6.1-ms",
-            streams=6,
-        )
-        assert ms_state["range_calls"] == 6
-        assert dl2.read_bytes() == big_pe
-        dl2.unlink(missing_ok=True)
-
-        # Verify R2 404 cleanly falls back to fallback_url in <1s
-        dl_fb = download_installer(
-            f"http://127.0.0.1:{port2}/missing",
-            version="2.6.2-fb",
-            fallback_url=f"http://127.0.0.1:{port2}/DriveFlow-Setup.exe",
-            streams=4,
-        )
-        assert dl_fb.read_bytes() == big_pe
-        dl_fb.unlink(missing_ok=True)
-    finally:
-        srv2.shutdown()
-        srv2.server_close()
+    with pytest.raises(RuntimeError, match="disabled"):
+        download_installer("https://example.com/DriveFlow-Setup.exe", version="2.5.0-test")
+    with pytest.raises(RuntimeError, match="disabled"):
+        launch_windows_installer(tmp_path / "DriveFlow-Setup.exe")
 
 
 def test_upload_history_persistence_and_resume_across_restart(tmp_path: Path):
@@ -883,23 +787,15 @@ def test_probe_candidate_sources_and_auto_switch_on_stall():
         assert all("/missing" not in r["url"] for r in ranked)
         assert ranked[0]["url"].endswith("/stalled.exe")
 
-        statuses: list[str] = []
-        started = time.monotonic()
-        dl = download_installer(
-            f"http://127.0.0.1:{port}/stalled.exe",
-            version="2.6.3-stall",
-            fallback_url=f"http://127.0.0.1:{port}/fast.exe",
-            streams=4,
-            on_status=statuses.append,
-            stall_timeout=0.5,
-        )
-        elapsed = time.monotonic() - started
-        assert dl.read_bytes() == big_pe
-        dl.unlink(missing_ok=True)
-        assert calls["stalled_get"] >= 1
-        assert calls["fast_get"] == 4
-        assert elapsed < 3.5
-        assert any("chững" in s.lower() or "chuyển" in s.lower() for s in statuses)
+        import pytest
+        with pytest.raises(RuntimeError, match="disabled"):
+            download_installer(
+                f"http://127.0.0.1:{port}/stalled.exe",
+                version="2.6.3-stall",
+                fallback_url=f"http://127.0.0.1:{port}/fast.exe",
+            )
+        assert calls["stalled_get"] == 0
+        assert calls["fast_get"] == 0
     finally:
         srv.shutdown()
         srv.server_close()
@@ -977,72 +873,21 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
 
 
 def test_check_for_updates_r2_fast_and_github_fallback(monkeypatch):
-    import platform as plat
     import requests as _req
     from core import updater
 
-    monkeypatch.setattr(plat, "system", lambda: "Windows")
-    seen_urls: list[str] = []
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("check_for_updates must not make network requests in PhotoDrive")
 
-    class FakeResp:
-        def __init__(self, status_code: int, data: dict):
-            self.status_code = status_code
-            self._data = data
-
-        def json(self):
-            return self._data
-
-    def fake_get_r2_ok(url, headers=None, timeout=5):
-        seen_urls.append(url)
-        if "version.json" in url:
-            return FakeResp(
-                200,
-                {
-                    "tag": "v2.6.5",
-                    "version": "2.6.5",
-                    "assets": [{"name": "DriveFlow-Setup.exe", "size": 27000000}],
-                },
-            )
-        raise AssertionError(f"Should not hit GitHub API when R2 has update: {url}")
-
-    monkeypatch.setattr(_req, "get", fake_get_r2_ok)
+    monkeypatch.setattr(_req, "get", fail_if_called)
     info = updater.check_for_updates("2.6.4", prefer_r2_only=True)
-    assert info["ok"] is True
-    assert info["has_update"] is True
-    assert info["latest_version"] == "2.6.5"
-    assert info["download_url"].startswith(updater.R2_MIRROR_BASE)
-    assert "github.com" in info["fallback_url"]
-    assert info["can_auto_install"] is True
-    assert len(seen_urls) == 1
-
-    # When R2 fails, fall back cleanly to GitHub Releases API
-    seen_urls.clear()
-
-    def fake_get_fallback(url, headers=None, timeout=5):
-        seen_urls.append(url)
-        if "version.json" in url:
-            return FakeResp(503, {})
-        return FakeResp(
-            200,
-            {
-                "tag_name": "v2.6.6",
-                "html_url": "https://github.com/hoangdiep99/DriveFlow/releases/tag/v2.6.6",
-                "assets": [
-                    {
-                        "name": "DriveFlow-Setup.exe",
-                        "browser_download_url": "https://github.com/hoangdiep99/DriveFlow/releases/download/v2.6.6/DriveFlow-Setup.exe",
-                    }
-                ],
-                "body": "Notes",
-            },
-        )
-
-    monkeypatch.setattr(_req, "get", fake_get_fallback)
-    fb = updater.check_for_updates("2.6.5", prefer_r2_only=True)
-    assert fb["ok"] is True
-    assert fb["has_update"] is True
-    assert fb["latest_version"] == "2.6.6"
-    assert len(seen_urls) == 2
+    assert info == {
+        "ok": True,
+        "has_update": False,
+        "disabled": True,
+        "current_version": "2.6.4",
+        "latest_version": "2.6.4",
+    }
 
 
 def test_download_job_files_status_and_preview_counts(tmp_path: Path, monkeypatch):
@@ -1114,25 +959,12 @@ def test_record_download_hit_extracts_filename_and_handles_errors(monkeypatch):
     import requests as _req
     from core import updater
 
-    posted = []
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("record_download_hit must not make network requests in PhotoDrive")
 
-    class FakePostResp:
-        def __init__(self, code: int):
-            self.status_code = code
-
-    def fake_post(url, headers=None, timeout=2.0):
-        posted.append((url, timeout))
-        return FakePostResp(204)
-
-    monkeypatch.setattr(_req, "post", fake_post)
-    assert updater.record_download_hit("https://pub-x.r2.dev/v2.6.6/DriveFlow-Setup.exe?foo=1") is True
-    assert posted[-1][0] == f"{updater.COUNTER_BASE}/hit/DriveFlow-Setup.exe"
+    monkeypatch.setattr(_req, "post", fail_if_called)
+    assert updater.record_download_hit("https://pub-x.r2.dev/v2.6.6/DriveFlow-Setup.exe?foo=1") is False
     assert updater.record_download_hit("https://example.com/not-installer.txt") is False
-
-    def broken_post(*args, **kwargs):
-        raise RuntimeError("offline")
-
-    monkeypatch.setattr(_req, "post", broken_post)
     assert updater.record_download_hit("DriveFlow-macOS-arm64.dmg") is False
 
 
