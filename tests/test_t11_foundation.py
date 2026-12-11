@@ -394,6 +394,7 @@ def test_browser_platform_helpers_and_modal_visibility_gating():
 
     with PhotoDriveBrowserHarness(platform_override="Win32") as h:
         assert h.evaluate("() => window.PhotoDriveHelpers.isMacPlatform()") is False
+        assert "Mac" not in h.evaluate("() => navigator.userAgent")
         assert h.evaluate("() => window.PhotoDriveHelpers.isModKey({ ctrlKey: true, metaKey: false })") is True
         assert h.evaluate("() => window.PhotoDriveHelpers.isModKey({ ctrlKey: false, metaKey: true })") is False
 
@@ -414,5 +415,6 @@ def test_browser_platform_helpers_and_modal_visibility_gating():
 
     with PhotoDriveBrowserHarness(platform_override="MacIntel") as h_mac:
         assert h_mac.evaluate("() => window.PhotoDriveHelpers.isMacPlatform()") is True
+        assert "Macintosh" in h_mac.evaluate("() => navigator.userAgent")
         assert h_mac.evaluate("() => window.PhotoDriveHelpers.isModKey({ ctrlKey: false, metaKey: true })") is True
         assert h_mac.evaluate("() => window.PhotoDriveHelpers.isModKey({ ctrlKey: true, metaKey: false })") is False

@@ -393,6 +393,15 @@ class AppBridge(GalleryBridgeMixin):
             self._auto_copy_share_next = cleaned["auto_copy_share_link"]
         if "hide_legacy_cross_copy_controls" in cleaned:
             cleaned["hide_legacy_cross_copy_controls"] = bool(cleaned["hide_legacy_cross_copy_controls"])
+        if "edit_cache_dir" in cleaned or "download_dir" in cleaned:
+            eff_edit = str(cleaned.get("edit_cache_dir", self._settings.get("edit_cache_dir", "")) or "").strip()
+            eff_dl = str(cleaned.get("download_dir", self._settings.get("download_dir", "")) or "").strip()
+            if eff_edit:
+                from core.editor_handoff import validate_edit_cache_dir
+
+                ok, err = validate_edit_cache_dir(eff_edit, eff_dl)
+                if not ok:
+                    return {"ok": False, "error": err}
         self._settings.update(cleaned)
         save_settings(self._settings)
         max_mbps = float(self._settings.get("max_speed_mbps", 0) or 0)
@@ -1359,11 +1368,12 @@ class AppBridge(GalleryBridgeMixin):
             **({"error": err_msg} if err_msg else {}),
         }
 
-    def explorer_delete_permanent_many(self, file_ids: list[str]) -> dict[str, Any]:
+    def explorer_delete_permanent_many(self, file_ids: list[str], account_email: str = "") -> dict[str, Any]:
         ids = [x for x in (file_ids or []) if x]
         if not ids:
             return {"ok": False}
-        self._clear_undo_stash_for_account(self._auth.get_active_email() or "", ids)
+        resolved_email = (account_email or self._auth.get_active_email() or "").strip()
+        self._clear_undo_stash_for_account(resolved_email, ids)
         self._emit_to_ui("explorer_permanent_delete", {"action": "delete_permanent_many"})
 
         def _run() -> None:
@@ -1371,7 +1381,7 @@ class AppBridge(GalleryBridgeMixin):
             err_msg = ""
             for idx, fid in enumerate(ids, 1):
                 try:
-                    self._explorer.delete_permanently(fid)
+                    self._explorer.delete_permanently(fid, account_email=resolved_email)
                     if len(ids) > 1:
                         self._emit_to_ui(
                             "explorer_op",
@@ -1387,15 +1397,16 @@ class AppBridge(GalleryBridgeMixin):
         threading.Thread(target=_run, daemon=True).start()
         return {"ok": True, "async": True}
 
-    def explorer_empty_trash(self) -> dict[str, Any]:
-        self._clear_undo_stash_for_account(self._auth.get_active_email() or "")
+    def explorer_empty_trash(self, account_email: str = "") -> dict[str, Any]:
+        resolved_email = (account_email or self._auth.get_active_email() or "").strip()
+        self._clear_undo_stash_for_account(resolved_email)
         self._emit_to_ui("explorer_permanent_delete", {"action": "explorer_empty_trash"})
 
         def _run() -> None:
             self._emit_to_ui("explorer_op", {"busy": True, "message": "Đang dọn sạch thùng rác..."})
             err_msg = ""
             try:
-                self._explorer.empty_trash()
+                self._explorer.empty_trash(account_email=resolved_email)
             except Exception as exc:
                 err_msg = str(exc)
             self._emit_to_ui(

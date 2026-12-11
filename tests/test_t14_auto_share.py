@@ -311,7 +311,14 @@ def test_finalize_job_gates_partial_failure_and_empty_folder(tmp_path: Path, mon
         },
     )
 
-    # Partial failure skips auto-share and emits skipped_partial warning
+    import core.uploader as uploader_mod
+
+    toasts: list[tuple[str, str]] = []
+    log_entries: list[tuple[str, str]] = []
+    monkeypatch.setattr(uploader_mod, "notify_desktop", lambda t, m: toasts.append((t, m)))
+    monkeypatch.setattr(mgr, "_log", lambda lvl, msg: log_entries.append((lvl, msg)))
+
+    # Partial failure skips auto-share, skips desktop toast, logs warn, and emits skipped_partial warning
     partial_job = UploadJob(
         job_id="j_partial",
         local_paths=["C:/p"],
@@ -322,8 +329,11 @@ def test_finalize_job_gates_partial_failure_and_empty_folder(tmp_path: Path, mon
         total_files=3,
         top_level_ids=[{"id": "folder_1", "name": "p"}],
         auto_copy_share_link=True,
+        notify_on_done=True,
     )
-    mgr._finalize_job(partial_job, notify=False)
+    mgr._finalize_job(partial_job, notify=True, log_message="partial")
+    assert toasts == []
+    assert log_entries == [("warn", "partial")]
     assert events[-1] == (
         "upload_auto_shared",
         {

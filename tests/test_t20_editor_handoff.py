@@ -717,7 +717,10 @@ class TestEditorHandoffUI:
 
             # 2. Mixed photo + video selected -> Mod+E left unhandled
             page.click('#explorerList .exp-item[data-id="p1"]')
-            page.click('#explorerList .exp-item[data-id="v1"]', modifiers=["Control"])
+            # macOS Chromium intercepts physical Control+Click as a contextmenu event.
+            page.locator('#explorerList .exp-item[data-id="v1"]').dispatch_event(
+                "click", {"ctrlKey": True, "bubbles": True, "cancelable": True}
+            )
             page.keyboard.press("Control+e")
             assert page.evaluate("() => window.__modEPrevented[1]") is False
             assert h.api_calls("gallery_open_in_editor") == []
@@ -738,7 +741,9 @@ class TestEditorHandoffUI:
 
             # 4. Two photos selected -> consolidated batch conflict modal
             page.click('#explorerList .exp-item[data-id="p1"]')
-            page.click('#explorerList .exp-item[data-id="p2"]', modifiers=["Control"])
+            page.locator('#explorerList .exp-item[data-id="p2"]').dispatch_event(
+                "click", {"ctrlKey": True, "bubbles": True, "cancelable": True}
+            )
             page.keyboard.press("Control+e")
             page.wait_for_selector("#pdEditConflictModal:not(.hidden)")
             assert page.locator("#pdEditConflictList .pd-edit-conflict-row").count() == 2
@@ -821,6 +826,52 @@ def test_editor_handoff_sanitizes_traversal_folder_id_and_disambiguates_same_bat
     assert p_a.read_bytes() != p_b.read_bytes()
     assert len(launched) == 2
     assert len(set(launched)) == 2
+
+
+def test_edit_cache_blocks_download_dir_and_unsafe_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    from core.editor_handoff import EditorHandoffManager, validate_edit_cache_dir
+    from core.gallery_bridge import GalleryBridgeMixin
+
+    dl_dir = tmp_path / "Downloads"
+    dl_dir.mkdir()
+    keep_file = dl_dir / "keep_me.jpg"
+    keep_file.write_bytes(b"important-user-file")
+
+    # Rejects equal, nested-inside-download, parent-of-download, root, and home
+    assert validate_edit_cache_dir(dl_dir, dl_dir)[0] is False
+    assert validate_edit_cache_dir(dl_dir / "sub", dl_dir)[0] is False
+    assert validate_edit_cache_dir(tmp_path, dl_dir)[0] is False
+    assert validate_edit_cache_dir(Path.home(), dl_dir)[0] is False
+    assert validate_edit_cache_dir(dl_dir.anchor, dl_dir)[0] is False
+
+    separate = tmp_path / "EditCache"
+    assert validate_edit_cache_dir(separate, dl_dir) == (True, "")
+
+    # EditorHandoffManager.clear() refuses to delete if edit_cache_dir overlaps download_dir
+    mgr = EditorHandoffManager(
+        auth=SimpleNamespace(get_active_email=lambda: "u@example.com"),
+        settings={"download_dir": str(dl_dir), "edit_cache_dir": str(dl_dir)},
+    )
+    clear_res = mgr.clear()
+    assert clear_res["ok"] is False
+    assert keep_file.read_bytes() == b"important-user-file"
+
+    # GalleryBridgeMixin.gallery_choose_edit_cache_dir blocks overlapping folder
+    import core.gallery_bridge as gb_mod
+
+    monkeypatch.setattr(gb_mod, "open_single_file_dialog", lambda *_a, **_kw: str(dl_dir / "sub"))
+
+    class _DummyBridge(GalleryBridgeMixin):
+        def __init__(self):
+            self._window = object()
+            self._settings = {"download_dir": str(dl_dir), "edit_cache_dir": str(separate)}
+            self._editor_handoff = mgr
+
+    bridge = _DummyBridge()
+    pick_res = bridge.gallery_choose_edit_cache_dir()
+    assert pick_res["ok"] is False
+    assert bridge._settings["edit_cache_dir"] == str(separate)
 
 
 

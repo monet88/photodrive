@@ -1,0 +1,4 @@
+exclude = ["core/transfer.py"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B"]

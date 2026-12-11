@@ -535,3 +535,62 @@ def test_cleaner_switch_account_cancels_inflight_scan_and_moves_legacy_cache_onc
     assert not (tmp_path / "cleaner_cache_b@example.com.json.gz").exists()
     assert cleaner._raw_items == []
 
+
+def test_permanent_delete_and_empty_trash_pin_account_email(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import threading
+    import main as main_mod
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(main_mod, "set_autostart", lambda _v: None)
+
+    active_email = {"val": "a@example.com"}
+    deleted_calls: list[tuple[str, str]] = []
+    emptied_calls: list[str] = []
+
+    class _FakeAuth:
+        def get_active_email(self):
+            return active_email["val"]
+        def get_status(self):
+            return {"connected": True, "email": active_email["val"], "accounts": []}
+
+    class _FakeExplorer:
+        def delete_permanently(self, file_id: str, account_email: str = ""):
+            deleted_calls.append((file_id, account_email))
+        def empty_trash(self, account_email: str = ""):
+            emptied_calls.append(account_email)
+
+    monkeypatch.setattr(main_mod, "DriveAuthManager", lambda *_a, **_kw: _FakeAuth())
+    monkeypatch.setattr(main_mod, "load_settings", lambda: {"auto_start_minimized": False})
+    bridge = main_mod.AppBridge()
+    bridge._explorer = _FakeExplorer()
+
+    spawned: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    def _capture_thread(*args, **kwargs):
+        t = orig_thread(*args, **kwargs)
+        spawned.append(t)
+        return t
+
+    monkeypatch.setattr(main_mod.threading, "Thread", _capture_thread)
+
+    # Simulate account switch right after UI triggers delete_permanent_many / empty_trash
+    res1 = bridge.explorer_delete_permanent_many(["f1", "f2"], account_email="a@example.com")
+    active_email["val"] = "b@example.com"
+    assert res1["ok"] is True
+    for t in spawned:
+        t.join(timeout=2.0)
+    spawned.clear()
+
+    active_email["val"] = "a@example.com"
+    res2 = bridge.explorer_empty_trash()
+    active_email["val"] = "b@example.com"
+    assert res2["ok"] is True
+    for t in spawned:
+        t.join(timeout=2.0)
+
+    assert deleted_calls == [("f1", "a@example.com"), ("f2", "a@example.com")]
+    assert emptied_calls == ["a@example.com"]
+    bridge.shutdown()
+

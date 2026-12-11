@@ -1682,6 +1682,8 @@
       if (res && res.ok) {
         syncSettings({ edit_cache_dir: res.path || "" });
         refreshEditCacheStats();
+      } else if (res && !res.ok && !res.cancelled && res.error) {
+        showToast(res.error, "warn");
       }
     });
 
@@ -1692,6 +1694,9 @@
     document.getElementById("pdClearEditCacheBtn")?.addEventListener("click", async () => {
       const res = await window.pywebview?.api?.gallery_clear_edit_cache?.();
       const statsLabel = document.getElementById("pdEditCacheStatsText");
+      if (res && res.ok === false && res.error) {
+        showToast(res.error, "warn");
+      }
       if (statsLabel && res && res.ok !== false) {
         statsLabel.textContent = formatEditCacheStats(res);
       }

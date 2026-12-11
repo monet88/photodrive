@@ -640,7 +640,7 @@ class UploadManager:
             try:
                 meta = resp.json()
                 if isinstance(meta, dict) and meta.get("id"):
-                    setattr(task, "_resumed_file_id", str(meta["id"]))
+                    setattr(task, "_resumed_file_id", str(meta["id"]))  # noqa: B010
             except Exception:
                 pass
             return "ok", task.size
@@ -1609,8 +1609,16 @@ class UploadManager:
             )
         else:
             done_total = job.completed_files + job.skipped_files
-            msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
-            self._finalize_job(job, notify=bool(job.notify_on_done), log_message=msg)
+            if job.failed_files > 0:
+                msg = (
+                    f"Tải lên hoàn tất một phần '{job.title}': "
+                    f"{done_total}/{job.total_files} file ({job.failed_files} lỗi) "
+                    f"trong {format_duration_vi(job.elapsed_sec)}"
+                )
+                self._finalize_job(job, notify=False, log_message=msg)
+            else:
+                msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
+                self._finalize_job(job, notify=bool(job.notify_on_done), log_message=msg)
 
     def _record_top_level_id(self, job: UploadJob, file_id: str, name: str) -> None:
         fid = str(file_id or "").strip()
@@ -1678,8 +1686,9 @@ class UploadManager:
         if error_message:
             job.error_message = error_message
         if log_message:
-            self._log("success" if status == "done" else "error", log_message)
-        if status == "done" and notify and job.notify_on_done:
+            log_level = "error" if status != "done" else ("warn" if job.failed_files > 0 else "success")
+            self._log(log_level, log_message)
+        if status == "done" and job.failed_files == 0 and notify and job.notify_on_done:
             notify_desktop("DriveFlow — Tải lên xong", log_message or f"Tải lên hoàn tất '{job.title}'")
         self._emit_jobs()
         if not job.auto_copy_share_link:

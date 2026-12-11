@@ -33,6 +33,29 @@ logger = logging.getLogger(__name__)
 _ILLEGAL_RE = re.compile(r'[<>:"/\\|?*]')
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WINDOWS_MAX_PATH_BUDGET = 240
+
+
+def validate_edit_cache_dir(
+    candidate: str | Path,
+    download_dir: str | Path = "",
+) -> tuple[bool, str]:
+    """Ensure Edit Cache stays outside filesystem/home roots and strictly separate from download_dir."""
+    raw = str(candidate or "").strip()
+    if not raw:
+        return False, "Thư mục Edit Cache không được để trống."
+    cand = Path(raw).expanduser().resolve(strict=False)
+    if cand == cand.parent:
+        return False, "Không thể đặt Edit Cache làm thư mục gốc ổ đĩa."
+    if cand == Path.home().resolve(strict=False):
+        return False, "Không thể đặt Edit Cache trùng thư mục người dùng."
+    dl_raw = str(download_dir or "").strip()
+    if dl_raw:
+        dl = Path(dl_raw).expanduser().resolve(strict=False)
+        cand_norm = Path(os.path.normcase(str(cand)))
+        dl_norm = Path(os.path.normcase(str(dl)))
+        if cand_norm == dl_norm or cand_norm.is_relative_to(dl_norm) or dl_norm.is_relative_to(cand_norm):
+            return False, "Thư mục Edit Cache phải tách biệt hoàn toàn với thư mục tải xuống (download_dir)."
+    return True, ""
 _INDEX_FILENAME = ".edit_cache_index.json"
 _DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 _WORKSPACE_MIME_PREFIX = "application/vnd.google-apps."
@@ -467,6 +490,9 @@ class EditorHandoffManager:
 
     def clear(self) -> dict[str, Any]:
         root = self.resolve_cache_root()
+        ok, err = validate_edit_cache_dir(root, str(self._settings.get("download_dir") or ""))
+        if not ok:
+            return {"ok": False, "error": err, **self.stats()}
         for child in list(root.iterdir()):
             if child.name == _INDEX_FILENAME:
                 continue
@@ -478,7 +504,7 @@ class EditorHandoffManager:
             except OSError:
                 pass
         self._get_index().clear()
-        return self.stats()
+        return {"ok": True, **self.stats()}
 
     def cancel(self, handoff_id: str = "") -> bool:
         with self._cancel_lock:

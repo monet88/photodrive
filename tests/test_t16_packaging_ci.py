@@ -183,6 +183,10 @@ def test_build_yml_gates_packaging_with_python_and_browser_tests():
     lt = job_blocks["lint-typecheck"]
     assert "ruff check ." in lt
     assert "pyright" in lt
+    assert "node --check ui/app.js" in lt
+    assert "ui/gallery.js" in lt
+    assert "worker/src/index.js" in lt
+    assert "python scripts/check.py --glossary-only" in lt
 
     # test-python job
     assert "test-python" in job_blocks
@@ -295,46 +299,79 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
     pub = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pub)
 
-    win_exe = tmp_path / "DriveFlow-Setup.exe"
-    mac_dmg = tmp_path / "DriveFlow-macOS-arm64.dmg"
-    win_exe.write_bytes(b"exe")
-    mac_dmg.write_bytes(b"dmg")
+    win_setup = tmp_path / "DriveFlow-Setup.exe"
+    win_exe = tmp_path / "DriveFlow.exe"
+    mac_arm = tmp_path / "DriveFlow-macOS-arm64.dmg"
+    mac_intel = tmp_path / "DriveFlow-macOS-x86_64.dmg"
+    win_setup.write_bytes(b"setup-exe")
+    win_exe.write_bytes(b"portable-exe")
+    mac_arm.write_bytes(b"dmg-arm64")
+    mac_intel.write_bytes(b"dmg-x86_64")
+    staged_files = [win_setup, win_exe, mac_arm, mac_intel]
+    checksums_tmp = tmp_path / "_staged_SHA256SUMS.txt"
+    expected_manifest_sha = pub._write_checksums(staged_files, checksums_tmp)
+    checksums_bytes = checksums_tmp.read_bytes()
 
     monkeypatch.setenv("GITHUB_REPOSITORY", "monet88/photodrive")
     monkeypatch.setenv("GH_TOKEN", "fake-token")
     monkeypatch.setenv("TAG", "v1.0.0")
     monkeypatch.delenv("MAC_SMOKE_TEST_VERIFIED", raising=False)
+    monkeypatch.delenv("EXPECTED_SHA256", raising=False)
 
     gh_calls: list[list[str]] = []
     r2_calls: list[tuple[str, list[str]]] = []
+    call_order: list[str] = []
+    uploaded_checksums: list[str] = []
+
+    import json
 
     def fake_run(cmd, **kwargs):
         gh_calls.append(list(cmd))
         if cmd[:3] == ["gh", "release", "view"]:
             if any("--json" in c for c in cmd) and "assets" in cmd[-1]:
-                payload = '{"isDraft": true, "assets": [{"name": "DriveFlow-Setup.exe"}, {"name": "DriveFlow-macOS-arm64.dmg"}]}'
+                payload = json.dumps({
+                    "isDraft": True,
+                    "assets": [{"name": p.name} for p in staged_files] + [{"name": "SHA256SUMS.txt"}],
+                })
                 return MagicMock(returncode=0, stdout=payload)
             return MagicMock(returncode=1, stdout="")
+        if cmd[:3] == ["gh", "release", "upload"]:
+            for arg in cmd:
+                if str(arg).endswith("SHA256SUMS.txt") and Path(arg).is_file():
+                    uploaded_checksums.append(Path(arg).read_text(encoding="utf-8"))
+            return MagicMock(returncode=0)
         if cmd[:3] == ["gh", "release", "download"]:
             dl_dir = Path(cmd[cmd.index("--dir") + 1])
-            (dl_dir / "DriveFlow-Setup.exe").write_bytes(b"exe")
-            (dl_dir / "DriveFlow-macOS-arm64.dmg").write_bytes(b"dmg")
+            for p in staged_files:
+                (dl_dir / p.name).write_bytes(p.read_bytes())
+            (dl_dir / "SHA256SUMS.txt").write_bytes(checksums_bytes)
+            return MagicMock(returncode=0)
+        if cmd[:3] == ["gh", "release", "edit"]:
+            call_order.append("gh_edit")
             return MagicMock(returncode=0)
         return MagicMock(returncode=0, stdout="")
 
-    monkeypatch.setattr(pub.subprocess, "run", fake_run)
-    monkeypatch.setattr(pub, "_publish_r2", lambda tag, files: r2_calls.append((tag, [f.name for f in files])))
+    def fake_publish_r2(tag, files):
+        call_order.append("publish_r2")
+        r2_calls.append((tag, [f.name for f in files]))
 
-    # 1. --draft creates a Draft release and never touches Cloudflare R2
-    rc = pub.main(["--draft", str(win_exe), str(mac_dmg)])
+    monkeypatch.setattr(pub.subprocess, "run", fake_run)
+    monkeypatch.setattr(pub, "_publish_r2", fake_publish_r2)
+
+    # 1. --draft creates a Draft release with all 4 binaries + SHA256SUMS.txt and never touches R2
+    rc = pub.main(["--draft", *(str(p) for p in staged_files)])
     assert rc == 0
     assert any(c[:3] == ["gh", "release", "create"] and "--draft" in c for c in gh_calls)
     assert any(c[:3] == ["gh", "release", "upload"] for c in gh_calls)
+    assert len(uploaded_checksums) == 1
+    assert "DriveFlow-macOS-x86_64.dmg" in uploaded_checksums[0]
     assert r2_calls == []
 
-    # 1b. --draft with missing macOS .dmg fails fast instead of staging partial Draft
-    with pytest.raises(RuntimeError, match=r"macOS \(\.dmg\)"):
-        pub.main(["--draft", str(win_exe)])
+    # 1b. --draft rejects missing x86_64 dmg or missing DriveFlow.exe
+    with pytest.raises(RuntimeError, match="DriveFlow-macOS-x86_64.dmg"):
+        pub.main(["--draft", str(win_setup), str(win_exe), str(mac_arm)])
+    with pytest.raises(RuntimeError, match="DriveFlow.exe"):
+        pub.main(["--draft", str(win_setup), str(mac_arm), str(mac_intel)])
 
     # 2. --promote without mac_smoke_test_verified is blocked
     gh_calls.clear()
@@ -354,7 +391,10 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
         if cmd[:3] == ["gh", "release", "view"]:
             return MagicMock(
                 returncode=0,
-                stdout='{"isDraft": false, "assets": [{"name": "DriveFlow-Setup.exe"}, {"name": "DriveFlow-macOS-arm64.dmg"}]}',
+                stdout=json.dumps({
+                    "isDraft": False,
+                    "assets": [{"name": p.name} for p in staged_files] + [{"name": "SHA256SUMS.txt"}],
+                }),
             )
         return MagicMock(returncode=0, stdout="")
 
@@ -363,21 +403,106 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
         pub.main(["--promote", "--mac-smoke-test-verified"])
     assert r2_calls == []
 
-    # 3. --promote with incomplete assets (missing macOS .dmg) is blocked
-    def fake_run_missing_mac(cmd, **kwargs):
+    # 3. --promote with missing x86_64 .dmg is blocked
+    def fake_run_missing_intel(cmd, **kwargs):
         if cmd[:3] == ["gh", "release", "view"]:
-            return MagicMock(returncode=0, stdout='{"isDraft": true, "assets": [{"name": "DriveFlow-Setup.exe"}]}')
+            return MagicMock(
+                returncode=0,
+                stdout=json.dumps({
+                    "isDraft": True,
+                    "assets": [
+                        {"name": "DriveFlow-Setup.exe"},
+                        {"name": "DriveFlow.exe"},
+                        {"name": "DriveFlow-macOS-arm64.dmg"},
+                        {"name": "SHA256SUMS.txt"},
+                    ],
+                }),
+            )
         return MagicMock(returncode=0, stdout="")
 
-    monkeypatch.setattr(pub.subprocess, "run", fake_run_missing_mac)
-    with pytest.raises(RuntimeError, match=r"macOS \(\.dmg\)"):
+    monkeypatch.setattr(pub.subprocess, "run", fake_run_missing_intel)
+    with pytest.raises(RuntimeError, match="DriveFlow-macOS-x86_64.dmg"):
         pub.main(["--promote", "--mac-smoke-test-verified"])
     assert r2_calls == []
 
-    # 4. --promote with confirmation + complete assets uploads to R2 and publishes (--draft=false)
+    # 3b. --promote rejects corrupted binary SHA-256 mismatch and wrong EXPECTED_SHA256
+    def fake_run_corrupt_dmg(cmd, **kwargs):
+        if cmd[:3] == ["gh", "release", "download"]:
+            dl_dir = Path(cmd[cmd.index("--dir") + 1])
+            for p in staged_files:
+                (dl_dir / p.name).write_bytes(b"tampered" if p.name == "DriveFlow-macOS-arm64.dmg" else p.read_bytes())
+            (dl_dir / "SHA256SUMS.txt").write_bytes(checksums_bytes)
+            return MagicMock(returncode=0)
+        return fake_run(cmd, **kwargs)
+
+    monkeypatch.setattr(pub.subprocess, "run", fake_run_corrupt_dmg)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        pub.main(["--promote", "--mac-smoke-test-verified"])
+    assert r2_calls == []
+
+    monkeypatch.setattr(pub.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="SHA256SUMS.txt SHA-256 mismatch"):
+        pub.main(["--promote", "--mac-smoke-test-verified", "--expected-sha256", "0" * 64])
+    assert r2_calls == []
+
+    # 3c. Failed gh release edit --draft=false aborts before touching R2
+    def fake_run_edit_fails(cmd, **kwargs):
+        if cmd[:3] == ["gh", "release", "edit"]:
+            return MagicMock(returncode=1)
+        return fake_run(cmd, **kwargs)
+
+    monkeypatch.setattr(pub.subprocess, "run", fake_run_edit_fails)
+    with pytest.raises(RuntimeError, match="gh release edit --draft=false failed"):
+        pub.main(["--promote", "--mac-smoke-test-verified"])
+    assert r2_calls == []
+
+    # 4. --promote with confirmation + matching SHA-256 runs gh_edit BEFORE publish_r2
     monkeypatch.setattr(pub.subprocess, "run", fake_run)
     gh_calls.clear()
-    rc_prom = pub.main(["--promote", "--mac-smoke-test-verified"])
+    call_order.clear()
+    rc_prom = pub.main(["--promote", "--mac-smoke-test-verified", "--expected-sha256", expected_manifest_sha])
     assert rc_prom == 0
-    assert r2_calls == [("v1.0.0", ["DriveFlow-macOS-arm64.dmg", "DriveFlow-Setup.exe"])]
+    assert call_order == ["gh_edit", "publish_r2"]
+    assert r2_calls == [(
+        "v1.0.0",
+        ["DriveFlow-macOS-arm64.dmg", "DriveFlow-macOS-x86_64.dmg", "DriveFlow-Setup.exe", "DriveFlow.exe"],
+    )]
     assert any(c[:3] == ["gh", "release", "edit"] and "--draft=false" in c for c in gh_calls)
+
+
+def test_python_collection_isolated_from_playwright():
+    import subprocess
+    import sys
+
+    code = (
+        "import importlib.abc, sys\n"
+        "class _BlockPlaywright(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'playwright' or fullname.startswith('playwright.'):\n"
+        "            raise ModuleNotFoundError('playwright blocked')\n"
+        "sys.meta_path.insert(0, _BlockPlaywright())\n"
+        "import pytest\n"
+        "raise SystemExit(pytest.main(['--collect-only', '-q', '-m', 'not browser']))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Collection failed without playwright:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_glossary_avoid_terms_absent_from_user_docs():
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "check.py"), "--glossary-only"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"Glossary check failed:\n{proc.stdout}\n{proc.stderr}"
