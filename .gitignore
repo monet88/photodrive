@@ -22,6 +22,7 @@ Thumbs.db
 node_modules/
 .wrangler/
 
-# Local agent skills
+# Local agent skills & indexes
 .agents/
+.codegraph/
 skills-lock.json
