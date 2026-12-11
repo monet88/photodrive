@@ -424,3 +424,23 @@ def test_seam3_proxy_urls_no_crossorigin_and_settings_controls(tmp_path: Path) -
             assert not h.console_errors
     finally:
         server.shutdown()
+
+
+def test_loopback_server_swallows_connection_aborted_when_stderr_none(tmp_path: Path, monkeypatch):
+    import socket
+    import requests
+    from core.pixel_cache import PixelCacheServer, PixelCacheStore
+
+    store = PixelCacheStore(cache_dir=tmp_path / "px", max_mb=100)
+    srv = PixelCacheServer(store=store)
+    try:
+        monkeypatch.setattr(sys, "stderr", None)
+        # Connect and immediately RST/close socket without sending HTTP request
+        sock = socket.create_connection(("127.0.0.1", srv.port), timeout=2.0)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+        sock.close()
+        # Verify server still responds normally afterward
+        resp = requests.get(f"{srv.base_url}/bad", timeout=2.0)
+        assert resp.status_code == 404
+    finally:
+        srv.shutdown()

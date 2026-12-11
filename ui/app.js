@@ -3047,7 +3047,7 @@ function renderStudioLightboxCurrent() {
       window.PhotoDriveHooks?.handleLightboxNoThumb?.(cur);
       return;
     }
-    $("lightboxImg")?.classList.remove("pd-lb-blurup");
+    window.PhotoDriveHooks?.showLightboxTransientError?.(cur, () => renderStudioLightboxCurrent());
     lbImageLoaded = true;
     window.PhotoDriveHooks?.scheduleLightboxSlideshowStep?.();
   };

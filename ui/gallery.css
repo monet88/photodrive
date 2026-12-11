@@ -545,3 +545,34 @@ body.pd-gallery-active #uploadQueueCard:not(.expanded) {
 #pdEditConflictModal {
   z-index: 10020;
 }
+
+/* Live QA fixes: Lightbox header ellipsis & dark select controls on Windows */
+.studio-lb-title-wrap {
+  overflow: hidden;
+}
+
+#lightboxTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-lb-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-lb-tools {
+  flex-shrink: 0;
+}
+
+.select-input,
+.dual-acct-select {
+  background: var(--bg-input, #0f172a);
+  color: var(--text, #f1f5f9);
+  border: 1px solid var(--border, #334155);
+  color-scheme: dark;
+}

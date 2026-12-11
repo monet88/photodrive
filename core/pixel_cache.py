@@ -371,9 +371,22 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
         self.proxy = proxy
         super().__init__(server_address, RequestHandlerClass)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError)):
+            return
+        if sys.stderr is not None:
+            super().handle_error(request, client_address)
+
 
 class _PixelCacheHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Suppress stderr logging so PyInstaller --windowed (sys.stderr is None) never crashes.

@@ -1388,6 +1388,13 @@
     document.getElementById("pdEditConflictCloseBtn")?.addEventListener("click", () => {
       modal.classList.add("hidden");
     });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !modal.classList.contains("hidden")) {
+        e.preventDefault();
+        e.stopPropagation();
+        modal.classList.add("hidden");
+      }
+    }, { capture: true });
     return modal;
   }
 
@@ -1940,6 +1947,33 @@
     });
   }
 
+  function showLightboxTransientError(cur, onRetry) {
+    const img = document.getElementById("lightboxImg");
+    if (img) {
+      img.classList.remove("pd-lb-blurup");
+      img.removeAttribute("src");
+      img.style.display = "none";
+    }
+    const card = document.getElementById("lbRawPlaceholder");
+    if (!card || !cur) return;
+    card.innerHTML = `
+      <span class="pd-lb-raw-badge">⚠ 503</span>
+      <div class="pd-lb-raw-name">${escapeHtml(cur.name || "")}</div>
+      <div class="pd-lb-raw-meta">Không thể tải ảnh xem trước (lỗi tạm thời hoặc giới hạn tốc độ Drive).</div>
+      <div class="pd-lb-raw-actions">
+        <button type="button" class="btn-primary" id="lbRetryPreviewBtn">↻ Thử lại</button>
+        <button type="button" class="btn-secondary" id="lbErrDownloadBtn">↓ Tải về</button>
+      </div>
+    `;
+    card.classList.remove("hidden");
+    document.getElementById("lbRetryPreviewBtn")?.addEventListener("click", () => {
+      if (typeof onRetry === "function") onRetry();
+    });
+    document.getElementById("lbErrDownloadBtn")?.addEventListener("click", () => {
+      document.getElementById("lbDownloadBtn")?.click();
+    });
+  }
+
   function abortLightboxPrefetch() {
     if (_lbPrefetchTimer) {
       clearTimeout(_lbPrefetchTimer);
@@ -2025,6 +2059,7 @@
     setLightboxSlideshowSec,
     handleLightboxNoThumb,
     showLightboxRawPlaceholder,
+    showLightboxTransientError,
     hideLightboxRawPlaceholder,
     scheduleLightboxPrefetch,
     abortLightboxPrefetch,
