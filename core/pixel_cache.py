@@ -42,8 +42,8 @@ _MAX_REDIRECTS = 3
 _MAX_METADATA_BYTES = 256 * 1024
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 _STREAM_CHUNK_SIZE = 65536
-_ALLOWED_UPSTREAM_SUFFIXES = (".googleusercontent.com", ".ggpht.com", ".googleapis.com")
-_ALLOWED_UPSTREAM_APEX = {"googleusercontent.com", "ggpht.com", "googleapis.com"}
+_ALLOWED_UPSTREAM_HOSTS = {"www.googleapis.com", "docs.google.com", "drive-thirdparty.googleusercontent.com"}
+_ALLOWED_UPSTREAM_HOST_RE = re.compile(r"^lh\d+\.(googleusercontent\.com|ggpht\.com)$")
 _ALLOWED_IMAGE_CONTENT_TYPES = {
     "image/jpeg",
     "image/jpg",
@@ -88,9 +88,7 @@ def _is_allowed_upstream_url(url: str) -> bool:
     if port not in (None, 443):
         return False
     host = (parts.hostname or "").lower().rstrip(".")
-    return bool(host) and (
-        host in _ALLOWED_UPSTREAM_APEX or any(host.endswith(suf) for suf in _ALLOWED_UPSTREAM_SUFFIXES)
-    )
+    return bool(host) and (host in _ALLOWED_UPSTREAM_HOSTS or bool(_ALLOWED_UPSTREAM_HOST_RE.fullmatch(host)))
 
 
 def _normalize_purge_account_key(account_email: str) -> str:

@@ -342,6 +342,7 @@ def test_streaming_upload_resumes_and_preserves_exact_bytes(tmp_path: Path, monk
             job.uploaded_bytes = max(0, job.uploaded_bytes + nbytes)
             progress_calls.append((nbytes, counted_for_speed))
 
+        monkeypatch.setattr("core.uploader._is_valid_session_uri", lambda uri: True)
         status, err = mgr._upload_one(job, task, {}, on_chunk)
         assert status == "ok", f"Unexpected status={status}, err={err}"
         assert bytes(received) == payload
@@ -653,7 +654,7 @@ def test_upload_history_persistence_and_resume_across_restart(tmp_path: Path):
                 size=2048,
                 drive_parent_id="root",
                 relative_path="RAW_28_11.rar",
-                session_uri="https://upload.example.com/resumable/abc123",
+                session_uri="https://www.googleapis.com/upload/drive/v3/files?upload_id=abc123",
                 uploaded_offset=1024,
                 completed=False,
             ),
@@ -674,7 +675,7 @@ def test_upload_history_persistence_and_resume_across_restart(tmp_path: Path):
     assert restored.pause_event.is_set()
     assert len(restored.tasks) == 2
     assert restored.tasks[0].completed is True
-    assert restored.tasks[1].session_uri == "https://upload.example.com/resumable/abc123"
+    assert restored.tasks[1].session_uri == "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc123"
     assert restored.tasks[1].uploaded_offset == 1024
     assert restored.elapsed_sec == 120.5
 
@@ -809,6 +810,9 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
 
     class FakeAuth(DriveAuthManager):
         def get_access_token(self):
+            return "fake-token"
+
+        def get_access_token_for_account(self, email: str = ""):
             return "fake-token"
 
     cache_file = tmp_path / "cleaner_cache.json.gz"
@@ -979,6 +983,9 @@ def test_cleaner_cached_search_and_sync(tmp_path: Path):
         def get_access_token(self):
             return "fake-token"
 
+        def get_access_token_for_account(self, email: str = ""):
+            return "fake-token"
+
     cache_file = tmp_path / "cleaner_cache.json.gz"
     done_ev = threading.Event()
 
@@ -1053,6 +1060,9 @@ def test_cleaner_parallel_sharded_scan_and_delta_sync(tmp_path: Path):
 
     class FakeAuth(DriveAuthManager):
         def get_access_token(self):
+            return "fake-token"
+
+        def get_access_token_for_account(self, email: str = ""):
             return "fake-token"
 
     cache_file = tmp_path / "cleaner_delta_cache.json.gz"

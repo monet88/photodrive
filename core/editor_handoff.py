@@ -75,17 +75,28 @@ def _account_partition_segment(account_email: str = "") -> str:
     return f"acct_{safe[:12]}_{digest}"
 
 
+_IO_REPARSE_TAG_SYMLINK = 0xA000000C
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
 def _is_link_or_reparse(path: Path) -> bool:
-    """Return True if path is a symlink or a Windows reparse point/junction."""
+    """Return True if path is a symlink or a Windows directory junction/symlink reparse point."""
     try:
         st = os.lstat(path)
     except OSError:
         return False
     if stat.S_ISLNK(st.st_mode):
         return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction) and is_junction(path):
+        return True
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     file_attrs = getattr(st, "st_file_attributes", 0)
-    return bool(reparse_flag and (file_attrs & reparse_flag))
+    if not (reparse_flag and (file_attrs & reparse_flag)):
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    # Cloud placeholders (OneDrive/iCloud IO_REPARSE_TAG_CLOUD*) are regular synced files, not links.
+    return tag in (0, _IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT)
 
 
 def _assert_contained_cache_path(path: Path, cache_root: Path, *, allow_root: bool = False) -> Path:

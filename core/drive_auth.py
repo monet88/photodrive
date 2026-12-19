@@ -466,9 +466,8 @@ class DriveAuthManager:
         return creds.token if creds and creds.valid else None
 
     def get_access_token_for_account(self, email: str = "") -> Optional[str]:
-        if not email or email.strip().lower() == self._active_email:
-            return self.get_access_token()
-        creds = self._ensure_valid_creds(email)
+        target = (email or "").strip().lower()
+        creds = self._ensure_valid_creds(target)
         return creds.token if creds and creds.valid else None
 
     def force_refresh_token(self, email: str = "") -> Optional[str]:
@@ -552,7 +551,7 @@ class DriveAuthManager:
     def get_service_for_account(self, account_email: str = "", api_key: str = ""):
         """Return a thread-local Google Drive API v3 service for a specific connected email."""
         target = (account_email or "").strip().lower()
-        if not target or target == self._active_email:
+        if not target:
             return self.get_service(api_key=api_key)
         creds = self._ensure_valid_creds(target)
         if creds is None:

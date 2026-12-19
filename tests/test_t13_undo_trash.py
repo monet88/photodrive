@@ -220,7 +220,7 @@ def test_bridge_unified_explorer_trashed_partial_failure_and_cross_account_resto
     assert any(t == "explorer_permanent_delete" for t, _ in emitted)
 
     emitted.clear()
-    bridge._cleaner.empty_trash = lambda: {"ok": True}
+    bridge._cleaner.empty_trash = lambda account_email="": {"ok": True}
     bridge.cleaner_empty_trash()
     assert any(t == "explorer_permanent_delete" for t, _ in emitted)
 

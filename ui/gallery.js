@@ -489,7 +489,7 @@
       const aIdx = items.findIndex((x) => x && x.id === opts.anchorId);
       if (aIdx >= 0) {
         const aRow = Math.floor(aIdx / g.cols);
-        listEl.scrollTop = Math.max(0, aRow * g.rowStride + (Number(opts.anchorOffset) || 0));
+        listEl.scrollTop = Math.max(0, g.padTop + aRow * g.rowStride + (Number(opts.anchorOffset) || 0));
       }
     } else if (!opts.preserveScroll) {
       listEl.scrollTop = 0;
@@ -822,7 +822,8 @@
     }
     const lb = _ctx.getLightboxState?.();
     const lbAcct = normalizeRawEmail(lb?.accountEmail);
-    if (lb && Array.isArray(lb.items) && (!targetAcct || !lbAcct || targetAcct === lbAcct)) {
+    const lbMatches = targetAcct ? Boolean(lbAcct && targetAcct === lbAcct) : !lbAcct;
+    if (lb?.open && Array.isArray(lb.items) && lbMatches) {
       for (const it of lb.items) {
         if (it && idSet.has(it.id) && !out.has(it.id)) out.set(it.id, { ...it });
       }
@@ -1229,11 +1230,12 @@
   const FILE_SVG = `<svg viewBox="0 0 48 56" width="42" height="48"><path d="M8 4H30L40 14V50C40 52.2 38.2 54 36 54H8C5.8 54 4 52.2 4 50V8C4 5.8 5.8 4 8 4Z" fill="#1e293b" stroke="#475569" stroke-width="2"/><path d="M30 4V14H40" fill="#334155"/></svg>`;
 
   function escapeHtml(s) {
-    return String(s || "")
+    return String(s ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function normalizeRawEmail(email) {
@@ -2058,7 +2060,14 @@
       removeExplorerItemsInPlace(ids, acct);
       _ctx?.invalidateCleanerResult?.();
     } else if (type === "explorer_permanent_delete") {
-      dismissUndoToast();
+      if (_undoState) {
+        const evAcct = normalizeRawEmail(payload?.account_email);
+        const undoAcct = normalizeRawEmail(_undoState.accountEmail);
+        const acctMatch = !evAcct || !undoAcct || evAcct === undoAcct;
+        const evIds = Array.isArray(payload?.file_ids) ? payload.file_ids : [];
+        const idOverlap = !evIds.length || evIds.some((id) => _undoState.ids?.includes(id));
+        if (acctMatch && idOverlap) dismissUndoToast();
+      }
     } else if (type === "upload_auto_shared" && payload && typeof payload === "object") {
       if (payload.ok) {
         const count = Number(payload.count || 1);
@@ -2116,8 +2125,7 @@
     }
     const conflictModal = document.getElementById("pdEditConflictModal");
     if (conflictModal && !conflictModal.classList.contains("hidden") && _editConflictAccountEmail === removed) {
-      _editConflictAccountEmail = "";
-      conflictModal.classList.add("hidden");
+      closeEditConflictModal();
     }
   }
 

@@ -568,7 +568,7 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
             return MagicMock(returncode=0)
         return MagicMock(returncode=0, stdout="")
 
-    def fake_publish_r2(tag, files):
+    def fake_publish_r2(tag, files, update_latest=True):
         call_order.append("publish_r2")
         r2_calls.append((tag, [f.name for f in files]))
 

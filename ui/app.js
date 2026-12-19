@@ -358,6 +358,7 @@ window.onBackendEvent = function (type, payload) {
     }
 
     if (newEmail !== lastAuthEmail) {
+      closeExpNameModal(null);
       authEpoch++;
       lastAuthEmail = newEmail;
       expLoadSeq++;
@@ -1744,9 +1745,10 @@ const FILE_SVG = `<svg viewBox="0 0 48 56" width="42" height="48"><path d="M8 4H
 async function initExplorerTreeAndQuota() {
   const mySeq = ++expTreeQuotaSeq;
   const reqEmail = lastAuthEmail;
+  const reqApiEmail = normalizeAcctEmail(reqEmail);
   const reqEpoch = authEpoch;
   expTreeLoaded = true;
-  const qRes = await window.pywebview.api.explorer_quota(reqEmail);
+  const qRes = await window.pywebview.api.explorer_quota(reqApiEmail);
   if (mySeq !== expTreeQuotaSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   if (qRes && qRes.ok && qRes.info) {
     const info = qRes.info;
@@ -1766,7 +1768,7 @@ async function initExplorerTreeAndQuota() {
     $("explorerTree").innerHTML = `<div class="tree-loading">Kết nối Google Drive để xem cây thư mục.</div>`;
     return;
   }
-  const tRes = await window.pywebview.api.explorer_tree_children("root", reqEmail);
+  const tRes = await window.pywebview.api.explorer_tree_children("root", reqApiEmail);
   if (mySeq !== expTreeQuotaSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   if (tRes && tRes.ok) {
     treeChildrenMap["root"] = mergePinnedTreeChildren("root", tRes.folders || []);
@@ -1776,7 +1778,7 @@ async function initExplorerTreeAndQuota() {
     if (!crumb.id || crumb.id === "root" || crumb.id === "__trash__") continue;
     treeExpanded.add(crumb.id);
     if (!treeChildrenMap[crumb.id]) {
-      const subRes = await window.pywebview.api.explorer_tree_children(crumb.id, reqEmail);
+      const subRes = await window.pywebview.api.explorer_tree_children(crumb.id, reqApiEmail);
       if (mySeq !== expTreeQuotaSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
       if (subRes && subRes.ok) {
         treeChildrenMap[crumb.id] = subRes.folders;
@@ -1842,7 +1844,7 @@ window.toggleTreeFolder = async (id) => {
     if (!treeChildrenMap[id]) {
       const reqEmail = lastAuthEmail;
       const reqEpoch = authEpoch;
-      const res = await window.pywebview.api.explorer_tree_children(id, reqEmail);
+      const res = await window.pywebview.api.explorer_tree_children(id, normalizeAcctEmail(reqEmail));
       if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
       treeChildrenMap[id] = res && res.ok ? res.folders : [];
     }
@@ -1938,31 +1940,32 @@ function markItemSharedInUi(id, accountEmail = "") {
   if (!id) return;
   const targetAcct = normalizeAcctEmail(accountEmail);
   const lbAcct = normalizeAcctEmail(lbAccountEmail);
-  if (Array.isArray(lbItems) && lbItems.length && (!targetAcct || !lbAcct || targetAcct === lbAcct)) {
+  if (Array.isArray(lbItems) && lbItems.length && (!targetAcct || (lbAcct && targetAcct === lbAcct))) {
     lbItems = lbItems.map((it) => (it.id === id ? { ...it, shared: true } : it));
   }
   const activeAcct = normalizeAcctEmail(lastAuthEmail);
-  if (targetAcct && activeAcct && targetAcct !== activeAcct) return;
   let singleChanged = false;
-  expItemsCache = expItemsCache.map((it) => {
-    if (it.id === id && !it.shared) {
-      singleChanged = true;
-      const updated = { ...it, shared: true };
-      expItemsById.set(id, updated);
-      return updated;
-    }
-    return it;
-  });
-  if (Array.isArray(expFolderItemsBackup)) {
-    expFolderItemsBackup = expFolderItemsBackup.map((it) => (it.id === id ? { ...it, shared: true } : it));
-  }
-  expSortedCache = expSortedCache.map((it) => (it.id === id ? { ...it, shared: true } : it));
   let treeChanged = false;
-  for (const pid of Object.keys(treeChildrenMap)) {
-    const list = treeChildrenMap[pid];
-    if (Array.isArray(list) && list.some((c) => c.id === id && !c.shared)) {
-      treeChildrenMap[pid] = list.map((c) => (c.id === id ? { ...c, shared: true } : c));
-      treeChanged = true;
+  if (!targetAcct || !activeAcct || targetAcct === activeAcct) {
+    expItemsCache = expItemsCache.map((it) => {
+      if (it.id === id && !it.shared) {
+        singleChanged = true;
+        const updated = { ...it, shared: true };
+        expItemsById.set(id, updated);
+        return updated;
+      }
+      return it;
+    });
+    if (Array.isArray(expFolderItemsBackup)) {
+      expFolderItemsBackup = expFolderItemsBackup.map((it) => (it.id === id ? { ...it, shared: true } : it));
+    }
+    expSortedCache = expSortedCache.map((it) => (it.id === id ? { ...it, shared: true } : it));
+    for (const pid of Object.keys(treeChildrenMap)) {
+      const list = treeChildrenMap[pid];
+      if (Array.isArray(list) && list.some((c) => c.id === id && !c.shared)) {
+        treeChildrenMap[pid] = list.map((c) => (c.id === id ? { ...c, shared: true } : c));
+        treeChanged = true;
+      }
     }
   }
   if (treeChanged) renderTree();
@@ -1983,7 +1986,7 @@ function markItemSharedInUi(id, accountEmail = "") {
   if (expLayoutMode === "dual") {
     ["left", "right"].forEach((s) => {
       const st = dualState[s];
-      if (!st || (accountEmail && st.email !== accountEmail)) return;
+      if (!st || (targetAcct && normalizeAcctEmail(st.email) !== targetAcct)) return;
       if (st.items.some((it) => it.id === id && !it.shared)) {
         st.items = st.items.map((it) => (it.id === id ? { ...it, shared: true } : it));
         const listEl = $(DUAL_DOM[s]?.list);
@@ -2202,7 +2205,9 @@ function scheduleExplorerThumbnailSync(folderId) {
 
 function handleExplorerItemAdded(payload) {
   if (!payload || !payload.item || !payload.item.id) return;
-  if (payload.account_email && lastAuthEmail && payload.account_email !== lastAuthEmail) {
+  const evAcct = normalizeAcctEmail(payload.account_email);
+  const activeAcct = normalizeAcctEmail(lastAuthEmail);
+  if (evAcct && activeAcct && evAcct !== activeAcct) {
     if (expLayoutMode === "dual" && typeof handleDualItemAdded === "function") {
       handleDualItemAdded(payload);
     }
@@ -2321,10 +2326,10 @@ function handleExplorerItemsBatch(batch) {
     batch.forEach((p) => {
       if (!p || !p.item || !p.item.id) return;
       const pid = p.parent_id || "root";
-      const targetEmail = p.account_email || lastAuthEmail || "";
+      const targetEmail = normalizeAcctEmail(p.account_email || lastAuthEmail);
       ["left", "right"].forEach((side) => {
         const st = dualState[side];
-        if (!st.email || (targetEmail && st.email !== targetEmail)) return;
+        if (!st.email || (targetEmail && normalizeAcctEmail(st.email) !== targetEmail)) return;
         const cur = st.stack[st.stack.length - 1];
         if (!cur || cur.id !== pid) return;
         const idx = st.items.findIndex((x) => x.id === p.item.id);
@@ -2342,7 +2347,9 @@ function handleExplorerItemsBatch(batch) {
   batch.forEach((p) => {
     if (!p || !p.item || !p.item.id) return;
     if ((p.parent_id || "root") !== cur.id) return;
-    if (p.account_email && lastAuthEmail && p.account_email !== lastAuthEmail) return;
+    const pAcct = normalizeAcctEmail(p.account_email);
+    const activeAcct = normalizeAcctEmail(lastAuthEmail);
+    if (pAcct && activeAcct && pAcct !== activeAcct) return;
     const existing = expItemsById.get(p.item.id);
     if (existing) {
       const merged = { ...existing, ...p.item };
@@ -2611,7 +2618,7 @@ function showBlankContextMenu(x, y) {
     $("ctxEmptyTrash").onclick = async () => {
       hideContextMenu();
       if (!confirm("Xoá vĩnh viễn toàn bộ file trong Thùng rác Google Drive? Hành động này không thể hoàn tác!")) return;
-      await window.pywebview.api.explorer_empty_trash(lastAuthEmail);
+      await window.pywebview.api.explorer_empty_trash(normalizeAcctEmail(lastAuthEmail));
     };
     $("ctxRefresh").onclick = () => { hideContextMenu(); refreshExplorerAll(); };
     return;
@@ -2682,7 +2689,7 @@ async function deletePermanentSelectedItems(fallbackItem) {
   if (!confirm(`Xoá vĩnh viễn ${label}? Hành động này không thể hoàn tác!`)) return;
   expSelectedIds.clear();
   syncExplorerSelectionClasses();
-  await window.pywebview.api.explorer_delete_permanent_many(ids, lastAuthEmail);
+  await window.pywebview.api.explorer_delete_permanent_many(ids, normalizeAcctEmail(lastAuthEmail));
 }
 
 async function pasteHere() {
@@ -2784,12 +2791,13 @@ function sortTreeChildren(list) {
 
 async function refreshExplorerTreeInBackground() {
   const reqEmail = lastAuthEmail;
+  const reqApiEmail = normalizeAcctEmail(reqEmail);
   const reqEpoch = authEpoch;
   const expandedIds = Array.from(treeExpanded).filter((id) => id && id !== "root");
   await Promise.all([
     initExplorerTreeAndQuota(),
     ...expandedIds.map(async (expId) => {
-      const tRes = await window.pywebview.api.explorer_tree_children(expId, reqEmail);
+      const tRes = await window.pywebview.api.explorer_tree_children(expId, reqApiEmail);
       if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
       if (tRes && tRes.ok) {
         treeChildrenMap[expId] = mergePinnedTreeChildren(expId, tRes.folders || []);
@@ -3405,7 +3413,7 @@ function renderStudioLightboxCurrent() {
 function openStudioLightbox(item, customList = null, accountEmail = "") {
   if (!item || !window.PhotoDriveHooks?.isLightboxInspectable?.(item)) return;
   const srcList = Array.isArray(customList) ? customList : expSortedCache;
-  lbAccountEmail = accountEmail || "";
+  lbAccountEmail = normalizeAcctEmail(accountEmail || lastAuthEmail);
   window.PhotoDriveHooks?.initLightboxSlideshow?.(currentSettings?.lb_slideshow_sec);
   lbItems = (srcList || []).filter((x) => !x.is_folder && window.PhotoDriveHooks?.isLightboxInspectable?.(x));
   lbIndex = lbItems.findIndex((x) => x.id === item.id);
@@ -3441,6 +3449,8 @@ function closeStudioLightbox() {
   lbDragActive = false;
   $("lightboxViewport")?.classList.remove("panning");
   lbAccountEmail = "";
+  lbItems = [];
+  lbIndex = -1;
   lbImageLoaded = false;
   const prevFocus = lbPrevFocusEl;
   lbPrevFocusEl = null;
@@ -3764,7 +3774,7 @@ async function runExplorerSearch(rawQuery, opts = {}) {
 
   const reqEmail = lastAuthEmail;
   const reqEpoch = authEpoch;
-  const res = await window.pywebview.api.explorer_search_cached(q, reqEmail);
+  const res = await window.pywebview.api.explorer_search_cached(q, normalizeAcctEmail(reqEmail));
   if (mySeq !== expSearchSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
 
   if (res && res.ok && res.data && res.data.has_cache) {
@@ -3927,6 +3937,7 @@ async function loadExplorer(folderId, search, opts = {}) {
   const mySeq = ++expLoadSeq;
   const reqEmail = lastAuthEmail;
   const reqEpoch = authEpoch;
+  const listEl = $("explorerList");
   expStreamActiveSeq = 0;
   expStreamFolderId = "";
   if (!opts.silent) {
@@ -3934,12 +3945,11 @@ async function loadExplorer(folderId, search, opts = {}) {
     expSelectionAnchorId = null;
     expSelectionFocusId = null;
     renderBreadcrumbs();
-    const listEl = $("explorerList");
     window.PhotoDriveHooks?.clearDetachedTileImages?.(listEl);
-    listEl.classList.remove("pd-virtualized");
-    listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
+    listEl?.classList.remove("pd-virtualized");
+    if (listEl) listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
   }
-  const res = await window.pywebview.api.explorer_list(folderId, search || "", reqEmail, mySeq, true);
+  const res = await window.pywebview.api.explorer_list(folderId, search || "", normalizeAcctEmail(reqEmail), mySeq, true);
   if (mySeq !== expLoadSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   if (res && res.cancelled) return;
   if (!res || !res.ok) {
@@ -3983,7 +3993,7 @@ async function loadExplorer(folderId, search, opts = {}) {
     renderExplorerItems();
   }
   if (opts.selectId) {
-    if (listEl.classList.contains("pd-virtualized") && window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    if (listEl?.classList.contains("pd-virtualized") && window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
       const idx = expSortedCache.findIndex((x) => x.id === opts.selectId);
       if (idx >= 0) window.PhotoDriveHooks.scrollVirtualGalleryToIndex?.(idx);
       syncExplorerSelectionClasses();
@@ -4045,6 +4055,8 @@ window.downloadSelectedExpItems = async (fallbackItem) => {
 };
 
 window.renameExpItem = async (id, oldName) => {
+  const reqEpoch = authEpoch;
+  const reqEmail = normalizeAcctEmail(lastAuthEmail);
   const existing = getItemById(id);
   const isFolder = existing ? Boolean(existing.is_folder) : true;
   const next = await openExpNameModal({
@@ -4054,8 +4066,9 @@ window.renameExpItem = async (id, oldName) => {
     selectStem: !isFolder,
     confirmLabel: "Lưu tên mới",
   });
-  if (!next || next === oldName) return;
-  const res = await window.pywebview.api.explorer_rename(id, next);
+  if (!next || next === oldName || reqEpoch !== authEpoch) return;
+  const res = await window.pywebview.api.explorer_rename(id, next, reqEmail);
+  if (reqEpoch !== authEpoch) return;
   if (res && res.ok) {
     expPendingRenames.set(id, { name: next, ts: Date.now() });
     expItemsCache = expItemsCache.map((it) => {
@@ -4153,6 +4166,9 @@ $("expSearchBtn")?.addEventListener("click", () => {
 });
 
 $("expMkdirBtn").addEventListener("click", async () => {
+  const reqEpoch = authEpoch;
+  const reqEmail = normalizeAcctEmail(lastAuthEmail);
+  const cur = expStack[expStack.length - 1];
   const name = await openExpNameModal({
     title: "Tạo thư mục mới",
     label: "Nhập tên thư mục mới:",
@@ -4160,9 +4176,9 @@ $("expMkdirBtn").addEventListener("click", async () => {
     selectStem: false,
     confirmLabel: "+ Tạo thư mục",
   });
-  if (!name) return;
-  const cur = expStack[expStack.length - 1];
-  const res = await window.pywebview.api.explorer_mkdir(cur.id, name);
+  if (!name || reqEpoch !== authEpoch || !cur) return;
+  const res = await window.pywebview.api.explorer_mkdir(cur.id, name, reqEmail);
+  if (reqEpoch !== authEpoch) return;
   if (res && res.ok) {
     const f = res.folder || {};
     const newFolderItem = {
@@ -4396,6 +4412,11 @@ function openDriveFolderInExplorer(targetId, targetName, accountEmail = "") {
   if (shouldUseDual) {
     const destEmail = accountEmail || lastAuthEmail || "";
     const normDest = normalizeAcctEmail(destEmail);
+    const available = typeof getAvailableDualAccounts === "function" ? getAvailableDualAccounts() : [];
+    if (normDest && available.length && !available.some((a) => normalizeAcctEmail(a?.email) === normDest)) {
+      window.PhotoDriveHooks?.showToast?.(`Tài khoản ${destEmail} không còn được kết nối.`, true);
+      return;
+    }
     const pane =
       normalizeAcctEmail(dualState.left.email) === normDest
         ? "left"

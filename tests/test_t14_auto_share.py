@@ -250,7 +250,7 @@ def test_top_level_ids_skip_all_skip_same_zero_byte_and_resume_200(tmp_path: Pat
         size=5,
         drive_parent_id="root_target",
         relative_path="resumed.jpg",
-        session_uri="https://upload.example/sess1",
+        session_uri="https://www.googleapis.com/upload/drive/v3/files?upload_id=sess1",
     )
     res_200 = mgr._upload_one(job, t_resumed, {}, lambda *a, **kw: None)
     assert res_200 == ("ok", "")

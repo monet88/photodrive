@@ -117,7 +117,14 @@ def test_query_resume_offset_401_unauthorized_preserves_session_and_refreshes(
     calls: list[dict[str, Any]] = []
 
     class _Sess:
-        def put(self, url: str, headers: dict[str, str] | None = None, data: Any = None, timeout: Any = None) -> _DummyResp:
+        def put(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            data: Any = None,
+            timeout: Any = None,
+            **kwargs: Any,
+        ) -> _DummyResp:
             hdrs = headers or {}
             calls.append({"url": url, "headers": dict(hdrs), "data_type": type(data).__name__})
             if hdrs.get("Content-Range") == "bytes */1024":
@@ -382,9 +389,11 @@ def test_pause_then_resume_uses_per_run_token_no_stale_finalize_or_share(
     monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid: {})
 
     share_calls: list[str] = []
+    share_called = threading.Event()
 
     def _fake_auto_share(job: UploadJob) -> None:
         share_calls.append(job.job_id)
+        share_called.set()
 
     monkeypatch.setattr(mgr, "_auto_share_job", _fake_auto_share)
 
@@ -448,6 +457,8 @@ def test_pause_then_resume_uses_per_run_token_no_stale_finalize_or_share(
 
     assert job.status == "done"
     assert task.completed is True
+    # _finalize_job flips job.status = "done" before calling _auto_share_job; wait for it on slower runners (macOS).
+    assert share_called.wait(timeout=3.0)
     # Must NOT have finalized & shared twice (once from stale Run #1, once from Run #2)
     assert share_calls == ["job_pr"]
     assert run_calls["n"] >= 2
@@ -504,7 +515,9 @@ def test_symlinks_and_junctions_rejected_everywhere(
     mgr = _make_mgr(tmp_path, auth, events=events)
     monkeypatch.setattr(mgr, "_list_folder_entries", lambda svc, fid: ({}, {}))
     monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid: {})
-    monkeypatch.setattr(mgr, "_ensure_drive_folder", lambda svc, pid, name, cache, account_email="": "drv_root_12345")
+    monkeypatch.setattr(
+        mgr, "_ensure_drive_folder", lambda svc, pid, name, cache, account_email="", stop_event=None: "drv_root_12345"
+    )
 
     # 1. check_conflicts skips symlink file & junction directory
     cf = mgr.check_conflicts([str(root)], "target_12345")
@@ -663,7 +676,7 @@ def test_per_parent_name_serialization_prevents_concurrent_overwrite_race(
             time.sleep(0.15)
             with guard:
                 in_flight -= 1
-            return _DummyResp(200, headers={"Location": f"https://upload.example/{my_id}"})
+            return _DummyResp(200, headers={"Location": f"https://www.googleapis.com/upload/drive/v3/files?upload_id={my_id}"})
 
         def put(self, url: str, **kwargs: Any) -> _DummyResp:
             fid = url.rsplit("/", 1)[-1]
@@ -827,7 +840,7 @@ def test_upload_retry_wait_respects_pause_and_cancel_events(
         size=128,
         drive_parent_id="root",
         relative_path="retry_stop.bin",
-        session_uri="https://upload.example/retry_503",
+        session_uri="https://www.googleapis.com/upload/drive/v3/files?upload_id=retry_503",
     )
     job = UploadJob(
         job_id="job_retry_stop",

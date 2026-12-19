@@ -624,7 +624,8 @@ def test_upstream_host_allowlist_redirects_and_bearer_isolation(tmp_path: Path) 
             "https://evil.example.com/thumb=s220",
             "https://lh3.googleusercontent.com@evil.example.com/thumb=s220",
             "https://lh3.googleusercontent.com:8443/thumb=s220",
-            "https://docs.google.com/feeds/vt?id=123&sz=s220",
+            "https://script.googleusercontent.com/macros/echo?user_content_key=x",
+            "https://evil-bucket.storage.googleapis.com/thumb.png",
         ]
         for idx, bad_url in enumerate(bad_urls):
             fid = f"bad-host-{idx:04d}"

@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -69,6 +70,27 @@ def _is_within_root(path: Path, root_norm: Path) -> bool:
 
 def _entry_rank(entry: dict[str, Any]) -> tuple[str, str]:
     return (str(entry.get("modifiedTime") or ""), str(entry.get("id") or ""))
+
+
+def _is_valid_session_uri(uri: Any) -> bool:
+    """Allow resumable upload session URIs only on HTTPS www.googleapis.com/upload/."""
+    if not isinstance(uri, str) or not uri:
+        return False
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    return (parts.hostname or "").lower() == "www.googleapis.com" and parts.path.startswith("/upload/")
 
 
 def _pick_preferred_entry(current: Optional[dict[str, Any]], candidate: dict[str, Any]) -> dict[str, Any]:
@@ -527,13 +549,16 @@ class UploadFileTask:
         completed = bool(raw.get("completed", False))
         offset = max(0, int(raw.get("uploaded_offset") or 0))
         default_st = "done" if completed else "pending"
+        raw_sess_uri = raw.get("session_uri") or None
+        if raw_sess_uri and not _is_valid_session_uri(raw_sess_uri):
+            raw_sess_uri = None
         return cls(
             local_path=Path(raw.get("local_path") or ""),
             name=raw.get("name") or "",
             size=int(raw.get("size") or 0),
             drive_parent_id=raw.get("drive_parent_id") or "root",
             relative_path=raw.get("relative_path") or "",
-            session_uri=raw.get("session_uri") or None,
+            session_uri=raw_sess_uri,
             uploaded_offset=offset,
             completed=completed,
             status=str(raw.get("status") or default_st),
@@ -701,7 +726,8 @@ class UploadManager:
         self, sess: requests.Session, task: UploadFileTask, token: Optional[str] = None
     ) -> tuple[str, int]:
         """Query Google Drive for exact committed byte offset on an active resumable session."""
-        if not task.session_uri:
+        if not task.session_uri or not _is_valid_session_uri(task.session_uri):
+            task.session_uri = None
             return "expired", 0
         headers = {
             "Content-Length": "0",
@@ -710,7 +736,7 @@ class UploadManager:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            resp = sess.put(task.session_uri, headers=headers, data=b"", timeout=30)
+            resp = sess.put(task.session_uri, headers=headers, data=b"", timeout=30, allow_redirects=False)
         except Exception:
             return "unknown", task.uploaded_offset
 
@@ -1027,6 +1053,7 @@ class UploadManager:
             if not job or job.status not in ("queued", "preparing", "uploading"):
                 return False
             job.pause_event.set()
+            job.run_gen += 1
             job._run_token.reason = "paused"
             job._run_token.stop_event.set()
             job.status = "paused"
@@ -1103,6 +1130,7 @@ class UploadManager:
             if not job:
                 return False
             job.cancel_event.set()
+            job.run_gen += 1
             job._run_token.reason = "cancelled"
             job._run_token.stop_event.set()
             if job_id in self._pending_queue:
@@ -1607,7 +1635,12 @@ class UploadManager:
                 elif p.is_dir():
                     root_norm = _norm_local_path(p)
                     root_drive_id = self._ensure_drive_folder(
-                        svc, job.target_folder_id, p.name, folder_cache, account_email=job.account_email
+                        svc,
+                        job.target_folder_id,
+                        p.name,
+                        folder_cache,
+                        account_email=job.account_email,
+                        stop_event=run_token.stop_event,
                     )
                     self._record_top_level_id(job, root_drive_id, p.name)
                     for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
@@ -1622,8 +1655,15 @@ class UploadManager:
                         rel_parts = cur_dir.relative_to(p).parts
                         parent_drive_id = root_drive_id
                         for part in rel_parts:
+                            if self._is_run_stopped(job, run_token):
+                                break
                             parent_drive_id = self._ensure_drive_folder(
-                                svc, parent_drive_id, part, folder_cache, account_email=job.account_email
+                                svc,
+                                parent_drive_id,
+                                part,
+                                folder_cache,
+                                account_email=job.account_email,
+                                stop_event=run_token.stop_event,
                             )
                         for fname in filenames:
                             fpath = cur_dir / fname
@@ -1815,14 +1855,22 @@ class UploadManager:
                 for f in list(active_futures.keys()):
                     f.cancel()
 
-        if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
-            if job.run_gen == run_token.gen and run_token.reason != "removed":
-                job.speed_bps = 0.0
-                job.eta_sec = 0.0
-                job.elapsed_sec = prev_elapsed + (time.time() - start_time)
-                job.status = "cancelled" if (run_token.reason == "cancelled" or job.cancel_event.is_set()) else "paused"
-                self._emit_jobs()
-            return
+            with self._lock:
+                if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                    if job.run_gen == run_token.gen and run_token.reason != "removed":
+                        job.speed_bps = 0.0
+                        job.eta_sec = 0.0
+                        job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+                        job.status = "cancelled" if (run_token.reason == "cancelled" or job.cancel_event.is_set()) else "paused"
+                        emit_stopped = True
+                    else:
+                        emit_stopped = False
+                else:
+                    emit_stopped = None
+            if emit_stopped is not None:
+                if emit_stopped:
+                    self._emit_jobs()
+                return
 
         job.speed_bps = 0.0
         job.eta_sec = 0.0
@@ -1912,11 +1960,12 @@ class UploadManager:
         error_message: str = "",
         run_token: Optional[_UploadRunToken] = None,
     ) -> None:
-        if run_token is not None and (run_token.stop_event.is_set() or job.run_gen != run_token.gen):
-            return
-        job.status = status
-        if error_message:
-            job.error_message = error_message
+        with self._lock:
+            if run_token is not None and (run_token.stop_event.is_set() or job.run_gen != run_token.gen):
+                return
+            job.status = status
+            if error_message:
+                job.error_message = error_message
         if log_message:
             log_level = "error" if status != "done" else ("warn" if job.failed_files > 0 else "success")
             self._log(log_level, log_message)
@@ -2166,7 +2215,10 @@ class UploadManager:
                             self._refresh_for(job.account_email)
                             raise RuntimeError("HTTP 401 (đang làm mới token)")
                         init_resp.raise_for_status()
-                        task.session_uri = init_resp.headers["Location"]
+                        loc = init_resp.headers["Location"]
+                        if not _is_valid_session_uri(loc):
+                            raise RuntimeError("Invalid Drive resumable upload session URI.")
+                        task.session_uri = loc
                         reconcile_offset(0)
                         needs_offset_sync = False
 
@@ -2177,6 +2229,7 @@ class UploadManager:
                             headers={"Content-Length": "0"},
                             data=b"",
                             timeout=30,
+                            allow_redirects=False,
                         )
                         if put_resp.status_code == 401:
                             task.session_uri = None
@@ -2229,6 +2282,7 @@ class UploadManager:
                                     headers=put_headers,
                                     data=stream,
                                     timeout=(12, 120),
+                                    allow_redirects=False,
                                 )
                             except _UploadStoppedError:
                                 if stream.bytes_reported:

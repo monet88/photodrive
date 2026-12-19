@@ -1238,10 +1238,8 @@ class AppBridge(GalleryBridgeMixin):
             root_id = self._get_account_root_id(resolved_email)
             meta = self._fetch_trash_item_meta(file_id, resolved_email, root_id)
             self._explorer.trash_item(file_id, account_email=resolved_email)
-            active = (self._auth.get_active_email() or "").strip().lower()
-            if not resolved_email or resolved_email.lower() == active:
-                removed = self._cleaner.sync_cache_trash([file_id]) or []
-                self._stash_removed_cleaner_items(resolved_email, [file_id], removed)
+            removed = self._cleaner.sync_cache_trash([file_id], account_email=resolved_email) or []
+            self._stash_removed_cleaner_items(resolved_email, [file_id], removed)
             self._emit_to_ui("explorer_trashed", {"items": [meta], "account_email": resolved_email})
             return {"ok": True, "account_email": resolved_email, "items": [meta]}
         except Exception as exc:
@@ -1290,10 +1288,8 @@ class AppBridge(GalleryBridgeMixin):
                 except Exception as exc:
                     err_msg = str(exc)
             if trashed_ok:
-                active = (self._auth.get_active_email() or "").strip().lower()
-                if not resolved_email or resolved_email.lower() == active:
-                    removed = self._cleaner.sync_cache_trash(trashed_ok) or []
-                    self._stash_removed_cleaner_items(resolved_email, trashed_ok, removed)
+                removed = self._cleaner.sync_cache_trash(trashed_ok, account_email=resolved_email) or []
+                self._stash_removed_cleaner_items(resolved_email, trashed_ok, removed)
                 self._emit_to_ui(
                     "explorer_trashed",
                     {"items": trashed_items, "account_email": resolved_email},
@@ -1818,9 +1814,10 @@ class AppBridge(GalleryBridgeMixin):
         return self._cleaner.trash_files(file_ids)
 
     def cleaner_empty_trash(self) -> dict[str, Any]:
-        self._clear_undo_stash_for_account(self._auth.get_active_email() or "")
-        self._emit_to_ui("explorer_permanent_delete", {"action": "cleaner_empty_trash"})
-        return self._cleaner.empty_trash()
+        active = (self._auth.get_active_email() or "").strip().lower()
+        self._clear_undo_stash_for_account(active)
+        self._emit_to_ui("explorer_permanent_delete", {"action": "cleaner_empty_trash", "account_email": active})
+        return self._cleaner.empty_trash(account_email=active)
 
 
 def _setup_tray(bridge: AppBridge, window: webview.Window) -> Any:

@@ -1747,9 +1747,14 @@ class DownloadManager:
         tasks: list[FileTask],
         sess: requests.Session,
         run_token: Optional[_RunToken] = None,
+        visited: Optional[set[str]] = None,
     ) -> None:
         if self._is_run_stopped(job, run_token):
             return
+        seen_folders = visited if visited is not None else set()
+        if folder_id in seen_folders:
+            return
+        seen_folders.add(folder_id)
         entries = list_public_folder(folder_id, sess)
         if len(entries) >= 50:
             self._log(
@@ -1764,7 +1769,9 @@ class DownloadManager:
                 sub_name = sanitize_filename(entry.name)
                 sub_dir = local_dir / sub_name
                 next_rel = f"{rel_prefix}/{sub_name}" if rel_prefix else sub_name
-                self._walk_public_folder(job, entry.item_id, sub_dir, next_rel, tasks, sess, run_token=run_token)
+                self._walk_public_folder(
+                    job, entry.item_id, sub_dir, next_rel, tasks, sess, run_token=run_token, visited=seen_folders
+                )
             else:
                 rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
                 tasks.append(
@@ -1838,6 +1845,12 @@ class DownloadManager:
             try:
                 raw = json.loads(state_path.read_text(encoding="utf-8"))
                 saved_segs = raw.get("segments")
+                if (
+                    self._part_meta_matches(raw, task)
+                    and not isinstance(raw.get("segments"), list)
+                    and 0 < part_path.stat().st_size < task.size
+                ):
+                    return None  # Keep single-stream partial file instead of truncating it
                 if (
                     self._part_meta_matches(raw, task)
                     and part_path.stat().st_size == task.size
@@ -2120,7 +2133,11 @@ class DownloadManager:
                     if state_path.exists():
                         try:
                             raw_meta = json.loads(state_path.read_text(encoding="utf-8"))
-                            meta_ok = self._part_meta_matches(raw_meta, task)
+                            segs = raw_meta.get("segments")
+                            is_incomplete_ms = isinstance(segs, list) and any(
+                                not isinstance(s, list) or len(s) != 3 or int(s[2]) <= int(s[1]) for s in segs
+                            )
+                            meta_ok = self._part_meta_matches(raw_meta, task) and not is_incomplete_ms
                         except Exception:
                             meta_ok = False
                     if not meta_ok:

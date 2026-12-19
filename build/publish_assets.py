@@ -16,6 +16,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -218,7 +219,10 @@ def _stage_github_draft_release(tag: str, files: list[Path]) -> None:
     print(f"Staged {len(bin_files)} asset(s) + {CHECKSUMS_FILENAME} to Draft GitHub Release {tag} (not published).")
 
 
-def _publish_r2(tag: str, files: list[Path]) -> None:
+VERSION_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
+
+
+def _publish_r2(tag: str, files: list[Path], *, update_latest: bool = True) -> None:
     account_id, bucket, access_key, secret_key = _get_r2_config()
 
     import boto3  # pyright: ignore[reportMissingImports]
@@ -233,17 +237,26 @@ def _publish_r2(tag: str, files: list[Path]) -> None:
         config=Config(signature_version="s3v4"),
     )
 
+    # Upload all immutable versioned objects first so a partial failure never mixes latest/.
     for p in files:
         ctype = "application/x-msdownload" if p.suffix.lower() == ".exe" else "application/octet-stream"
         ver_key = f"{tag}/{p.name}"
-        lat_key = f"latest/{p.name}"
         s3.upload_file(
             str(p), bucket, ver_key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=31536000"}
         )
+        print(f"Uploaded to R2: {ver_key}")
+
+    if not update_latest:
+        print(f"Skipped R2 latest/ update for non-latest release {tag}.")
+        return
+
+    for p in files:
+        ctype = "application/x-msdownload" if p.suffix.lower() == ".exe" else "application/octet-stream"
+        lat_key = f"latest/{p.name}"
         s3.upload_file(
             str(p), bucket, lat_key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=300"}
         )
-        print(f"Uploaded to R2: {ver_key} & {lat_key}")
+        print(f"Uploaded to R2: {lat_key}")
 
     listed = s3.list_objects_v2(Bucket=bucket, Prefix=f"{tag}/")
     assets = []
@@ -289,7 +302,7 @@ def _promote_release(
     _get_r2_config()
 
     view_res = subprocess.run(
-        ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft,assets"],
+        ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft,assets,isLatest"],
         capture_output=True,
         text=True,
         timeout=GH_TIMEOUT_SEC,
@@ -337,7 +350,7 @@ def _promote_release(
             )
             if pub_res.returncode != 0:
                 raise RuntimeError(f"gh release edit --draft=false failed with exit code {pub_res.returncode}")
-        _publish_r2(tag, binary_files)
+        _publish_r2(tag, binary_files, update_latest=(not r2_only or bool(meta.get("isLatest", True))))
     if r2_only:
         print(f"Retried Cloudflare R2 upload for published release {tag}.")
     else:
@@ -400,9 +413,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     tag = (os.environ.get("TAG") or os.environ.get("GITHUB_REF_NAME") or "").strip()
-    if not tag.startswith("v"):
+    if not VERSION_TAG_RE.fullmatch(tag):
         if args.promote or args.r2_only:
-            raise RuntimeError(f"Invalid release tag {tag!r}: promotion requires a 'v*' version tag.")
+            raise RuntimeError(f"Invalid release tag {tag!r}: promotion requires strict semver 'vX.Y.Z[-pre]'.")
         print(f"Not a version tag ({tag!r}) — skipping publish.")
         return 0
 
