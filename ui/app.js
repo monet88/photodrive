@@ -221,8 +221,89 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
+
+function isSafeImageUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return false;
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol === "https:") return true;
+    return (
+      parsed.protocol === "http:" &&
+      parsed.hostname === "127.0.0.1" &&
+      /^\d+$/.test(parsed.port) &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch (_err) {
+    return false;
+  }
+}
+
+function isSafeExternalUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!/^https?:\/\//i.test(text)) return false;
+  try {
+    const parsed = new URL(text);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch (_err) {
+    return false;
+  }
+}
+
+function extractDriveFolderId(raw) {
+  const text = String(raw || "").trim().replace(/^[<>"']+|[<>"']+$/g, "");
+  if (!text) return "";
+  const idRe = /^[A-Za-z0-9_-]{10,80}$/;
+  const normalized = /^https?:\/\//i.test(text) ? text : `https://${text}`;
+  let parsed;
+  try {
+    parsed = new URL(normalized);
+  } catch (_err) {
+    return "";
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "drive.google.com" && host !== "docs.google.com") return "";
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+  const folderMatch = parsed.pathname.match(/\/drive\/(?:u\/\d+\/)?folders\/([A-Za-z0-9_-]+)/);
+  if (folderMatch && idRe.test(folderMatch[1])) return folderMatch[1];
+  const fileMatch =
+    parsed.pathname.match(/\/file\/d\/([A-Za-z0-9_-]+)/) ||
+    parsed.pathname.match(/\/(?:document|spreadsheets|presentation|drawings)\/d\/([A-Za-z0-9_-]+)/);
+  if (fileMatch && idRe.test(fileMatch[1])) return fileMatch[1];
+  const qid = (parsed.searchParams.get("id") || "").trim();
+  if (idRe.test(qid)) return qid;
+  return "";
+}
+
+function bindJobListActions(listEl, handlers) {
+  if (!listEl || listEl._pdActionsBound) return;
+  listEl._pdActionsBound = true;
+  listEl.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-action]");
+    if (!el || !listEl.contains(el)) return;
+    const action = el.dataset.action;
+    const handler = handlers[action];
+    if (!handler) return;
+    if (action !== "toggle") e.stopPropagation();
+    handler(el.dataset.jobId, el);
+  });
+}
+
+// Capture phase is required because <img> error events do not bubble.
+document.addEventListener(
+  "error",
+  (e) => {
+    const target = e && e.target;
+    if (target && target.tagName === "IMG" && target.dataset.expThumb === "1") {
+      target.style.display = "none";
+    }
+  },
+  true
+);
 
 window.onBackendEvent = function (type, payload) {
   if (type === "jobs") {
@@ -484,7 +565,7 @@ function renderJobs(jobs) {
   if (sig === lastJobsSig) {
     // Fast in-place update without rebuilding DOM or breaking button hover/clicks
     jobs.forEach((job) => {
-      const card = list.querySelector(`.job-item[data-job-id="${job.job_id}"]`);
+      const card = list.querySelector(`.job-item[data-job-id="${CSS.escape(job.job_id)}"]`);
       if (!card) return;
       const titleEl = card.querySelector(".job-title");
       if (titleEl && titleEl.textContent !== job.title) titleEl.textContent = job.title;
@@ -532,15 +613,16 @@ function renderJobs(jobs) {
           ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
           : "";
 
-      const openFolderBtn = `<button class="icon-action-btn" title="Mở thư mục lưu để kiểm tra file" onclick="event.stopPropagation(); openJobFolder('${job.job_id}')">📁</button>`;
+      const jidEsc = escapeHtml(job.job_id);
+      const openFolderBtn = `<button class="icon-action-btn" title="Mở thư mục lưu để kiểm tra file" data-action="open-folder" data-job-id="${jidEsc}">📁</button>`;
       const hasOtherActiveDl = jobs.some(
         (j) => ["scanning", "downloading"].includes(j.status) && j.job_id !== job.job_id
       );
       const canPrioritizeDl = job.status === "queued" || isPaused;
       const prioBtnsDl = canPrioritizeDl
-        ? `<button class="btn-prioritize" title="Đưa lên đầu hàng đợi" onclick="event.stopPropagation(); prioritizeJob('${job.job_id}', false)">⬆ Lên đầu</button>` +
+        ? `<button class="btn-prioritize" title="Đưa lên đầu hàng đợi" data-action="prioritize" data-job-id="${jidEsc}" data-preempt="0">⬆ Lên đầu</button>` +
           (hasOtherActiveDl
-            ? `<button class="btn-prioritize" title="Tạm dừng mục đang chạy và tải ngay mục này" onclick="event.stopPropagation(); prioritizeJob('${job.job_id}', true)">⚡ Chạy ngay</button>`
+            ? `<button class="btn-prioritize" title="Tạm dừng mục đang chạy và tải ngay mục này" data-action="prioritize" data-job-id="${jidEsc}" data-preempt="1">⚡ Chạy ngay</button>`
             : "")
         : "";
 
@@ -549,28 +631,28 @@ function renderJobs(jobs) {
         actions = `
           ${prioBtnsDl}
           ${openFolderBtn}
-          <button class="btn-pause" onclick="event.stopPropagation(); pauseJob('${job.job_id}')">⏸ Tạm dừng</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">✕ Huỷ tức thì</button>
+          <button class="btn-pause" data-action="pause" data-job-id="${jidEsc}">⏸ Tạm dừng</button>
+          <button class="btn-cancel" data-action="cancel" data-job-id="${jidEsc}">✕ Huỷ tức thì</button>
         `;
       } else if (isPaused) {
         actions = `
           ${prioBtnsDl}
           ${openFolderBtn}
-          <button class="btn-resume" onclick="event.stopPropagation(); resumeJob('${job.job_id}')">▶ Tiếp tục</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">✕ Huỷ</button>
+          <button class="btn-resume" data-action="resume" data-job-id="${jidEsc}">▶ Tiếp tục</button>
+          <button class="btn-cancel" data-action="cancel" data-job-id="${jidEsc}">✕ Huỷ</button>
         `;
       } else {
         const retryLabel = job.failed_files > 0 ? "↻ Tải lại lỗi" : "↻ Thử lại";
         actions = `
-          ${job.can_retry_failed ? `<button class="btn-resume" onclick="event.stopPropagation(); retryFailed('${job.job_id}')">${retryLabel}</button>` : ""}
+          ${job.can_retry_failed ? `<button class="btn-resume" data-action="retry" data-job-id="${jidEsc}">${retryLabel}</button>` : ""}
           ${openFolderBtn}
-          <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="event.stopPropagation(); removeJob('${job.job_id}')">×</button>
+          <button class="icon-action-btn" title="Xoá khỏi danh sách" data-action="remove" data-job-id="${jidEsc}">×</button>
         `;
       }
 
       return `
-        <div class="job-item ${isExp ? "expanded" : ""}" data-job-id="${job.job_id}">
-          <div class="job-item-head" onclick="toggleJobExpand('${job.job_id}')" title="Bấm để xem danh sách file và tình trạng tải">
+        <div class="job-item ${isExp ? "expanded" : ""}" data-job-id="${jidEsc}">
+          <div class="job-item-head" data-action="toggle" data-job-id="${jidEsc}" title="Bấm để xem danh sách file và tình trạng tải">
             <span class="job-chevron">▶</span>
             <div class="job-status-icon ${iconClass}">${iconChar}</div>
             <div class="job-info">
@@ -580,7 +662,7 @@ function renderJobs(jobs) {
             </div>
             <div class="job-actions">${actions}</div>
           </div>
-          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="drawer-${job.job_id}"></div>
+          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="drawer-${jidEsc}"></div>
         </div>
       `;
     })
@@ -641,7 +723,7 @@ function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
         <div class="job-drawer-tools">
           <input type="text" class="job-drawer-search" placeholder="Tìm file..." value="${escapeHtml(st.query || "")}" />
           ${extraBtn}
-          <button class="btn-mini" onclick="${opts.folderFn}('${jobId}')">${opts.folderBtnLabel}</button>
+          <button class="btn-mini" data-action="${opts.folderAction}" data-job-id="${escapeHtml(jobId)}">${opts.folderBtnLabel}</button>
         </div>
       </div>
       <div class="job-files-scroll"></div>
@@ -725,7 +807,7 @@ function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
 
   if (files.length > slice.length) {
     const rem = files.length - slice.length;
-    rowsHtml += `<button class="btn-mini" style="align-self:center;margin-top:4px;" onclick="${opts.loadMoreFn}('${jobId}')">Hiện thêm (${rem.toLocaleString("vi-VN")} file nữa)</button>`;
+    rowsHtml += `<button class="btn-mini" style="align-self:center;margin-top:4px;" data-action="${opts.loadMoreAction}" data-job-id="${escapeHtml(jobId)}">Hiện thêm (${rem.toLocaleString("vi-VN")} file nữa)</button>`;
   }
 
   scrollEl.innerHTML = rowsHtml;
@@ -736,8 +818,8 @@ const DL_DRAWER_OPTS = {
   activeKey: "downloading",
   activeLabel: "Đang tải",
   folderBtnLabel: "📂 Mở thư mục",
-  folderFn: "openJobFolder",
-  loadMoreFn: "loadMoreJobFiles",
+  folderAction: "open-folder",
+  loadMoreAction: "load-more",
   byteField: "downloaded",
   scanningText: "Đang quét danh sách file trên Google Drive...",
 };
@@ -746,10 +828,10 @@ const UP_DRAWER_OPTS = {
   activeKey: "uploading",
   activeLabel: "Đang up",
   folderBtnLabel: "📂 Thư mục máy",
-  folderFn: "openUploadSource",
+  folderAction: "open-source",
   extraToolHtml: (jobId) =>
-    `<button class="btn-drive-open" style="padding:4px 10px;font-size:11.5px;" onclick="openUploadDriveFolder('${jobId}')" title="Mở thư mục đích trên Google Drive trong Explorer">☁ Mở trên Drive</button>`,
-  loadMoreFn: "loadMoreUploadJobFiles",
+    `<button class="btn-drive-open" style="padding:4px 10px;font-size:11.5px;" data-action="open-drive" data-job-id="${escapeHtml(jobId)}" title="Mở thư mục đích trên Google Drive trong Explorer">☁ Mở trên Drive</button>`,
+  loadMoreAction: "load-more",
   byteField: "uploaded",
   scanningText: "Đang tạo cấu trúc thư mục và quét file nguồn...",
 };
@@ -782,7 +864,7 @@ async function refreshJobDrawer(jobId, force = false) {
 }
 
 window.toggleJobExpand = (jobId) => {
-  const card = document.querySelector(`.job-item[data-job-id="${jobId}"]`);
+  const card = document.querySelector(`.job-item[data-job-id="${CSS.escape(jobId)}"]`);
   const drawer = document.getElementById(`drawer-${jobId}`);
   if (expandedJobIds.has(jobId)) {
     expandedJobIds.delete(jobId);
@@ -807,6 +889,18 @@ window.openJobFolder = async (jobId) => {
   const path = latestJobsMap[jobId]?.output_path || currentSettings.download_dir || "";
   await window.pywebview.api.open_folder(path);
 };
+
+bindJobListActions($("jobList"), {
+  toggle: (id) => window.toggleJobExpand(id),
+  "open-folder": (id) => window.openJobFolder(id),
+  prioritize: (id, el) => window.prioritizeJob(id, el.dataset.preempt === "1"),
+  pause: (id) => window.pauseJob(id),
+  cancel: (id) => window.cancelJob(id),
+  resume: (id) => window.resumeJob(id),
+  retry: (id) => window.retryFailed(id),
+  remove: (id) => window.removeJob(id),
+  "load-more": (id) => window.loadMoreJobFiles(id),
+});
 
 function renderRecentDirs(dirs, activeDir) {
   const sel = $("recentDirsSelect");
@@ -1447,7 +1541,7 @@ $("clearLogBtn").addEventListener("click", async () => {
 });
 
 $("showLoginGuideBtn").addEventListener("click", () => {
-  if (loginGuideUrl) {
+  if (loginGuideUrl && (loginGuideUrl.startsWith("file://") || isSafeImageUrl(loginGuideUrl))) {
     $("loginGuideImg").src = loginGuideUrl;
   }
   $("loginGuideModal").classList.remove("hidden");
@@ -1541,7 +1635,7 @@ function renderTreeNode(id, name, icon = "📁", expandable = true) {
   const isExpanded = expandable && treeExpanded.has(id);
   const children = treeChildrenMap[id] || [];
   const caretHtml = expandable
-    ? `<span class="tree-caret" onclick="event.stopPropagation(); toggleTreeFolder('${id}')">${isExpanded ? "▾" : "▸"}</span>`
+    ? `<span class="tree-caret" data-tree-toggle-id="${escapeHtml(id)}">${isExpanded ? "▾" : "▸"}</span>`
     : `<span class="tree-caret"></span>`;
   const childrenHtml = isExpanded
     ? `<div class="tree-children">${children.map((c) => renderTreeNode(c.id, c.name, c.shared ? MINI_SHARED_FOLDER_SVG : "📁", true)).join("")}</div>`
@@ -1570,6 +1664,12 @@ function renderTree() {
   if (!treeEl._pdDelegatedClick) {
     treeEl._pdDelegatedClick = true;
     treeEl.addEventListener("click", (e) => {
+      const caret = e.target.closest(".tree-caret[data-tree-toggle-id]");
+      if (caret) {
+        e.stopPropagation();
+        window.toggleTreeFolder(caret.dataset.treeToggleId);
+        return;
+      }
       if (e.target.closest(".tree-caret")) return;
       const row = e.target.closest(".tree-node-row[data-tree-id]");
       if (row) window.selectTreeFolder(row.dataset.treeId, row.dataset.treeName || "");
@@ -1668,9 +1768,9 @@ function renderThumbHtml(it, isSmall = false, accountEmail = "") {
     }
     return it.shared ? SHARED_FOLDER_SVG : FOLDER_SVG;
   }
-  if (it.thumbnailLink) {
+  if (it.thumbnailLink && isSafeImageUrl(it.thumbnailLink)) {
     const cls = isSmall ? "details-thumb" : "exp-thumb-img";
-    return `<img src="${escapeHtml(it.thumbnailLink)}" class="${cls}" draggable="false" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display='none'" />`;
+    return `<img src="${escapeHtml(it.thumbnailLink)}" class="${cls}" data-exp-thumb="1" draggable="false" referrerpolicy="no-referrer" loading="lazy" />`;
   }
   return isSmall ? `<span style="font-size:16px;">📄</span>` : FILE_SVG;
 }
@@ -1756,7 +1856,7 @@ function renderExplorerItemHtml(it) {
 
   if (["xl", "lg", "md", "sm"].includes(expViewMode)) {
     return `
-      <div class="exp-item exp-grid-item ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+      <div class="exp-item exp-grid-item ${sel} ${cut}" data-id="${escapeHtml(it.id)}" title="${escapeHtml(tip)}">
         <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
         <div class="exp-item-name">${escapeHtml(it.name)}</div>
         ${it.folder_path ? `<div class="exp-item-path">📁 ${escapeHtml(it.folder_path)}</div>` : ""}
@@ -1769,7 +1869,7 @@ function renderExplorerItemHtml(it) {
       : `${getItemTypeLabel(it)} · ${formatBytes(it.size)} · ${it.modifiedTime || ""}`;
     const sub = it.folder_path ? `📁 ${it.folder_path} · ${baseSub}` : baseSub;
     return `
-      <div class="exp-item exp-tile-item ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+      <div class="exp-item exp-tile-item ${sel} ${cut}" data-id="${escapeHtml(it.id)}" title="${escapeHtml(tip)}">
         <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
         <div class="exp-tile-info">
           <div class="exp-item-name">${escapeHtml(it.name)}</div>
@@ -1780,7 +1880,7 @@ function renderExplorerItemHtml(it) {
   }
   if (expViewMode === "details") {
     return `
-      <div class="exp-item details-row ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+      <div class="exp-item details-row ${sel} ${cut}" data-id="${escapeHtml(it.id)}" title="${escapeHtml(tip)}">
         <div class="details-name-cell">
           ${renderThumbHtml(it, true)}
           <div style="min-width:0;overflow:hidden;">
@@ -1795,7 +1895,7 @@ function renderExplorerItemHtml(it) {
     `;
   }
   return `
-    <div class="exp-item exp-row ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+    <div class="exp-item exp-row ${sel} ${cut}" data-id="${escapeHtml(it.id)}" title="${escapeHtml(tip)}">
       ${renderThumbHtml(it, true)}
       <span class="exp-name">${escapeHtml(it.name)}</span>
       ${it.folder_path ? `<span class="exp-row-path">📁 ${escapeHtml(it.folder_path)}</span>` : ""}
@@ -1978,7 +2078,7 @@ function handleExplorerItemAdded(payload) {
     if (isVirtualized) {
       window.PhotoDriveHooks.refreshVirtualGalleryInPlace?.();
     } else {
-      const domEl = listEl.querySelector(`.exp-item[data-id="${item.id}"]`);
+      const domEl = listEl.querySelector(`.exp-item[data-id="${CSS.escape(item.id)}"]`);
       if (domEl) {
         const tmp = document.createElement("div");
         tmp.innerHTML = renderExplorerItemHtml(merged).trim();
@@ -2014,7 +2114,7 @@ function handleExplorerItemAdded(payload) {
           expRenderedCount += gapSlice.length;
           listEl.insertAdjacentHTML("beforeend", gapSlice.map(renderExplorerItemHtml).join(""));
         }
-        if (!listEl.querySelector(`.exp-item[data-id="${item.id}"]`)) {
+        if (!listEl.querySelector(`.exp-item[data-id="${CSS.escape(item.id)}"]`)) {
           const domItems = listEl.querySelectorAll(".exp-item");
           const tmp = document.createElement("div");
           tmp.innerHTML = renderExplorerItemHtml(item).trim();
@@ -2936,7 +3036,7 @@ window.addEventListener(
       }
       syncExplorerSelectionClasses();
       if (!isVirtualized) {
-        const targetEl = document.querySelector(`#explorerList .exp-item[data-id="${targetId}"]`);
+        const targetEl = document.querySelector(`#explorerList .exp-item[data-id="${CSS.escape(targetId)}"]`);
         if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
       }
     } else if (key === "Escape") {
@@ -2991,7 +3091,8 @@ function getLightboxPreviewUrl(item, size = 2048) {
     return window.PhotoDriveHooks.buildProxyImageUrl(item, size, lbAccountEmail);
   }
   const raw = item.thumbnailLink || "";
-  return raw ? raw.replace(/=s\d+/, `=s${size}`) : "";
+  const candidate = raw ? raw.replace(/=s\d+/, `=s${size}`) : "";
+  return isSafeImageUrl(candidate) ? candidate : "";
 }
 
 function applyLightboxTransform() {
@@ -3065,29 +3166,38 @@ function renderStudioLightboxCurrent() {
       window.PhotoDriveHooks?.hideLightboxRawPlaceholder?.();
       const s400Url = getLightboxPreviewUrl(cur, 400);
       const s2048Url = getLightboxPreviewUrl(cur, 2048);
-      img.style.display = "";
-      img.classList.add("pd-lb-blurup");
-      img.onerror = null;
-      img.src = s400Url;
-
-      const hi = new Image();
-      lbHiImg = hi;
-      hi.referrerPolicy = "no-referrer";
-      hi.onload = () => {
-        if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
-        window.PhotoDriveHooks?.hideLightboxRawPlaceholder?.();
-        img.style.display = "";
-        img.onerror = null;
-        img.src = s2048Url;
-        img.classList.remove("pd-lb-blurup");
+      if (!s400Url && !s2048Url) {
+        window.PhotoDriveHooks?.showLightboxRawPlaceholder?.(cur);
         lbImageLoaded = true;
         window.PhotoDriveHooks?.scheduleLightboxSlideshowStep?.();
-      };
-      hi.onerror = () => {
-        if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
-        handleNoThumb();
-      };
-      hi.src = s2048Url;
+      } else {
+        img.style.display = "";
+        img.classList.add("pd-lb-blurup");
+        img.onerror = null;
+        if (s400Url) img.src = s400Url;
+        else img.removeAttribute("src");
+
+        if (s2048Url) {
+          const hi = new Image();
+          lbHiImg = hi;
+          hi.referrerPolicy = "no-referrer";
+          hi.onload = () => {
+            if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+            window.PhotoDriveHooks?.hideLightboxRawPlaceholder?.();
+            img.style.display = "";
+            img.onerror = null;
+            img.src = s2048Url;
+            img.classList.remove("pd-lb-blurup");
+            lbImageLoaded = true;
+            window.PhotoDriveHooks?.scheduleLightboxSlideshowStep?.();
+          };
+          hi.onerror = () => {
+            if (seq !== lbRenderSeq || $("lightboxModal")?.classList.contains("hidden")) return;
+            handleNoThumb();
+          };
+          hi.src = s2048Url;
+        }
+      }
     }
   }
   setLightboxZoom(1);
@@ -3299,12 +3409,20 @@ $("lbTrashBtn")?.addEventListener("click", async () => {
 })();
 
 function renderBreadcrumbs() {
-  $("expBreadcrumbs").innerHTML = expStack
+  const el = $("expBreadcrumbs");
+  el.innerHTML = expStack
     .map(
       (c, idx) =>
-        `<button class="crumb-btn" onclick="jumpCrumb(${idx})">${escapeHtml(c.name)}</button>${idx < expStack.length - 1 ? " / " : ""}`
+        `<button class="crumb-btn" data-crumb-idx="${idx}">${escapeHtml(c.name)}</button>${idx < expStack.length - 1 ? " / " : ""}`
     )
     .join("");
+  if (!el._pdDelegatedCrumbClick) {
+    el._pdDelegatedCrumbClick = true;
+    el.addEventListener("click", (e) => {
+      const btn = e.target.closest(".crumb-btn[data-crumb-idx]");
+      if (btn) window.jumpCrumb(Number(btn.dataset.crumbIdx));
+    });
+  }
 }
 
 function hideExpSearchBanner() {
@@ -3400,9 +3518,14 @@ async function runExplorerSearch(rawQuery, opts = {}) {
     return;
   }
   if (q.includes("drive.google.com")) {
+    const extractedId = extractDriveFolderId(q);
+    if (!extractedId) {
+      showExpSearchBanner(`<span>⚠️ Link Google Drive không hợp lệ.</span>`);
+      return;
+    }
     resetExplorerSearchState();
-    expStack = [{ id: q, name: "Thư mục từ Link" }];
-    await loadExplorer(q, "");
+    expStack = [{ id: extractedId, name: "Thư mục từ Link" }];
+    await loadExplorer(extractedId, "");
     return;
   }
 
@@ -3866,7 +3989,7 @@ $("expMkdirBtn").addEventListener("click", async () => {
       expSelectionFocusId = newFolderItem.id;
       renderTree();
       renderExplorerItems();
-      const row = document.querySelector(`#explorerList .exp-item[data-id="${newFolderItem.id}"]`);
+      const row = document.querySelector(`#explorerList .exp-item[data-id="${CSS.escape(newFolderItem.id)}"]`);
       if (row) row.scrollIntoView({ block: "nearest" });
       refreshExplorerTreeInBackground();
       loadExplorer(cur.id, "", { selectId: newFolderItem.id, silent: true });
@@ -4022,7 +4145,7 @@ async function refreshUploadJobDrawer(jobId, force = false) {
 }
 
 window.toggleUploadJobExpand = (jobId) => {
-  const card = document.querySelector(`.job-item[data-upload-job-id="${jobId}"]`);
+  const card = document.querySelector(`.job-item[data-upload-job-id="${CSS.escape(jobId)}"]`);
   const drawer = document.getElementById(`up-drawer-${jobId}`);
   if (expandedUploadJobIds.has(jobId)) {
     expandedUploadJobIds.delete(jobId);
@@ -4123,7 +4246,7 @@ function renderUploadJobs(jobs) {
     .join("|");
   if (sig === lastUploadJobsSig) {
     jobs.forEach((job) => {
-      const card = list.querySelector(`.job-item[data-upload-job-id="${job.job_id}"]`);
+      const card = list.querySelector(`.job-item[data-upload-job-id="${CSS.escape(job.job_id)}"]`);
       if (!card) return;
       const meta = formatUploadJobMeta(job, activeSpeedBps);
       const metaEl = card.querySelector(".job-meta");
@@ -4166,10 +4289,11 @@ function renderUploadJobs(jobs) {
           ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
           : "";
 
-      const openDriveBtn = `<button class="btn-drive-open" title="Mở thư mục đích '${escapeHtml(job.target_folder_name || "My Drive")}' ngay trong Explorer" onclick="event.stopPropagation(); openUploadDriveFolder('${job.job_id}')">☁ Mở trên Drive</button>`;
+      const jidEsc = escapeHtml(job.job_id);
+      const openDriveBtn = `<button class="btn-drive-open" title="Mở thư mục đích '${escapeHtml(job.target_folder_name || "My Drive")}' ngay trong Explorer" data-action="open-drive" data-job-id="${jidEsc}">☁ Mở trên Drive</button>`;
       const openSrcBtn =
         Array.isArray(job.local_paths) && job.local_paths.length
-          ? `<button class="icon-action-btn" title="Mở thư mục nguồn trên ổ đĩa máy tính" onclick="event.stopPropagation(); openUploadSource('${job.job_id}')">📁</button>`
+          ? `<button class="icon-action-btn" title="Mở thư mục nguồn trên ổ đĩa máy tính" data-action="open-source" data-job-id="${jidEsc}">📁</button>`
           : "";
 
       const hasOtherActiveUp = jobs.some(
@@ -4177,9 +4301,9 @@ function renderUploadJobs(jobs) {
       );
       const canPrioritizeUp = job.status === "queued" || isPaused;
       const prioBtnsUp = canPrioritizeUp
-        ? `<button class="btn-prioritize" title="Đưa lên đầu hàng đợi tải lên" onclick="event.stopPropagation(); prioritizeUpload('${job.job_id}', false)">⬆ Lên đầu</button>` +
+        ? `<button class="btn-prioritize" title="Đưa lên đầu hàng đợi tải lên" data-action="prioritize" data-job-id="${jidEsc}" data-preempt="0">⬆ Lên đầu</button>` +
           (hasOtherActiveUp
-            ? `<button class="btn-prioritize" title="Tạm dừng mục đang tải lên và chạy ngay mục này" onclick="event.stopPropagation(); prioritizeUpload('${job.job_id}', true)">⚡ Chạy ngay</button>`
+            ? `<button class="btn-prioritize" title="Tạm dừng mục đang tải lên và chạy ngay mục này" data-action="prioritize" data-job-id="${jidEsc}" data-preempt="1">⚡ Chạy ngay</button>`
             : "")
         : "";
 
@@ -4189,38 +4313,38 @@ function renderUploadJobs(jobs) {
           ${prioBtnsUp}
           ${openDriveBtn}
           ${openSrcBtn}
-          <button class="btn-pause" onclick="event.stopPropagation(); pauseUpload('${job.job_id}')">⏸ Tạm dừng</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">✕ Huỷ tức thì</button>
+          <button class="btn-pause" data-action="pause" data-job-id="${jidEsc}">⏸ Tạm dừng</button>
+          <button class="btn-cancel" data-action="cancel" data-job-id="${jidEsc}">✕ Huỷ tức thì</button>
         `;
       } else if (isPaused) {
         actions = `
           ${prioBtnsUp}
           ${openDriveBtn}
           ${openSrcBtn}
-          <button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">▶ Tiếp tục</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">✕ Huỷ</button>
+          <button class="btn-resume" data-action="resume" data-job-id="${jidEsc}">▶ Tiếp tục</button>
+          <button class="btn-cancel" data-action="cancel" data-job-id="${jidEsc}">✕ Huỷ</button>
         `;
       } else {
         const retryLabel = job.failed_files > 0 ? "↻ Tải lại lỗi" : "↻ Thử lại";
         const retryBtn =
           job.can_retry_failed || job.status === "error"
-            ? `<button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">${retryLabel}</button>`
+            ? `<button class="btn-resume" data-action="resume" data-job-id="${jidEsc}">${retryLabel}</button>`
             : "";
         actions = `
           ${retryBtn}
           ${openDriveBtn}
           ${openSrcBtn}
-          <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="event.stopPropagation(); removeUpload('${job.job_id}')">×</button>
+          <button class="icon-action-btn" title="Xoá khỏi danh sách" data-action="remove" data-job-id="${jidEsc}">×</button>
         `;
       }
 
       const destChip = job.target_folder_name
-        ? `<span class="job-dest-chip" title="Bấm để mở thư mục '${escapeHtml(job.target_folder_name)}' trên Drive" onclick="event.stopPropagation(); openUploadDriveFolder('${job.job_id}')">☁ ${escapeHtml(job.target_folder_name)}</span>`
+        ? `<span class="job-dest-chip" title="Bấm để mở thư mục '${escapeHtml(job.target_folder_name)}' trên Drive" data-action="open-drive" data-job-id="${jidEsc}">☁ ${escapeHtml(job.target_folder_name)}</span>`
         : "";
 
       return `
-        <div class="job-item ${isExp ? "expanded" : ""}" data-upload-job-id="${job.job_id}">
-          <div class="job-item-head" onclick="toggleUploadJobExpand('${job.job_id}')" title="Bấm để xem danh sách file và tiến trình tải lên">
+        <div class="job-item ${isExp ? "expanded" : ""}" data-upload-job-id="${jidEsc}">
+          <div class="job-item-head" data-action="toggle" data-job-id="${jidEsc}" title="Bấm để xem danh sách file và tiến trình tải lên">
             <span class="job-chevron">▶</span>
             <div class="job-status-icon ${iconClass}">${iconChar}</div>
             <div class="job-info">
@@ -4233,7 +4357,7 @@ function renderUploadJobs(jobs) {
             </div>
             <div class="job-actions">${actions}</div>
           </div>
-          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="up-drawer-${job.job_id}"></div>
+          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="up-drawer-${jidEsc}"></div>
         </div>
       `;
     })
@@ -4245,6 +4369,18 @@ function renderUploadJobs(jobs) {
     }
   });
 }
+
+bindJobListActions($("uploadJobList"), {
+  toggle: (id) => window.toggleUploadJobExpand(id),
+  "open-drive": (id) => window.openUploadDriveFolder(id),
+  "open-source": (id) => window.openUploadSource(id),
+  prioritize: (id, el) => window.prioritizeUpload(id, el.dataset.preempt === "1"),
+  pause: (id) => window.pauseUpload(id),
+  cancel: (id) => window.cancelUpload(id),
+  resume: (id) => window.resumeUpload(id),
+  remove: (id) => window.removeUpload(id),
+  "load-more": (id) => window.loadMoreUploadJobFiles(id),
+});
 
 // --- Upload Conflict Prompt Modal ---
 let pendingUploadConflict = null;
@@ -4394,14 +4530,14 @@ function renderDuplicateGroupHtml(g) {
           const checked = cleanerSelectedIds.has(it.id) ? "checked" : "";
           return `
             <label class="cleaner-row" style="cursor:pointer;">
-              <input type="checkbox" class="cleaner-chk" data-id="${it.id}" ${checked} />
+              <input type="checkbox" class="cleaner-chk" data-id="${escapeHtml(it.id)}" ${checked} />
               <div class="cleaner-row-main">
                 <div class="cleaner-row-name">${escapeHtml(it.name)}</div>
                 <div class="cleaner-row-path">${escapeHtml(it.folder_path)} · ${escapeHtml(it.modified_time || "")}</div>
               </div>
               ${isKeep ? `<span class="keep-badge">Nên giữ (bản gốc)</span>` : ""}
               <span class="cleaner-row-size">${formatBytes(it.size)}</span>
-              <button class="btn-mini" onclick="event.preventDefault(); window.openCleanerLink('${escapeHtml(it.web_link)}')">Mở</button>
+              <button class="btn-mini pd-cleaner-link-btn" type="button" data-cleaner-link="${escapeHtml(it.web_link || "")}">Mở</button>
             </label>`;
         })
         .join("")}
@@ -4493,13 +4629,13 @@ function renderCleanerResult() {
         const checked = cleanerSelectedIds.has(it.id) ? "checked" : "";
         return `
           <label class="cleaner-row" style="cursor:pointer;background:rgba(255,255,255,0.02);border:1px solid var(--card-border);border-radius:10px;">
-            <input type="checkbox" class="cleaner-chk" data-id="${it.id}" ${checked} />
+            <input type="checkbox" class="cleaner-chk" data-id="${escapeHtml(it.id)}" ${checked} />
             <div class="cleaner-row-main">
               <div class="cleaner-row-name">${escapeHtml(it.name)}</div>
               <div class="cleaner-row-path">${escapeHtml(it.folder_path)} · ${escapeHtml(it.category)} · ${escapeHtml(it.modified_time || "")}</div>
             </div>
             <span class="cleaner-row-size">${formatBytes(it.size)}</span>
-            <button class="btn-mini" onclick="event.preventDefault(); window.openCleanerLink('${escapeHtml(it.web_link)}')">Mở</button>
+            <button class="btn-mini pd-cleaner-link-btn" type="button" data-cleaner-link="${escapeHtml(it.web_link || "")}">Mở</button>
           </label>`;
       })
       .join("");
@@ -4523,13 +4659,6 @@ function renderCleanerResult() {
         </div>`
       )
       .join("");
-    if (!listEl._pdDelegatedCleanerClick) {
-      listEl._pdDelegatedCleanerClick = true;
-      listEl.addEventListener("click", (e) => {
-        const btn = e.target.closest(".pd-cleaner-open-btn[data-cleaner-fid]");
-        if (btn) window.openCleanerFolderInExplorer(btn.dataset.cleanerFid, btn.dataset.cleanerFname || "");
-      });
-    }
   }
 }
 
@@ -4594,7 +4723,8 @@ function handleCleanerEvent(ev) {
 }
 
 window.openCleanerLink = (url) => {
-  if (url) window.pywebview.api.open_external_url(url);
+  const text = String(url || "").trim();
+  if (isSafeExternalUrl(text)) window.pywebview.api.open_external_url(text);
 };
 
 window.openCleanerFolderInExplorer = (id, name) => {
@@ -4606,6 +4736,20 @@ $("cleanerList").addEventListener("scroll", () => {
   const el = $("cleanerList");
   if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
     appendDuplicateGroupBatch();
+  }
+});
+
+$("cleanerList").addEventListener("click", (e) => {
+  const linkBtn = e.target.closest(".pd-cleaner-link-btn[data-cleaner-link]");
+  if (linkBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    window.openCleanerLink(linkBtn.dataset.cleanerLink || "");
+    return;
+  }
+  const openBtn = e.target.closest(".pd-cleaner-open-btn[data-cleaner-fid]");
+  if (openBtn) {
+    window.openCleanerFolderInExplorer(openBtn.dataset.cleanerFid, openBtn.dataset.cleanerFname || "");
   }
 });
 
@@ -4857,9 +5001,16 @@ function renderDualBreadcrumbs(side) {
   el.innerHTML = (st.stack || [])
     .map(
       (c, idx) =>
-        `<button class="crumb-btn" data-side="${side}" data-fid="${escapeHtml(c.id || "root")}" data-fname="${escapeHtml(c.name || "My Drive")}" onclick="jumpDualCrumb('${side}', ${idx})">${escapeHtml(c.name || "My Drive")}</button>${idx < st.stack.length - 1 ? " / " : ""}`
+        `<button class="crumb-btn" data-side="${escapeHtml(side)}" data-crumb-idx="${idx}" data-fid="${escapeHtml(c.id || "root")}" data-fname="${escapeHtml(c.name || "My Drive")}">${escapeHtml(c.name || "My Drive")}</button>${idx < st.stack.length - 1 ? " / " : ""}`
     )
     .join("");
+  if (!el._pdDelegatedCrumbClick) {
+    el._pdDelegatedCrumbClick = true;
+    el.addEventListener("click", (e) => {
+      const btn = e.target.closest(".crumb-btn[data-crumb-idx]");
+      if (btn) window.jumpDualCrumb(btn.dataset.side || side, Number(btn.dataset.crumbIdx));
+    });
+  }
 }
 
 window.jumpDualCrumb = (side, idx) => {
@@ -5422,7 +5573,7 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
       st.anchorId = target.id;
     }
     syncDualPaneSelectionClasses(side);
-    listEl?.querySelector(`.exp-item[data-id="${target.id}"]`)?.scrollIntoView({ block: "nearest" });
+    listEl?.querySelector(`.exp-item[data-id="${CSS.escape(target.id)}"]`)?.scrollIntoView({ block: "nearest" });
   }
 }
 
@@ -5826,8 +5977,8 @@ const TRANSFER_DRAWER_OPTS = {
   activeKey: "transferring",
   activeLabel: "Đang chuyển",
   folderBtnLabel: "☁ Mở thư mục đích",
-  folderFn: "openTransferDestFolder",
-  loadMoreFn: "loadMoreTransferJobFiles",
+  folderAction: "open-dest",
+  loadMoreAction: "load-more",
   byteField: "transferred",
   scanningText: "Đang lập chỉ mục cây thư mục nguồn...",
 };
@@ -5859,7 +6010,7 @@ async function refreshTransferJobDrawer(jobId, force = false) {
 }
 
 window.toggleTransferJobExpand = (jobId) => {
-  const card = document.querySelector(`.job-item[data-transfer-job-id="${jobId}"]`);
+  const card = document.querySelector(`.job-item[data-transfer-job-id="${CSS.escape(jobId)}"]`);
   const drawer = document.getElementById(`tr-drawer-${jobId}`);
   if (expandedTransferJobIds.has(jobId)) {
     expandedTransferJobIds.delete(jobId);
@@ -5956,7 +6107,7 @@ function renderTransferJobs(jobs) {
   const sig = arr.map((j) => `${j.job_id}:${j.status}:${j.failed_files || 0}`).join("|");
   if (sig === lastTransferJobsSig) {
     arr.forEach((job) => {
-      const card = list.querySelector(`.job-item[data-transfer-job-id="${job.job_id}"]`);
+      const card = list.querySelector(`.job-item[data-transfer-job-id="${CSS.escape(job.job_id)}"]`);
       if (!card) return;
       const meta = formatTransferJobMeta(job);
       const metaEl = card.querySelector(".job-meta");
@@ -5998,24 +6149,25 @@ function renderTransferJobs(jobs) {
         isRunning || isPaused
           ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
           : "";
+      const jidEsc = escapeHtml(job.job_id);
       const canPrio = job.status === "queued" || isPaused;
       const prioBtns = canPrio
-        ? `<button class="btn-prioritize" onclick="event.stopPropagation(); prioritizeTransfer('${job.job_id}', false)">⬆ Lên đầu</button>` +
+        ? `<button class="btn-prioritize" data-action="prioritize" data-job-id="${jidEsc}" data-preempt="0">⬆ Lên đầu</button>` +
           (hasOtherActiveTr
-            ? `<button class="btn-prioritize" onclick="event.stopPropagation(); prioritizeTransfer('${job.job_id}', true)">⚡ Chạy ngay</button>`
+            ? `<button class="btn-prioritize" data-action="prioritize" data-job-id="${jidEsc}" data-preempt="1">⚡ Chạy ngay</button>`
             : "")
         : "";
       let actions = "";
       if (isRunning) {
-        actions = `${prioBtns}<button class="btn-pause" onclick="event.stopPropagation(); pauseTransfer('${job.job_id}')">⏸ Tạm dừng</button><button class="btn-cancel" onclick="event.stopPropagation(); cancelTransfer('${job.job_id}')">✕ Huỷ</button>`;
+        actions = `${prioBtns}<button class="btn-pause" data-action="pause" data-job-id="${jidEsc}">⏸ Tạm dừng</button><button class="btn-cancel" data-action="cancel" data-job-id="${jidEsc}">✕ Huỷ</button>`;
       } else if (isPaused) {
-        actions = `${prioBtns}<button class="btn-resume" onclick="event.stopPropagation(); resumeTransfer('${job.job_id}')">▶ Tiếp tục</button><button class="btn-cancel" onclick="event.stopPropagation(); cancelTransfer('${job.job_id}')">✕ Huỷ</button>`;
+        actions = `${prioBtns}<button class="btn-resume" data-action="resume" data-job-id="${jidEsc}">▶ Tiếp tục</button><button class="btn-cancel" data-action="cancel" data-job-id="${jidEsc}">✕ Huỷ</button>`;
       } else if (job.can_retry_failed) {
-        actions = `<button class="btn-resume" onclick="event.stopPropagation(); retryTransfer('${job.job_id}')">↻ Thử lại lỗi</button>`;
+        actions = `<button class="btn-resume" data-action="retry" data-job-id="${jidEsc}">↻ Thử lại lỗi</button>`;
       }
       return `
-        <div class="job-item ${isExp ? "expanded" : ""}" data-transfer-job-id="${job.job_id}">
-          <div class="job-item-head" onclick="toggleTransferJobExpand('${job.job_id}')" title="Bấm để xem danh sách file đã/đang chuyển">
+        <div class="job-item ${isExp ? "expanded" : ""}" data-transfer-job-id="${jidEsc}">
+          <div class="job-item-head" data-action="toggle" data-job-id="${jidEsc}" title="Bấm để xem danh sách file đã/đang chuyển">
             <span class="job-chevron">▶</span>
             <div class="job-status-icon ${iconClass}">${iconChar}</div>
             <div class="job-info">
@@ -6025,7 +6177,7 @@ function renderTransferJobs(jobs) {
             </div>
             <div class="job-actions">${actions}</div>
           </div>
-          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="tr-drawer-${job.job_id}"></div>
+          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="tr-drawer-${jidEsc}"></div>
         </div>`;
     })
     .join("");
@@ -6036,6 +6188,17 @@ function renderTransferJobs(jobs) {
     }
   });
 }
+
+bindJobListActions($("transferJobList"), {
+  toggle: (id) => window.toggleTransferJobExpand(id),
+  prioritize: (id, el) => window.prioritizeTransfer(id, el.dataset.preempt === "1"),
+  pause: (id) => window.pauseTransfer(id),
+  cancel: (id) => window.cancelTransfer(id),
+  resume: (id) => window.resumeTransfer(id),
+  retry: (id) => window.retryTransfer(id),
+  "open-dest": (id) => window.openTransferDestFolder(id),
+  "load-more": (id) => window.loadMoreTransferJobFiles(id),
+});
 
 if (window.pywebview && window.pywebview.api) {
   init();
