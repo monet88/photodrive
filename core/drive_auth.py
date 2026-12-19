@@ -156,8 +156,16 @@ class DriveAuthManager:
                     em = str(entry.get("email") or "").strip().lower()
                     if not em:
                         continue
-                    creds = self._load_creds_file(self._account_token_path(em, for_read=True), persist_email=em)
+                    tp_read = self._account_token_path(em, for_read=True)
+                    tp_hashed = self._account_token_path(em)
+                    creds = self._load_creds_file(tp_read, persist_email=em)
                     if creds is not None:
+                        if tp_read != tp_hashed:
+                            self._save_token(creds, email=em)
+                            try:
+                                tp_read.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         self._account_creds[em] = creds
                         self._account_profiles[em] = {
                             "email": em,
@@ -229,7 +237,12 @@ class DriveAuthManager:
                 target = self._active_email
             else:
                 creds = self._account_creds.get(target)
-                if creds is None and target and target not in self._revoked_accounts:
+                if (
+                    creds is None
+                    and target
+                    and target in self._account_profiles
+                    and target not in self._revoked_accounts
+                ):
                     tp = self._account_token_path(target, for_read=True)
                     if tp.exists():
                         creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
@@ -280,7 +293,7 @@ class DriveAuthManager:
     def _unlink_account_tokens_locked(self, target_key: str) -> None:
         self._account_token_path(target_key).unlink(missing_ok=True)
         legacy_key = _legacy_account_key(target_key)
-        if not any(_legacy_account_key(em) == legacy_key for em in self._account_order if em != target_key):
+        if legacy_key not in self._account_order:
             (self.accounts_dir / f"{legacy_key}.json").unlink(missing_ok=True)
 
     def _quarantine_revoked(self, target: str) -> None:
@@ -415,7 +428,7 @@ class DriveAuthManager:
         needs_refresh = False
         with self._lock:
             creds = self._account_creds.get(target)
-            if creds is None and target not in self._revoked_accounts:
+            if creds is None and target in self._account_profiles and target not in self._revoked_accounts:
                 tp = self._account_token_path(target, for_read=True)
                 if tp.exists():
                     creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
@@ -502,7 +515,12 @@ class DriveAuthManager:
                 target = self._active_email
             else:
                 creds = self._account_creds.get(target)
-                if creds is None and target and target not in self._revoked_accounts:
+                if (
+                    creds is None
+                    and target
+                    and target in self._account_profiles
+                    and target not in self._revoked_accounts
+                ):
                     tp = self._account_token_path(target, for_read=True)
                     if tp.exists():
                         creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)

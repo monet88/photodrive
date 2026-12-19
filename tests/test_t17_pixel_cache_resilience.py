@@ -718,6 +718,7 @@ def test_drive_auth_remove_account_during_refresh_and_revoked_quarantine(tmp_pat
     # Revoked non-active account should quarantine token file so subsequent reads do zero network refreshes
     rev_tp = mgr._account_token_path("rev@example.com")
     rev_tp.write_text("{}", encoding="utf-8")
+    mgr._account_profiles["rev@example.com"] = {"email": "rev@example.com", "name": "Revoked"}
     refresh_calls = {"n": 0}
 
     class _RevokedCreds:

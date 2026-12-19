@@ -95,7 +95,7 @@ _HASHED_ACCT_KEY_RE = re.compile(r"^ak_[0-9a-f]{12}_")
 
 
 def _hash_account_key(raw: str) -> str:
-    if _HASHED_ACCT_KEY_RE.match(raw):
+    if _HASHED_ACCT_KEY_RE.match(raw) and _SAFE_KEY_RE.search(raw) is None:
         return raw
     cleaned = _SAFE_KEY_RE.sub("_", raw)
     if cleaned == raw:
@@ -468,6 +468,7 @@ class PixelCacheStore:
     def get(
         self, account_key: str, file_id: str, version: str, size: int
     ) -> tuple[bytes, str, str] | None:
+        account_key = self.normalize_account(account_key)
         key = self.make_key(account_key, file_id, version, size)
         pool = _pool_for_size(size)
         with self._lock:
@@ -499,6 +500,7 @@ class PixelCacheStore:
         data: bytes,
         content_type: str,
     ) -> str:
+        account_key = self.normalize_account(account_key)
         key = self.make_key(account_key, file_id, version, size)
         pool = _pool_for_size(size)
         etag = f'"{hashlib.sha256(data).hexdigest()[:32]}"'
@@ -1285,6 +1287,7 @@ class PixelCacheServer:
     ) -> tuple[int, tuple[bytes, str, str] | None]:
         if not is_valid_drive_id(file_id):
             return 400, None
+        account_key = self.store.normalize_account(account_key)
         now = time.monotonic()
         with self._items_lock:
             meta = self._items.get((account_key, file_id))

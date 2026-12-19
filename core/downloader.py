@@ -1095,7 +1095,7 @@ class DownloadManager:
                         existing: set[str] = set()
                         try:
                             for entry in parent.iterdir():
-                                if not entry.name.lower().startswith(".") and ".part" not in entry.name.lower():
+                                if not entry.name.lower().endswith((".part", ".part.meta", ".part.meta.tmp")):
                                     existing.add(entry.name.lower())
                         except OSError:
                             pass

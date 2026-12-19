@@ -1311,9 +1311,13 @@ class UploadManager:
             try:
                 self._process_job(job)
             except Exception as exc:
-                if job and run_token.gen == job.run_gen and not run_token.stop_event.is_set():
-                    job.status = "error"
-                    job.error_message = str(exc)
+                should_emit_err = False
+                with self._lock:
+                    if job and run_token.gen == job.run_gen and not run_token.stop_event.is_set():
+                        job.status = "error"
+                        job.error_message = str(exc)
+                        should_emit_err = True
+                if should_emit_err:
                     self._log("error", f"Lỗi tải lên '{job.title}': {exc}")
                     self._emit_jobs()
             finally:
@@ -1748,18 +1752,26 @@ class UploadManager:
         try:
             for t in pending:
                 if self._is_run_stopped(job, run_token):
-                    return
+                    break
                 if t.drive_parent_id not in existing_by_folder:
                     existing_by_folder[t.drive_parent_id] = self._list_existing_children(
                         svc, t.drive_parent_id, stop_event=run_token.stop_event
                     )
         except InterruptedError:
-            return
+            pass
 
         with self._lock:
             if self._is_run_stopped(job, run_token):
-                return
-            job.status = "uploading"
+                emit_stopped = job.run_gen == run_token.gen and run_token.reason != "removed"
+                if emit_stopped:
+                    job.status = "cancelled" if (run_token.reason == "cancelled" or job.cancel_event.is_set()) else "paused"
+            else:
+                emit_stopped = None
+                job.status = "uploading"
+        if emit_stopped is not None:
+            if emit_stopped:
+                self._emit_jobs()
+            return
         self._log("info", f"Bắt đầu tải lên '{job.title}': {len(pending)}/{len(job.tasks)} file còn lại ({job.upload_workers} luồng).")
         self._emit_jobs()
 
