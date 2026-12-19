@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -30,7 +31,7 @@ from core.config import (
     sanitize_filename,
 )
 from core.drive_auth import DriveAuthManager
-from core.drive_parser import DriveTarget, parse_single_link
+from core.drive_parser import DriveTarget, is_valid_drive_id, parse_single_link
 from core.notifier import notify_desktop
 from core.public_scraper import (
     extract_filename_from_headers,
@@ -56,20 +57,24 @@ class BandwidthLimiter:
             self._last = time.monotonic()
 
     def consume(self, nbytes: int, stop_check: Callable[[], bool]) -> None:
-        if self.rate <= 0:
+        if nbytes <= 0:
             return
         while True:
             if stop_check():
                 return
             with self._lock:
+                rate = self.rate
+                if rate <= 0:
+                    return
                 now = time.monotonic()
-                elapsed = now - self._last
+                elapsed = max(0.0, now - self._last)
                 self._last = now
-                self._tokens = min(self.rate, self._tokens + elapsed * self.rate)
+                cap = max(rate, float(nbytes))
+                self._tokens = min(cap, self._tokens + elapsed * rate)
                 if self._tokens >= nbytes:
                     self._tokens -= nbytes
                     return
-                needed = (nbytes - self._tokens) / self.rate
+                needed = (nbytes - self._tokens) / rate
             time.sleep(min(0.1, max(0.005, needed)))
 
 
@@ -139,6 +144,13 @@ class FileTask:
 
 
 @dataclass
+class _RunToken:
+    gen: int = 0
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    reason: str = ""  # "" | "paused" | "cancelled" | "removed"
+
+
+@dataclass
 class DownloadJob:
     job_id: str
     target: DriveTarget
@@ -170,6 +182,10 @@ class DownloadJob:
     failed_tasks: list[FileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    run_gen: int = field(default=0, repr=False)
+    _run_token: _RunToken = field(default_factory=_RunToken, repr=False)
+    path_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    used_names: dict[Path, set[str]] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         pct = 0.0
@@ -210,7 +226,7 @@ class DownloadJob:
     def to_history_dict(self) -> dict[str, Any]:
         """Serialize job plus resumable per-file tasks and selection while unfinished."""
         d = self.to_dict()
-        if self.status in ("queued", "scanning", "downloading", "paused", "error"):
+        if self.status in ("queued", "scanning", "downloading", "paused", "error") or self.failed_files > 0:
             if self.selected_ids is not None:
                 d["selected_ids"] = sorted(self.selected_ids)
             if self.tasks:
@@ -297,6 +313,7 @@ class DownloadManager:
         self.custom_workers = max(1, min(16, custom_workers))
         self.reserve_bandwidth_pct = max(0, min(60, reserve_bandwidth_pct))
         self._user_max_mbps = float(max_speed_mbps or 0)
+        self._auto_limiter_active = False
         self.limiter = BandwidthLimiter(max_bytes_per_sec=self._user_max_mbps * 1024 * 1024)
         self._history_path = history_path or (get_config_dir() / "history.json")
         self._history_lock = threading.Lock()
@@ -332,6 +349,7 @@ class DownloadManager:
 
     def set_speed_limit_mbps(self, mbps: float) -> None:
         self._user_max_mbps = max(0.0, float(mbps or 0))
+        self._auto_limiter_active = False
         self.limiter.set_limit_mbps(self._user_max_mbps)
 
     def set_tuning(
@@ -343,12 +361,15 @@ class DownloadManager:
         self.reserve_bandwidth_pct = max(0, min(60, int(reserve_pct if reserve_pct is not None else 20)))
 
         active_downloading = False
+        left_auto_mode = False
         old_workers = self._live_workers
         target_workers = old_workers
         with self._lock:
             for job in self._jobs.values():
                 if job.status in ("queued", "scanning", "downloading", "paused"):
                     if speed_mode:
+                        if job.speed_mode == "auto" and speed_mode != "auto":
+                            left_auto_mode = True
                         job.speed_mode = speed_mode
             active_job = self._jobs.get(self._active_job_id or "") if self._active_job_id else None
             if active_job and active_job.status == "downloading":
@@ -366,6 +387,9 @@ class DownloadManager:
                 target_workers = SPEED_WORKERS[speed_mode]
 
         self._live_workers = max(1, min(16, target_workers))
+        if speed_mode and speed_mode != "auto" and (left_auto_mode or self._auto_limiter_active):
+            self.limiter.set_limit_mbps(self._user_max_mbps)
+            self._auto_limiter_active = False
         with self._workers_cond:
             self._workers_cond.notify_all()
         if active_downloading and self._live_workers != old_workers:
@@ -583,8 +607,77 @@ class DownloadManager:
             self._thread_local.session = sess
         return sess
 
+    @staticmethod
+    def _safe_unlink(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @classmethod
+    def _cleanup_part_files(cls, part_path: Path) -> None:
+        cls._safe_unlink(part_path)
+        cls._safe_unlink(part_path.with_name(part_path.name + ".meta"))
+        cls._safe_unlink(part_path.with_name(part_path.name + ".meta.tmp"))
+
+    @staticmethod
+    def _part_meta_matches(raw: Any, task: FileTask) -> bool:
+        if not isinstance(raw, dict):
+            return False
+        return (
+            raw.get("file_id") == task.file_id
+            and raw.get("size") == task.size
+            and (raw.get("md5_checksum") or "") == (task.md5_checksum or "")
+        )
+
+    @staticmethod
+    def _write_part_meta(state_path: Path, tmp_state_path: Path, payload: dict[str, Any]) -> None:
+        tmp_state_path.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp_state_path, state_path)
+
+    @staticmethod
+    def _parse_content_range_start(headers: Any) -> Optional[int]:
+        if not headers:
+            return None
+        val = headers.get("Content-Range") or headers.get("content-range")
+        if not val:
+            return None
+        m = re.match(r"^\s*bytes\s+(\d+)-(\d+|\*)/(\d+|\*)\s*$", str(val), re.IGNORECASE)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _wait_stoppable(
+        delay: float,
+        stop_event: Optional[threading.Event] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Sleep up to `delay` seconds, returning True immediately when stopped."""
+        deadline = time.monotonic() + max(0.0, delay)
+        while True:
+            if (stop_event is not None and stop_event.is_set()) or (stop_check is not None and stop_check()):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            step = min(0.05, remaining) if stop_check is not None else remaining
+            if stop_event is not None:
+                if stop_event.wait(timeout=step):
+                    return True
+            else:
+                time.sleep(step)
+
+    def _pin_account_email(self, account_email: str = "") -> str:
+        email = (account_email or "").strip().lower()
+        if not email and hasattr(self.auth, "get_active_email"):
+            email = (self.auth.get_active_email() or "").strip().lower()
+        return email
+
     def scan_preview(
-        self, target: DriveTarget, dest_root: str, export_google_docs: bool = True
+        self,
+        target: DriveTarget,
+        dest_root: str,
+        export_google_docs: bool = True,
+        account_email: str = "",
     ) -> dict[str, Any]:
         """Scan a Drive link without downloading, returning file list and stats for preview/filtering."""
         dummy_job = DownloadJob(
@@ -592,9 +685,10 @@ class DownloadManager:
             target=target,
             dest_root=dest_root,
             export_google_docs=export_google_docs,
+            account_email=self._pin_account_email(account_email),
         )
         api_key = self.get_api_key()
-        if self.auth.get_access_token() or api_key:
+        if self._token_for(dummy_job.account_email) or api_key:
             tasks = self._scan_via_api(dummy_job, None, api_key, emit=False)
         else:
             tasks = self._scan_via_public(dummy_job, emit=False)
@@ -656,6 +750,7 @@ class DownloadManager:
         account_email: str = "",
     ) -> list[dict[str, Any]]:
         added: list[dict[str, Any]] = []
+        pinned_email = self._pin_account_email(account_email)
         with self._queue_cond:
             for t in targets:
                 jid = uuid.uuid4().hex[:10]
@@ -669,7 +764,7 @@ class DownloadManager:
                     verify_md5=verify_md5,
                     notify_on_done=notify_on_done,
                     selected_ids=selected_ids,
-                    account_email=account_email or "",
+                    account_email=pinned_email,
                     title=f"Đang chuẩn bị ({t.item_id[:8]}...)",
                 )
                 self._jobs[jid] = job
@@ -687,6 +782,9 @@ class DownloadManager:
             if not job or job.status not in ("queued", "scanning", "downloading"):
                 return False
             job.pause_event.set()
+            job._run_token.reason = "paused"
+            job._run_token.stop_event.set()
+            job.run_gen += 1
             job.status = "paused"
             job.speed_bps = 0.0
             job.eta_sec = 0.0
@@ -707,6 +805,7 @@ class DownloadManager:
                 return False
             job.pause_event.clear()
             job.cancel_event.clear()
+            job._run_token = _RunToken(gen=job.run_gen)
             job.status = "queued"
             if not any(j == job_id for j, _ in self._pending_queue):
                 self._pending_queue.append((job_id, False))
@@ -726,6 +825,7 @@ class DownloadManager:
             if job.status in ("paused", "error"):
                 job.pause_event.clear()
                 job.cancel_event.clear()
+                job._run_token = _RunToken(gen=job.run_gen)
                 retry_only = job.status == "error" and len(job.failed_tasks) > 0
                 job.error_message = ""
                 job.status = "queued"
@@ -747,6 +847,7 @@ class DownloadManager:
                 return False
             job.pause_event.clear()
             job.cancel_event.clear()
+            job._run_token = _RunToken(gen=job.run_gen)
             job.error_message = ""
             job.status = "queued"
             retry_only = len(job.failed_tasks) > 0
@@ -767,6 +868,9 @@ class DownloadManager:
                 return False
             was_paused = job.status == "paused"
             job.cancel_event.set()
+            job._run_token.reason = "cancelled"
+            job._run_token.stop_event.set()
+            job.run_gen += 1
             self._pending_queue = [(j, r) for j, r in self._pending_queue if j != job_id]
             if job.status in ("queued", "scanning", "downloading", "paused"):
                 job.status = "cancelled"
@@ -777,9 +881,7 @@ class DownloadManager:
                         t.status = "cancelled"
                         if was_paused and t.local_path is not None:
                             part_path = t.local_path.with_name(t.local_path.name + ".part")
-                            part_path.unlink(missing_ok=True)
-                            part_path.with_name(part_path.name + ".meta").unlink(missing_ok=True)
-                            part_path.with_name(part_path.name + ".meta.tmp").unlink(missing_ok=True)
+                            self._cleanup_part_files(part_path)
                 self._log("warn", f"Huỷ tức thì: {job.title or job.target.item_id}")
         with self._workers_cond:
             self._workers_cond.notify_all()
@@ -791,6 +893,9 @@ class DownloadManager:
             job = self._jobs.get(job_id)
             if job and job.status in ("queued", "scanning", "downloading"):
                 job.cancel_event.set()
+                job._run_token.reason = "removed"
+                job._run_token.stop_event.set()
+                job.run_gen += 1
             self._pending_queue = [(j, r) for j, r in self._pending_queue if j != job_id]
             self._jobs.pop(job_id, None)
             if job_id in self._job_order:
@@ -934,7 +1039,12 @@ class DownloadManager:
             try:
                 self._process_job(job, retry_only=retry_only)
             except Exception as exc:
-                if job:
+                if (
+                    job
+                    and not job.cancel_event.is_set()
+                    and not job.pause_event.is_set()
+                    and job.status not in ("paused", "cancelled")
+                ):
                     job.status = "error"
                     job.error_message = str(exc)
                     self._log("error", f"Lỗi tải {job.title}: {exc}")
@@ -948,7 +1058,29 @@ class DownloadManager:
     def _is_stopped(self, job: DownloadJob) -> bool:
         return job.cancel_event.is_set() or job.pause_event.is_set()
 
+    def _is_run_stopped(self, job: DownloadJob, run_token: Optional[_RunToken] = None) -> bool:
+        if run_token is not None and (run_token.stop_event.is_set() or job.run_gen != run_token.gen):
+            return True
+        return job.cancel_event.is_set() or job.pause_event.is_set()
+
+    def _is_run_cancelled(self, job: DownloadJob, run_token: Optional[_RunToken] = None) -> bool:
+        if run_token is not None:
+            if run_token.reason == "cancelled":
+                return True
+            if run_token.reason in ("paused", "removed"):
+                return False
+            if job.run_gen != run_token.gen:
+                return False
+        return job.cancel_event.is_set()
+
     def _process_job(self, job: DownloadJob, retry_only: bool = False) -> None:
+        with self._lock:
+            if job.cancel_event.is_set() or job.pause_event.is_set():
+                return
+            job.run_gen += 1
+            run_token = _RunToken(gen=job.run_gen)
+            job._run_token = run_token
+
         start_time = time.time()
         prev_elapsed = job.elapsed_sec
         api_key = self.get_api_key()
@@ -1018,8 +1150,11 @@ class DownloadManager:
             )
 
             if not final_tasks:
-                job.status = "done"
-                job.elapsed_sec = time.time() - start_time
+                with self._lock:
+                    if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                        return
+                    job.status = "done"
+                    job.elapsed_sec = time.time() - start_time
                 self._log(
                     "success",
                     f"Hoàn tất '{job.title}': {job.completed_files + job.skipped_files}/{job.total_files} file.",
@@ -1033,22 +1168,30 @@ class DownloadManager:
 
             try:
                 if has_api:
-                    tasks = self._scan_via_api(job, None, api_key)
+                    tasks = self._scan_via_api(job, None, api_key, run_token=run_token)
                 else:
-                    tasks = self._scan_via_public(job)
+                    tasks = self._scan_via_public(job, run_token=run_token)
             except Exception as exc:
-                if self._is_stopped(job):
-                    job.status = "paused" if job.pause_event.is_set() else "cancelled"
-                    self._emit_jobs()
-                    return
-                job.status = "error"
-                job.error_message = format_network_error_vi(exc)
-                self._log("error", f"Không thể quét link {job.target.item_id}: {exc}")
+                with self._lock:
+                    if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                        return
+                    if self._is_stopped(job):
+                        job.status = "paused" if job.pause_event.is_set() else "cancelled"
+                        should_emit_stop = True
+                    else:
+                        job.status = "error"
+                        job.error_message = format_network_error_vi(exc)
+                        should_emit_stop = False
+                if not should_emit_stop:
+                    self._log("error", f"Không thể quét link {job.target.item_id}: {exc}")
                 self._emit_jobs()
                 return
 
-            if self._is_stopped(job):
-                job.status = "paused" if job.pause_event.is_set() else "cancelled"
+            if self._is_run_stopped(job, run_token):
+                with self._lock:
+                    if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                        return
+                    job.status = "paused" if job.pause_event.is_set() else "cancelled"
                 self._emit_jobs()
                 return
 
@@ -1056,13 +1199,18 @@ class DownloadManager:
                 tasks = [t for t in tasks if t.file_id in job.selected_ids]
 
             if not tasks:
-                job.status = "done"
-                job.elapsed_sec = time.time() - start_time
+                with self._lock:
+                    if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                        return
+                    job.status = "done"
+                    job.elapsed_sec = time.time() - start_time
                 self._log("warn", f"{job.title}: Không có file nào để tải.")
                 self._emit_jobs()
                 return
 
-            used_names: dict[Path, set[str]] = {}
+            with job.path_lock:
+                job.used_names = {}
+                used_names = job.used_names
             all_tasks: list[FileTask] = []
             final_tasks = []
             dup_count = 0
@@ -1074,9 +1222,10 @@ class DownloadManager:
                 fname = sanitize_filename(task.name)
                 if task.export_ext and not fname.lower().endswith(task.export_ext):
                     fname += task.export_ext
-                resolved, was_renamed = resolve_unique_path(
-                    task.local_dir, fname, used_names, duplicate_mode=job.duplicate_mode
-                )
+                with job.path_lock:
+                    resolved, was_renamed = resolve_unique_path(
+                        task.local_dir, fname, used_names, duplicate_mode=job.duplicate_mode
+                    )
                 if resolved is None:
                     skipped_sync += 1
                     task.status = "skipped"
@@ -1119,13 +1268,19 @@ class DownloadManager:
             job.failed_tasks = []
 
             if not final_tasks:
-                job.status = "done"
-                job.elapsed_sec = time.time() - start_time
+                with self._lock:
+                    if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                        return
+                    job.status = "done"
+                    job.elapsed_sec = time.time() - start_time
                 self._log("success", f"Đồng bộ '{job.title}': Đủ {skipped_sync}/{job.total_files} file (không có file mới).")
                 self._emit_jobs()
                 return
 
-        job.status = "downloading"
+        with self._lock:
+            if run_token.stop_event.is_set() or job.run_gen != run_token.gen or self._is_stopped(job):
+                return
+            job.status = "downloading"
         self._log(
             "info",
             f"Bắt đầu tải '{job.title}': {len(final_tasks)} file"
@@ -1138,14 +1293,21 @@ class DownloadManager:
             workers, auto_mbps = self._probe_auto_bandwidth()
             if self._user_max_mbps > 0:
                 self.limiter.set_limit_mbps(self._user_max_mbps)
+                self._auto_limiter_active = False
             elif auto_mbps > 0:
                 self.limiter.set_limit_mbps(auto_mbps)
+                self._auto_limiter_active = True
+            else:
+                self.limiter.set_limit_mbps(0.0)
+                self._auto_limiter_active = False
         elif job.speed_mode == "custom":
             workers = self.custom_workers
             self.limiter.set_limit_mbps(self._user_max_mbps)
+            self._auto_limiter_active = False
         else:
             workers = SPEED_WORKERS.get(job.speed_mode, 6)
             self.limiter.set_limit_mbps(self._user_max_mbps)
+            self._auto_limiter_active = False
         self._live_workers = max(1, min(16, int(workers or 6)))
         progress_lock = threading.Lock()
         transfer_start = time.time()
@@ -1155,6 +1317,8 @@ class DownloadManager:
         ema_speed = [0.0]
 
         def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
+            if counted_for_speed and self._is_run_stopped(job, run_token):
+                return
             with progress_lock:
                 job.downloaded_bytes = max(0, job.downloaded_bytes + nbytes)
                 if counted_for_speed and nbytes > 0:
@@ -1194,7 +1358,7 @@ class DownloadManager:
                 while True:
                     done_batch: list[tuple[Any, FileTask]] = []
                     with self._workers_cond:
-                        while not self._is_stopped(job):
+                        while not self._is_run_stopped(job, run_token):
                             limit = max(1, min(max_pool_workers, int(self._live_workers or 6)))
                             if pending_idx >= total_tasks or len(active_futures) >= limit:
                                 break
@@ -1207,6 +1371,7 @@ class DownloadManager:
                                 api_key,
                                 on_chunk,
                                 self.choose_stream_count(t.size, limit, total_tasks),
+                                run_token,
                             )
                             active_futures[fut] = t
                             fut.add_done_callback(_on_future_done)
@@ -1215,7 +1380,7 @@ class DownloadManager:
                             if f.done():
                                 done_batch.append((f, active_futures.pop(f)))
 
-                        should_stop = self._is_stopped(job)
+                        should_stop = self._is_run_stopped(job, run_token)
                         finished_all = pending_idx >= total_tasks and not active_futures
                         if not done_batch and not should_stop and not finished_all:
                             self._workers_cond.wait(timeout=0.5)
@@ -1227,11 +1392,16 @@ class DownloadManager:
                             ok, err = False, str(exc)
                         with progress_lock:
                             if ok:
-                                job.completed_files += 1
-                                task.status = "done"
+                                if task.status == "skipped":
+                                    job.skipped_files += 1
+                                else:
+                                    job.completed_files += 1
+                                    task.status = "done"
                                 task.error_message = ""
                             else:
-                                if job.cancel_event.is_set():
+                                if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                                    pass
+                                elif job.cancel_event.is_set():
                                     task.status = "cancelled"
                                 elif job.pause_event.is_set():
                                     task.status = "paused"
@@ -1244,34 +1414,55 @@ class DownloadManager:
                                         self._log("error", err)
                             job.elapsed_sec = prev_elapsed + (time.time() - start_time)
 
-                    if done_batch:
+                    if done_batch and not (run_token.stop_event.is_set() or job.run_gen != run_token.gen):
                         self._emit_jobs(force_save=False)
 
-                    if self._is_stopped(job) or (pending_idx >= total_tasks and not active_futures):
+                    if self._is_run_stopped(job, run_token) or (pending_idx >= total_tasks and not active_futures):
                         break
             finally:
                 for f in list(active_futures.keys()):
                     f.cancel()
 
-        job.speed_bps = 0.0
-        job.eta_sec = 0.0
-        job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+        with self._lock:
+            if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
+                return
+            job.speed_bps = 0.0
+            job.eta_sec = 0.0
+            job.elapsed_sec = prev_elapsed + (time.time() - start_time)
 
-        if job.cancel_event.is_set():
-            job.status = "cancelled"
+            if job.cancel_event.is_set():
+                job.status = "cancelled"
+                terminal = "cancelled"
+            elif job.pause_event.is_set():
+                job.status = "paused"
+                terminal = "paused"
+            elif job.failed_files > 0:
+                job.status = "error"
+                done_total = job.completed_files + job.skipped_files
+                if done_total > 0:
+                    job.error_message = (
+                        f"Hoàn tất một phần: {done_total}/{job.total_files} file "
+                        f"({job.failed_files} lỗi)"
+                    )
+                    terminal = "partial"
+                else:
+                    job.error_message = f"Thất bại {job.failed_files}/{job.total_files} file"
+                    terminal = "error"
+            else:
+                job.status = "done"
+                terminal = "done"
+
+        if terminal in ("cancelled", "paused"):
             self._emit_jobs()
             return
 
-        if job.pause_event.is_set():
-            job.status = "paused"
-            self._emit_jobs()
-            return
-
-        if job.failed_files > 0 and job.completed_files == 0:
-            job.status = "error"
-            job.error_message = f"Thất bại {job.failed_files}/{job.total_files} file"
+        if terminal == "partial":
+            self._log("warn", f"'{job.title}': {job.error_message}")
+            if job.notify_on_done:
+                notify_desktop("DriveFlow — Tải xong một phần", f"{job.title}: {job.error_message}")
+        elif terminal == "error":
+            self._log("error", f"'{job.title}': {job.error_message}")
         else:
-            job.status = "done"
             done_total = job.completed_files + job.skipped_files
             msg = f"Hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
             self._log("success", msg)
@@ -1326,7 +1517,9 @@ class DownloadManager:
                         "Phát hiện kết nối IPv6 không phản hồi (WinError 10060) — tự động chuyển sang IPv4 ổn định.",
                     )
                 if attempt < 3:
-                    time.sleep((1.2 ** attempt) + random.uniform(0.1, 0.4))
+                    delay = (1.2 ** attempt) + random.uniform(0.1, 0.4)
+                    if self._wait_stoppable(delay, stop_check=stop_check):
+                        raise RuntimeError("Đã dừng quét.") from exc
                     continue
                 raise
 
@@ -1334,10 +1527,18 @@ class DownloadManager:
         raise last_exc
 
     def _scan_via_api(
-        self, job: DownloadJob, service: Any, api_key: str, emit: bool = True
+        self,
+        job: DownloadJob,
+        service: Any,
+        api_key: str,
+        emit: bool = True,
+        run_token: Optional[_RunToken] = None,
     ) -> list[FileTask]:
         def stop_check() -> bool:
-            return self._is_stopped(job)
+            return self._is_run_stopped(job, run_token)
+
+        if not is_valid_drive_id(job.target.item_id, allow_root=True):
+            raise ValueError(f"Invalid Drive ID: {job.target.item_id!r}")
         meta = self._api_get_json(
             f"files/{job.target.item_id}",
             {
@@ -1351,6 +1552,8 @@ class DownloadManager:
         if meta.get("mimeType") == SHORTCUT_MIME:
             target_id = (meta.get("shortcutDetails") or {}).get("targetId")
             if target_id:
+                if not is_valid_drive_id(str(target_id), allow_root=True):
+                    raise ValueError(f"Invalid Drive shortcut target ID: {target_id!r}")
                 meta = self._api_get_json(
                     f"files/{target_id}",
                     {
@@ -1383,13 +1586,15 @@ class DownloadManager:
         def list_one_folder(
             folder_id: str, local_dir: Path, rel_prefix: str
         ) -> list[tuple[str, Path, str]]:
-            if self._is_stopped(job):
+            if stop_check():
                 return []
+            if not is_valid_drive_id(folder_id, allow_root=True):
+                raise ValueError(f"Invalid Drive folder ID: {folder_id!r}")
             page_token: Optional[str] = None
             subfolders: list[tuple[str, Path, str]] = []
 
             while True:
-                if self._is_stopped(job):
+                if stop_check():
                     return []
                 resp = self._api_get_json(
                     "files",
@@ -1412,9 +1617,11 @@ class DownloadManager:
                         sc = item.get("shortcutDetails") or {}
                         item_id = sc.get("targetId")
                         mime = sc.get("targetMimeType", mime)
-                        if not item_id:
+                        if not item_id or not is_valid_drive_id(str(item_id), allow_root=True):
                             continue
                         item = {**item, "id": item_id, "mimeType": mime}
+                    elif not is_valid_drive_id(str(item.get("id") or ""), allow_root=True):
+                        continue
 
                     if mime == FOLDER_MIME:
                         sub_name = sanitize_filename(item.get("name") or item["id"])
@@ -1449,7 +1656,7 @@ class DownloadManager:
         with ThreadPoolExecutor(max_workers=self.SCAN_MAX_WORKERS) as pool:
             pending = {pool.submit(list_one_folder, meta["id"], root_dir, "")}
             while pending:
-                if self._is_stopped(job):
+                if stop_check():
                     for fut in pending:
                         fut.cancel()
                     break
@@ -1461,11 +1668,11 @@ class DownloadManager:
                         if not first_error:
                             first_error.append(exc)
                         continue
-                    if not self._is_stopped(job):
+                    if not stop_check():
                         for sub_id, sub_path, sub_rel in subs:
                             pending.add(pool.submit(list_one_folder, sub_id, sub_path, sub_rel))
 
-        if first_error and not self._is_stopped(job):
+        if first_error and not stop_check():
             raise first_error[0]
 
         tasks.sort(key=lambda t: (t.relative_path or t.name).lower())
@@ -1501,7 +1708,9 @@ class DownloadManager:
             md5_checksum=meta.get("md5Checksum") or "",
         )
 
-    def _scan_via_public(self, job: DownloadJob, emit: bool = True) -> list[FileTask]:
+    def _scan_via_public(
+        self, job: DownloadJob, emit: bool = True, run_token: Optional[_RunToken] = None
+    ) -> list[FileTask]:
         sess = self._get_http_session()
         mime, title = probe_public_item(job.target.item_id, sess)
         root_name = sanitize_filename(title or job.target.item_id)
@@ -1526,7 +1735,7 @@ class DownloadManager:
             self._emit_jobs()
 
         tasks: list[FileTask] = []
-        self._walk_public_folder(job, job.target.item_id, root_dir, "", tasks, sess)
+        self._walk_public_folder(job, job.target.item_id, root_dir, "", tasks, sess, run_token=run_token)
         return tasks
 
     def _walk_public_folder(
@@ -1537,8 +1746,9 @@ class DownloadManager:
         rel_prefix: str,
         tasks: list[FileTask],
         sess: requests.Session,
+        run_token: Optional[_RunToken] = None,
     ) -> None:
-        if self._is_stopped(job):
+        if self._is_run_stopped(job, run_token):
             return
         entries = list_public_folder(folder_id, sess)
         if len(entries) >= 50:
@@ -1548,13 +1758,13 @@ class DownloadManager:
                 "Hãy kết nối Google Drive (OAuth) hoặc nhập API Key để đảm bảo không sót file.",
             )
         for entry in entries:
-            if self._is_stopped(job):
+            if self._is_run_stopped(job, run_token):
                 return
             if entry.mime_type == FOLDER_MIME:
                 sub_name = sanitize_filename(entry.name)
                 sub_dir = local_dir / sub_name
                 next_rel = f"{rel_prefix}/{sub_name}" if rel_prefix else sub_name
-                self._walk_public_folder(job, entry.item_id, sub_dir, next_rel, tasks, sess)
+                self._walk_public_folder(job, entry.item_id, sub_dir, next_rel, tasks, sess, run_token=run_token)
             else:
                 rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
                 tasks.append(
@@ -1575,6 +1785,8 @@ class DownloadManager:
         api_key: str,
         acknowledge_abuse: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, str]]:
+        if not is_valid_drive_id(task.file_id):
+            raise ValueError(f"Invalid Drive file ID: {task.file_id!r}")
         headers: dict[str, str] = {}
         params: dict[str, str] = {}
         if token:
@@ -1589,6 +1801,8 @@ class DownloadManager:
             url = f"https://www.googleapis.com/drive/v3/files/{task.file_id}"
             params["alt"] = "media"
             params["supportsAllDrives"] = "true"
+            # Intentionally kept opt-in/unchanged for passive user-initiated downloads to disk
+            # (unlike #27 Local Editor Handoff, which immediately launches the downloaded file).
             if acknowledge_abuse:
                 params["acknowledgeAbuse"] = "true"
         return url, headers, params
@@ -1600,6 +1814,7 @@ class DownloadManager:
         api_key: str,
         on_chunk: Callable[..., None],
         num_streams: int,
+        run_token: Optional[_RunToken] = None,
     ) -> Optional[tuple[bool, str]]:
         """
         Download a large file via parallel HTTP Range streams writing directly into `.part`.
@@ -1624,7 +1839,7 @@ class DownloadManager:
                 raw = json.loads(state_path.read_text(encoding="utf-8"))
                 saved_segs = raw.get("segments")
                 if (
-                    raw.get("size") == task.size
+                    self._part_meta_matches(raw, task)
                     and part_path.stat().st_size == task.size
                     and isinstance(saved_segs, list)
                     and len(saved_segs) >= 2
@@ -1641,6 +1856,8 @@ class DownloadManager:
                 loaded_resume = False
 
         if not loaded_resume:
+            self._safe_unlink(state_path)
+            self._safe_unlink(tmp_state_path)
             base = task.size // num_streams
             segments = []
             for idx in range(num_streams):
@@ -1651,9 +1868,16 @@ class DownloadManager:
                 f.truncate(task.size)
 
         def save_state() -> None:
-            payload = json.dumps({"size": task.size, "segments": segments})
-            tmp_state_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_state_path, state_path)
+            self._write_part_meta(
+                state_path,
+                tmp_state_path,
+                {
+                    "file_id": task.file_id,
+                    "size": task.size,
+                    "md5_checksum": task.md5_checksum,
+                    "segments": segments,
+                },
+            )
 
         with meta_lock:
             save_state()
@@ -1676,8 +1900,11 @@ class DownloadManager:
             ack_abuse = False
             consecutive_errors = 0
 
+            def seg_stopped() -> bool:
+                return self._is_run_stopped(job, run_token) or range_unsupported.is_set()
+
             while seg[2] <= seg[1] and consecutive_errors < 5:
-                if self._is_stopped(job) or range_unsupported.is_set():
+                if seg_stopped():
                     return False, ""
                 try:
                     token = self._token_for(job.account_email)
@@ -1715,11 +1942,19 @@ class DownloadManager:
 
                     resp.raise_for_status()
 
+                    if resp.status_code == 206:
+                        cr_start = self._parse_content_range_start(resp.headers)
+                        if cr_start is not None and cr_start != seg[2]:
+                            resp.close()
+                            raise RuntimeError(
+                                f"Content-Range không khớp (nhận offset {cr_start}, cần {seg[2]})"
+                            )
+
                     progressed = 0
                     with open(part_path, "r+b", buffering=512 * 1024) as f:
                         f.seek(seg[2])
                         for chunk in resp.iter_content(chunk_size=self.DOWNLOAD_CHUNK_SIZE):
-                            if self._is_stopped(job) or range_unsupported.is_set():
+                            if seg_stopped():
                                 f.flush()
                                 resp.close()
                                 return False, ""
@@ -1730,7 +1965,7 @@ class DownloadManager:
                                 break
                             if len(chunk) > max_need:
                                 chunk = chunk[:max_need]
-                            self.limiter.consume(len(chunk), lambda: self._is_stopped(job))
+                            self.limiter.consume(len(chunk), lambda: self._is_run_stopped(job, run_token))
                             f.write(chunk)
                             seg[2] += len(chunk)
                             progressed += len(chunk)
@@ -1754,7 +1989,7 @@ class DownloadManager:
                     if seg[2] <= seg[1]:
                         raise RuntimeError("Luồng tải bị ngắt sớm, đang nối tiếp...")
                 except Exception as exc:
-                    if self._is_stopped(job) or range_unsupported.is_set():
+                    if seg_stopped():
                         return False, ""
                     if maybe_enable_ipv4_fallback(exc):
                         self._log(
@@ -1763,7 +1998,13 @@ class DownloadManager:
                         )
                     consecutive_errors += 1
                     if consecutive_errors < 5:
-                        time.sleep(min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5)))
+                        delay = min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5))
+                        if self._wait_stoppable(
+                            delay,
+                            stop_event=run_token.stop_event if run_token is not None else None,
+                            stop_check=seg_stopped,
+                        ):
+                            return False, ""
                         continue
                     return False, f"Lỗi tải '{task.name}': {format_network_error_vi(exc)}"
 
@@ -1789,18 +2030,14 @@ class DownloadManager:
                 if stream_reported[0]:
                     on_chunk(-stream_reported[0], counted_for_speed=False)
                     task.reported_bytes = max(0, task.reported_bytes - stream_reported[0])
-            part_path.unlink(missing_ok=True)
-            state_path.unlink(missing_ok=True)
-            tmp_state_path.unlink(missing_ok=True)
+            self._cleanup_part_files(part_path)
             return None
 
-        if job.cancel_event.is_set():
-            part_path.unlink(missing_ok=True)
-            state_path.unlink(missing_ok=True)
-            tmp_state_path.unlink(missing_ok=True)
+        if self._is_run_cancelled(job, run_token):
+            self._cleanup_part_files(part_path)
             return False, ""
 
-        if job.pause_event.is_set():
+        if self._is_run_stopped(job, run_token):
             with meta_lock:
                 save_state()
             return False, ""
@@ -1811,19 +2048,17 @@ class DownloadManager:
             return False, (errors[0] if errors else f"Tải chưa đủ mảnh cho '{task.name}'")
 
         if part_path.stat().st_size != task.size:
-            part_path.unlink(missing_ok=True)
-            state_path.unlink(missing_ok=True)
+            self._cleanup_part_files(part_path)
             return False, f"Kích thước không khớp cho {task.name}"
 
         if job.verify_md5 and task.md5_checksum:
             actual_md5 = compute_file_md5(part_path)
             if actual_md5 != task.md5_checksum:
-                part_path.unlink(missing_ok=True)
-                state_path.unlink(missing_ok=True)
+                self._cleanup_part_files(part_path)
                 return False, f"MD5 không khớp cho {task.name}"
 
-        state_path.unlink(missing_ok=True)
-        tmp_state_path.unlink(missing_ok=True)
+        self._safe_unlink(state_path)
+        self._safe_unlink(tmp_state_path)
         os.replace(part_path, task.local_path)
         return True, ""
 
@@ -1834,35 +2069,43 @@ class DownloadManager:
         api_key: str,
         on_chunk: Callable[..., None],
         stream_count: int = 1,
+        run_token: Optional[_RunToken] = None,
     ) -> tuple[bool, str]:
         assert task.local_path is not None
-        if job.cancel_event.is_set():
-            task.status = "cancelled"
+        if self._is_run_cancelled(job, run_token):
+            if run_token is None or (run_token.reason != "paused" and job.run_gen == run_token.gen):
+                task.status = "cancelled"
             return False, ""
-        if job.pause_event.is_set():
-            task.status = "paused"
+        if self._is_run_stopped(job, run_token):
+            if run_token is None or job.run_gen == run_token.gen:
+                task.status = "paused"
             return False, ""
         task.status = "downloading"
         task.error_message = ""
         part_path = task.local_path.with_name(task.local_path.name + ".part")
+        state_path = part_path.with_name(part_path.name + ".meta")
+        tmp_state_path = state_path.with_name(state_path.name + ".tmp")
         sess = self._get_http_session()
 
         # Use IDM-style parallel HTTP Range streams for large API-backed files
         if stream_count >= 2 and task.size >= self.MULTISTREAM_MIN_SIZE and not task.export_mime:
             token = self._token_for(job.account_email)
             if token or api_key:
-                ms_result = self._download_multistream(job, task, api_key, on_chunk, stream_count)
+                ms_result = self._download_multistream(
+                    job, task, api_key, on_chunk, stream_count, run_token=run_token
+                )
                 if ms_result is not None:
                     return ms_result
 
         consecutive_errors = 0
         ack_abuse = False
+        header_renamed = False
 
         while consecutive_errors < 5:
-            if job.cancel_event.is_set():
-                part_path.unlink(missing_ok=True)
+            if self._is_run_cancelled(job, run_token):
+                self._cleanup_part_files(part_path)
                 return False, ""
-            if job.pause_event.is_set():
+            if self._is_run_stopped(job, run_token):
                 return False, ""
 
             try:
@@ -1870,28 +2113,40 @@ class DownloadManager:
                 headers: dict[str, str] = {}
                 params: dict[str, str] = {}
 
-                # HTTP Range Resume check for existing .part file
+                # HTTP Range Resume check for existing .part file (must match .part.meta identity)
                 existing_bytes = 0
                 if part_path.exists() and task.size > 0 and not task.export_mime:
-                    existing_bytes = part_path.stat().st_size
-                    if existing_bytes == task.size:
-                        # Previously finished writing .part before rename; verify & finalize immediately
-                        if not (job.verify_md5 and task.md5_checksum) or (
-                            compute_file_md5(part_path) == task.md5_checksum
-                        ):
-                            delta = task.size - task.reported_bytes
-                            if delta > 0:
-                                on_chunk(delta, counted_for_speed=False)
-                                task.reported_bytes += delta
-                            os.replace(part_path, task.local_path)
-                            return True, ""
-                        part_path.unlink(missing_ok=True)
-                        existing_bytes = 0
-                    elif 0 < existing_bytes < task.size:
-                        headers["Range"] = f"bytes={existing_bytes}-"
+                    meta_ok = False
+                    if state_path.exists():
+                        try:
+                            raw_meta = json.loads(state_path.read_text(encoding="utf-8"))
+                            meta_ok = self._part_meta_matches(raw_meta, task)
+                        except Exception:
+                            meta_ok = False
+                    if not meta_ok:
+                        self._cleanup_part_files(part_path)
                     else:
-                        part_path.unlink(missing_ok=True)
-                        existing_bytes = 0
+                        existing_bytes = part_path.stat().st_size
+                        if existing_bytes == task.size:
+                            # Previously finished writing .part before rename; verify & finalize immediately
+                            if not (job.verify_md5 and task.md5_checksum) or (
+                                compute_file_md5(part_path) == task.md5_checksum
+                            ):
+                                delta = task.size - task.reported_bytes
+                                if delta > 0:
+                                    on_chunk(delta, counted_for_speed=False)
+                                    task.reported_bytes += delta
+                                self._safe_unlink(state_path)
+                                self._safe_unlink(tmp_state_path)
+                                os.replace(part_path, task.local_path)
+                                return True, ""
+                            self._cleanup_part_files(part_path)
+                            existing_bytes = 0
+                        elif 0 < existing_bytes < task.size:
+                            headers["Range"] = f"bytes={existing_bytes}-"
+                        else:
+                            self._cleanup_part_files(part_path)
+                            existing_bytes = 0
 
                 if token or api_key:
                     url, api_headers, params = self._build_api_download_request(
@@ -1901,12 +2156,35 @@ class DownloadManager:
                     resp = sess.get(url, headers=headers, params=params, stream=True, timeout=(12, 60))
                 else:
                     resp = resolve_public_download_response(task.file_id, sess, timeout=30)
-                    if not task.is_duplicate_renamed and task.local_path.name.startswith("file_"):
+                    if not task.is_duplicate_renamed and not header_renamed and task.local_path.name.startswith("file_"):
+                        header_renamed = True
                         real_name = extract_filename_from_headers(resp.headers, task.local_path.name)
-                        if real_name != task.local_path.name:
-                            new_target = task.local_path.with_name(sanitize_filename(real_name))
-                            task.local_path = new_target
-                            part_path = new_target.with_name(new_target.name + ".part")
+                        sanitized_name = sanitize_filename(real_name)
+                        if task.export_ext and not sanitized_name.lower().endswith(task.export_ext):
+                            sanitized_name += task.export_ext
+                        if sanitized_name != task.local_path.name:
+                            with job.path_lock:
+                                resolved, was_renamed = resolve_unique_path(
+                                    task.local_path.parent,
+                                    sanitized_name,
+                                    job.used_names,
+                                    duplicate_mode=job.duplicate_mode,
+                                )
+                                if resolved is None:
+                                    resp.close()
+                                    task.local_path = task.local_path.parent / sanitized_name
+                                    task.status = "skipped"
+                                    return True, ""
+                                old_part = part_path
+                                task.local_path = resolved
+                                task.is_duplicate_renamed = was_renamed
+                                if was_renamed:
+                                    job.duplicate_files += 1
+                                part_path = resolved.with_name(resolved.name + ".part")
+                                state_path = part_path.with_name(part_path.name + ".meta")
+                                tmp_state_path = state_path.with_name(state_path.name + ".tmp")
+                                if old_part != part_path:
+                                    self._cleanup_part_files(old_part)
 
                 if resp.status_code == 401 and token:
                     resp.close()
@@ -1931,7 +2209,33 @@ class DownloadManager:
 
                 resp.raise_for_status()
 
-                is_resumed = resp.status_code == 206 and existing_bytes > 0
+                is_resumed = False
+                if resp.status_code == 206 and existing_bytes > 0:
+                    cr_start = self._parse_content_range_start(resp.headers)
+                    if cr_start == existing_bytes:
+                        is_resumed = True
+                    else:
+                        resp.close()
+                        self._cleanup_part_files(part_path)
+                        if task.reported_bytes > 0:
+                            on_chunk(-task.reported_bytes, counted_for_speed=False)
+                            task.reported_bytes = 0
+                        raise RuntimeError(
+                            f"Content-Range không khớp (nhận offset {cr_start}, cần {existing_bytes}) cho {task.name}"
+                        )
+
+                content_encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+                expected_content_length: Optional[int] = None
+                if not is_resumed and (not content_encoding or content_encoding == "identity"):
+                    raw_cl = resp.headers.get("Content-Length")
+                    if raw_cl is not None:
+                        try:
+                            parsed_cl = int(str(raw_cl).strip())
+                            if parsed_cl >= 0:
+                                expected_content_length = parsed_cl
+                        except ValueError:
+                            expected_content_length = None
+
                 file_mode = "ab" if is_resumed else "wb"
                 bytes_written = existing_bytes if is_resumed else 0
                 if is_resumed:
@@ -1943,6 +2247,17 @@ class DownloadManager:
                     on_chunk(-task.reported_bytes, counted_for_speed=False)
                     task.reported_bytes = 0
 
+                if not is_resumed and not task.export_mime:
+                    self._write_part_meta(
+                        state_path,
+                        tmp_state_path,
+                        {
+                            "file_id": task.file_id,
+                            "size": task.size,
+                            "md5_checksum": task.md5_checksum,
+                        },
+                    )
+
                 # On-the-fly streaming MD5 for fresh single-stream downloads (zero post-download disk re-read)
                 live_md5 = (
                     hashlib.md5()
@@ -1953,16 +2268,16 @@ class DownloadManager:
                 progressed = 0
                 with open(part_path, file_mode, buffering=1024 * 1024) as f:
                     for chunk in resp.iter_content(chunk_size=self.DOWNLOAD_CHUNK_SIZE):
-                        if job.cancel_event.is_set():
+                        if self._is_run_cancelled(job, run_token):
                             resp.close()
                             f.close()
-                            part_path.unlink(missing_ok=True)
+                            self._cleanup_part_files(part_path)
                             return False, ""
-                        if job.pause_event.is_set():
+                        if self._is_run_stopped(job, run_token):
                             resp.close()
                             return False, ""
                         if chunk:
-                            self.limiter.consume(len(chunk), lambda: self._is_stopped(job))
+                            self.limiter.consume(len(chunk), lambda: self._is_run_stopped(job, run_token))
                             f.write(chunk)
                             if live_md5 is not None:
                                 live_md5.update(chunk)
@@ -1973,34 +2288,45 @@ class DownloadManager:
 
                 resp.close()
 
-                if progressed > 0:
-                    consecutive_errors = 0
-
                 if task.size > 0 and bytes_written != task.size:
                     if bytes_written > task.size:
-                        part_path.unlink(missing_ok=True)
+                        self._cleanup_part_files(part_path)
                         raise RuntimeError(
                             f"Kích thước vượt mức ({bytes_written} > {task.size}) cho {task.name}"
                         )
-                    # Keep incomplete .part so the next retry seamlessly HTTP Range-resumes!
+                    # Keep incomplete .part + .part.meta so the next retry seamlessly HTTP Range-resumes!
+                    if progressed > 0:
+                        consecutive_errors = 0
                     raise RuntimeError(
                         f"Kết nối ngắt sớm ({bytes_written}/{task.size} byte) cho {task.name}, đang nối tiếp..."
+                    )
+
+                if (
+                    task.size == 0
+                    and expected_content_length is not None
+                    and bytes_written != expected_content_length
+                ):
+                    self._cleanup_part_files(part_path)
+                    raise RuntimeError(
+                        f"Kích thước không khớp Content-Length ({bytes_written}/{expected_content_length} byte) cho {task.name}"
                     )
 
                 if job.verify_md5 and task.md5_checksum:
                     actual_md5 = live_md5.hexdigest() if live_md5 is not None else compute_file_md5(part_path)
                     if actual_md5 != task.md5_checksum:
-                        part_path.unlink(missing_ok=True)
+                        self._cleanup_part_files(part_path)
                         raise RuntimeError(f"MD5 không khớp cho {task.name}")
 
+                self._safe_unlink(state_path)
+                self._safe_unlink(tmp_state_path)
                 os.replace(part_path, task.local_path)
                 return True, ""
 
             except Exception as exc:
-                if job.cancel_event.is_set():
-                    part_path.unlink(missing_ok=True)
+                if self._is_run_cancelled(job, run_token):
+                    self._cleanup_part_files(part_path)
                     return False, ""
-                if job.pause_event.is_set():
+                if self._is_run_stopped(job, run_token):
                     return False, ""
                 if maybe_enable_ipv4_fallback(exc):
                     self._log(
@@ -2010,7 +2336,14 @@ class DownloadManager:
                 consecutive_errors += 1
                 if consecutive_errors < 5:
                     delay = min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.6))
-                    time.sleep(delay)
+                    if self._wait_stoppable(
+                        delay,
+                        stop_event=run_token.stop_event if run_token is not None else None,
+                        stop_check=lambda: self._is_run_stopped(job, run_token),
+                    ):
+                        if self._is_run_cancelled(job, run_token):
+                            self._cleanup_part_files(part_path)
+                        return False, ""
                     continue
                 return False, f"Lỗi tải '{task.name}': {format_network_error_vi(exc)}"
 
