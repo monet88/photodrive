@@ -689,7 +689,7 @@
   let _undoTimerId = null;
   let _infoTimerId = null;
   let _undoInFlight = false;
-  const _recentSnapshots = new Map(); // id -> item object
+  const _recentSnapshots = new Map(); // `${normalizedAccount}:${id}` -> item object
 
   function ensureUndoToastEl() {
     let el = document.getElementById("pdUndoToast");
@@ -783,29 +783,36 @@
     const out = new Map();
     if (!_ctx) return out;
     const idSet = new Set(ids);
-    const expItems = _ctx.getExpItemsCache?.() || [];
-    for (const it of expItems) {
-      if (it && idSet.has(it.id)) out.set(it.id, { ...it });
+    const targetAcct = normalizeRawEmail(accountEmail);
+    const activeAcct = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+    if (!targetAcct || !activeAcct || targetAcct === activeAcct) {
+      const expItems = _ctx.getExpItemsCache?.() || [];
+      for (const it of expItems) {
+        if (it && idSet.has(it.id)) out.set(it.id, { ...it });
+      }
     }
     const dual = _ctx.getDualState?.();
     if (dual) {
       ["left", "right"].forEach((s) => {
         const st = dual[s];
-        if (!st || (accountEmail && st.email && st.email !== accountEmail)) return;
+        const stAcct = normalizeRawEmail(st?.email);
+        if (!st || (targetAcct && stAcct && stAcct !== targetAcct)) return;
         for (const it of st.items || []) {
           if (it && idSet.has(it.id) && !out.has(it.id)) out.set(it.id, { ...it });
         }
       });
     }
     const lb = _ctx.getLightboxState?.();
-    if (lb && Array.isArray(lb.items)) {
+    const lbAcct = normalizeRawEmail(lb?.accountEmail);
+    if (lb && Array.isArray(lb.items) && (!targetAcct || !lbAcct || targetAcct === lbAcct)) {
       for (const it of lb.items) {
         if (it && idSet.has(it.id) && !out.has(it.id)) out.set(it.id, { ...it });
       }
     }
     for (const id of ids) {
-      if (!out.has(id) && _recentSnapshots.has(id)) {
-        out.set(id, { ..._recentSnapshots.get(id) });
+      const sKey = snapshotKey(accountEmail, id);
+      if (!out.has(id) && _recentSnapshots.has(sKey)) {
+        out.set(id, { ..._recentSnapshots.get(sKey) });
       }
     }
     return out;
@@ -813,12 +820,14 @@
 
   function renameExplorerItemInPlace(id, newName, accountEmail = "") {
     if (!_ctx || !id || !newName) return false;
+    const targetAcct = normalizeRawEmail(accountEmail);
     const dual = _ctx.getDualState?.();
     if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
       let changed = false;
       ["left", "right"].forEach((side) => {
         const st = dual[side];
-        if (!st || (accountEmail && st.email && st.email !== accountEmail)) return;
+        const stAcct = normalizeRawEmail(st?.email);
+        if (!st || (targetAcct && stAcct && stAcct !== targetAcct)) return;
         if (st.items.some((x) => x.id === id)) {
           st.items = st.items.map((x) => (x.id === id ? { ...x, name: newName } : x));
           _ctx.renderDualPaneInPlace?.(side);
@@ -828,8 +837,8 @@
       return changed;
     }
 
-    const activeEmail = _ctx.getLastAuthEmail?.() || "";
-    if (accountEmail && activeEmail && accountEmail !== activeEmail) return false;
+    const activeEmail = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+    if (targetAcct && activeEmail && targetAcct !== activeEmail) return false;
     const curItems = _ctx.getExpItemsCache?.() || [];
     let updatedItem = null;
     const nextItems = curItems.map((it) => {
@@ -872,15 +881,17 @@
   function removeExplorerItemsInPlace(ids, accountEmail = "") {
     if (!_ctx || !Array.isArray(ids) || !ids.length) return;
     const idSet = new Set(ids);
+    const targetAcct = normalizeRawEmail(accountEmail);
     const snaps = snapshotItemsById(ids, accountEmail);
-    snaps.forEach((v, k) => _recentSnapshots.set(k, v));
+    snaps.forEach((v, k) => _recentSnapshots.set(snapshotKey(accountEmail, k), v));
 
     const dual = _ctx.getDualState?.();
     if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
       ["left", "right"].forEach((side) => {
         const st = dual[side];
         if (!st) return;
-        if (accountEmail && st.email && st.email !== accountEmail) return;
+        const stAcct = normalizeRawEmail(st.email);
+        if (targetAcct && stAcct && stAcct !== targetAcct) return;
         const before = st.items.length;
         st.items = st.items.filter((x) => !idSet.has(x.id));
         idSet.forEach((id) => st.selectedIds.delete(id));
@@ -897,8 +908,8 @@
       return;
     }
 
-    const activeEmail = _ctx.getLastAuthEmail?.() || "";
-    if (accountEmail && activeEmail && accountEmail !== activeEmail) return;
+    const activeEmail = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+    if (targetAcct && activeEmail && targetAcct !== activeEmail) return;
 
     const listEl = document.getElementById("explorerList");
     const prevTop = listEl ? listEl.scrollTop : 0;
@@ -954,11 +965,12 @@
   function restoreExplorerItemsInPlace(restoredIds, undoEntry) {
     if (!_ctx || !Array.isArray(restoredIds) || !restoredIds.length || !undoEntry) return false;
     const targetEmail = undoEntry.accountEmail || "";
+    const targetAcct = normalizeRawEmail(targetEmail);
     const restoredIdSet = new Set(restoredIds);
     const itemsToRestore = [];
     for (const meta of undoEntry.items) {
       if (!restoredIdSet.has(meta.id)) continue;
-      const snap = undoEntry.snapshotById.get(meta.id) || _recentSnapshots.get(meta.id);
+      const snap = undoEntry.snapshotById.get(meta.id) || _recentSnapshots.get(snapshotKey(targetEmail, meta.id));
       itemsToRestore.push(
         snap
           ? { ...snap }
@@ -982,7 +994,8 @@
       let insertedAny = false;
       ["left", "right"].forEach((side) => {
         const st = dual[side];
-        if (!st || (targetEmail && st.email !== targetEmail)) return;
+        const stAcct = normalizeRawEmail(st?.email);
+        if (!st || (targetAcct && stAcct !== targetAcct)) return;
         const cur = st.stack[st.stack.length - 1];
         const curId = cur?.id || "root";
         const matching = itemsToRestore.filter((it) => {
@@ -1002,8 +1015,8 @@
       });
       handled = insertedAny;
     } else {
-      const activeEmail = _ctx.getLastAuthEmail?.() || "";
-      if (targetEmail && activeEmail && targetEmail !== activeEmail) return false;
+      const activeEmail = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+      if (targetAcct && activeEmail && targetAcct !== activeEmail) return false;
       if (_ctx.getIsExpTrashView?.()) return false;
 
       const stack = _ctx.getExpStack?.() || [];
@@ -1126,7 +1139,7 @@
     const accountEmail = payload.account_email || "";
     const ids = items.map((x) => x.id);
     const snapshotById = snapshotItemsById(ids, accountEmail);
-    snapshotById.forEach((v, k) => _recentSnapshots.set(k, v));
+    snapshotById.forEach((v, k) => _recentSnapshots.set(snapshotKey(accountEmail, k), v));
 
     clearUndoTimers();
     _undoState = {
@@ -1177,6 +1190,11 @@
       .replace(/"/g, "&quot;");
   }
 
+  function normalizeRawEmail(email) {
+    const raw = String(email || "").trim().toLowerCase();
+    return raw === "__connected__" ? "" : raw;
+  }
+
   function normalizeAccountKey(email) {
     const ctxEmail = _ctx?.getLastAuthEmail?.() || "";
     const liveEmail = ctxEmail && ctxEmail !== "__connected__" ? ctxEmail : "";
@@ -1186,6 +1204,10 @@
       .toLowerCase();
     const cleaned = raw.replace(/[^a-zA-Z0-9._@-]+/g, "_");
     return cleaned || "default";
+  }
+
+  function snapshotKey(accountEmail, id) {
+    return `${normalizeAccountKey(accountEmail)}:${id}`;
   }
 
   let _thumbErrorBound = false;
@@ -1254,8 +1276,9 @@
       const cls = isSmall ? "details-thumb" : "exp-thumb-img";
       const src = buildProxyImageUrl(it, 400, accountEmail);
       if (src) {
+        const acctAttr = normalizeAccountKey(accountEmail);
         // Omit crossorigin so no-CORS <img> loads succeed from file:// on WebView2 and WKWebView.
-        return `<img src="${escapeHtml(src)}" class="${cls}" data-pd-thumb="1" data-file-id="${escapeHtml(it.id)}" data-account="${escapeHtml(accountEmail || "")}" data-small="${isSmall ? "1" : "0"}" draggable="false" loading="lazy" referrerpolicy="no-referrer" />`;
+        return `<img src="${escapeHtml(src)}" class="${cls}" data-pd-thumb="1" data-file-id="${escapeHtml(it.id)}" data-account="${escapeHtml(acctAttr)}" data-small="${isSmall ? "1" : "0"}" draggable="false" loading="lazy" referrerpolicy="no-referrer" />`;
       }
     }
     return isSmall
@@ -1279,7 +1302,7 @@
     host.querySelectorAll(".pd-thumb-retry-btn, .pd-no-thumb-placeholder").forEach((el) => el.remove());
 
     const fileId = imgEl.dataset.fileId || "";
-    const accountEmail = imgEl.dataset.account || "";
+    const accountEmail = imgEl.dataset.account || normalizeAccountKey("");
     const isSmall = imgEl.dataset.small === "1";
 
     let status = "no_thumb";
@@ -1377,10 +1400,6 @@
     const settingsBtn = document.getElementById("settingsBtn");
     if (settingsBtn) {
       settingsBtn.addEventListener("click", () => {
-        const input = document.getElementById("pdPixelCacheMaxMbInput");
-        if (input && _settings) {
-          input.value = String(Math.max(100, Math.min(200, Number(_settings.pixel_cache_max_mb || 150))));
-        }
         refreshPixelCacheStats();
       });
     }
@@ -1388,6 +1407,7 @@
 
   // --- Local Editor Handoff & Edit Cache ---
   let _activeHandoffId = "";
+  let _editConflictAccountEmail = "";
 
   function ensureEditorProgressToast() {
     let el = document.getElementById("pdEditorProgressToast");
@@ -1477,6 +1497,7 @@
     `;
     document.body.appendChild(modal);
     document.getElementById("pdEditConflictCloseBtn")?.addEventListener("click", () => {
+      _editConflictAccountEmail = "";
       modal.classList.add("hidden");
     });
     document.addEventListener("keydown", (e) => {
@@ -1496,7 +1517,11 @@
     const footerEl = document.getElementById("pdEditConflictFooter");
     if (!listEl || !descEl || !footerEl) return;
 
-    const closeModal = () => modal.classList.add("hidden");
+    const closeModal = () => {
+      _editConflictAccountEmail = "";
+      modal.classList.add("hidden");
+    };
+    _editConflictAccountEmail = normalizeRawEmail(accountEmail);
     const titleEl = document.getElementById("pdEditConflictTitle");
     if (titleEl) titleEl.textContent = "Phát hiện chỉnh sửa cục bộ trong Edit Cache";
 
@@ -1582,7 +1607,11 @@
     const titleEl = document.getElementById("pdEditConflictTitle");
     if (!listEl || !descEl || !footerEl) return;
 
-    const closeModal = () => modal.classList.add("hidden");
+    const closeModal = () => {
+      _editConflictAccountEmail = "";
+      modal.classList.add("hidden");
+    };
+    _editConflictAccountEmail = normalizeRawEmail(resolvedAccountEmail);
     if (titleEl) titleEl.textContent = "Cảnh báo bảo mật từ Google Drive";
     const names = warnings.map((w) => w.name || w.file_id).join(", ");
     descEl.textContent = `Google Drive cảnh báo file sau có thể không an toàn: ${names}. Chỉ tiếp tục nếu bạn tin tưởng nguồn file này.`;
@@ -1760,7 +1789,6 @@
             if (!ed) return;
             if (modeSelect) modeSelect.value = "path";
             if (pathInput) pathInput.value = ed.path;
-            syncSettings({ local_editor_mode: "path", local_editor_path: ed.path });
           });
         });
       }).catch(() => {});
@@ -1771,7 +1799,6 @@
       if (res && res.ok && res.path) {
         if (modeSelect) modeSelect.value = "path";
         if (pathInput) pathInput.value = res.path;
-        syncSettings({ local_editor_mode: "path", local_editor_path: res.path });
       }
     });
 
@@ -1801,22 +1828,34 @@
     });
 
     document.getElementById("settingsBtn")?.addEventListener("click", () => {
-      const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
-      if (settingCb && _settings) {
-        settingCb.checked = _settings.auto_copy_share_link !== false;
-      }
-      if (modeSelect && _settings) {
-        const curMode = _settings.local_editor_mode || "default";
-        const curPath = _settings.local_editor_path || "";
-        if (curMode === "bundle_id" && curPath && isMac) {
-          modeSelect.value = `bundle:${curPath}`;
-        } else {
-          modeSelect.value = curMode === "path" ? "path" : "default";
-        }
-        if (pathInput) pathInput.value = curPath;
-      }
       refreshEditCacheStats();
     });
+  }
+
+  function onReloadSettingsModal(settings) {
+    const src = settings && typeof settings === "object" ? settings : _settings;
+    if (!src) return;
+    const pcInput = document.getElementById("pdPixelCacheMaxMbInput");
+    if (pcInput) {
+      pcInput.value = String(Math.max(100, Math.min(200, Number(src.pixel_cache_max_mb || 150))));
+    }
+    const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
+    if (settingCb) {
+      settingCb.checked = src.auto_copy_share_link !== false;
+    }
+    const modeSelect = document.getElementById("pdEditorModeSelect");
+    const pathInput = document.getElementById("pdEditorPathInput");
+    if (modeSelect) {
+      const isMac = Boolean(_ctx?.isMacPlatform?.());
+      const curMode = src.local_editor_mode || "default";
+      const curPath = src.local_editor_path || "";
+      if (curMode === "bundle_id" && curPath && isMac) {
+        modeSelect.value = `bundle:${curPath}`;
+      } else {
+        modeSelect.value = curMode === "path" ? "path" : "default";
+      }
+      if (pathInput) pathInput.value = curPath;
+    }
   }
 
   // --- 1. Bootstrap & Settings Sync ---
@@ -1841,15 +1880,14 @@
     if (settings && typeof settings === "object") {
       const modal = document.getElementById("settingsModal");
       const modalOpen = Boolean(modal && !modal.classList.contains("hidden"));
+      if (!modalOpen) return;
       const input = document.getElementById("pdPixelCacheMaxMbInput");
-      if (input && modalOpen) {
-        const clamped = Math.max(100, Math.min(200, Number(input.value || 150) || 150));
-        input.value = String(clamped);
-        settings.pixel_cache_max_mb = clamped;
+      if (input) {
+        settings.pixel_cache_max_mb = Math.max(100, Math.min(200, Number(input.value || 150) || 150));
       }
       const modeSelect = document.getElementById("pdEditorModeSelect");
       const pathInput = document.getElementById("pdEditorPathInput");
-      if (modeSelect && modalOpen) {
+      if (modeSelect) {
         const val = modeSelect.value || "default";
         if (val.startsWith("bundle:")) {
           settings.local_editor_mode = "bundle_id";
@@ -1860,13 +1898,23 @@
         }
       }
       const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
-      if (settingCb && modalOpen) {
+      if (settingCb) {
         settings.auto_copy_share_link = Boolean(settingCb.checked);
-        _settings = settings;
-        syncAutoShareCheckboxes(_settings.auto_copy_share_link !== false, true);
-      } else {
-        _settings = settings;
       }
+    }
+  }
+
+  function onSettingsSaved(committedSettings, prevSettings) {
+    if (!committedSettings || typeof committedSettings !== "object") return;
+    _settings = committedSettings;
+    const input = document.getElementById("pdPixelCacheMaxMbInput");
+    if (input) {
+      input.value = String(Math.max(100, Math.min(200, Number(committedSettings.pixel_cache_max_mb || 150) || 150)));
+    }
+    const prevAutoShare = Boolean(prevSettings?.auto_copy_share_link !== false);
+    const nextAutoShare = Boolean(committedSettings.auto_copy_share_link !== false);
+    if (prevAutoShare !== nextAutoShare) {
+      syncAutoShareCheckboxes(nextAutoShare, true);
     }
   }
 
@@ -1958,6 +2006,27 @@
     // Keep _undoState intact across account switches so Undo restores on the originating account.
     if (_ctx?.getLightboxState?.()?.open) {
       _ctx?.closeStudioLightbox?.();
+    }
+  }
+
+  function onAccountRemoved(removedEmail) {
+    const removed = normalizeRawEmail(removedEmail);
+    if (!removed) return;
+    const prefix = `${normalizeAccountKey(removed)}:`;
+    for (const key of Array.from(_recentSnapshots.keys())) {
+      if (key.startsWith(prefix)) _recentSnapshots.delete(key);
+    }
+    if (_undoState && normalizeRawEmail(_undoState.accountEmail) === removed) {
+      dismissUndoToast();
+    }
+    const lb = _ctx?.getLightboxState?.();
+    if (lb?.open && normalizeRawEmail(lb.accountEmail) === removed) {
+      _ctx?.closeStudioLightbox?.();
+    }
+    const conflictModal = document.getElementById("pdEditConflictModal");
+    if (conflictModal && !conflictModal.classList.contains("hidden") && _editConflictAccountEmail === removed) {
+      _editConflictAccountEmail = "";
+      conflictModal.classList.add("hidden");
     }
   }
 
@@ -2214,8 +2283,11 @@
   window.PhotoDriveHooks = {
     onInit,
     onSaveSettings,
+    onSettingsSaved,
+    onReloadSettingsModal,
     onBackendEvent,
     onAccountChanged,
+    onAccountRemoved,
     removeExplorerItemsInPlace,
     renameExplorerItemInPlace,
     buildProxyImageUrl,

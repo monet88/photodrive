@@ -115,6 +115,15 @@ const expPinnedNewFolders = new Map(); // parentId -> Map<folderId, { item, ts }
 const expPendingRenames = new Map();   // itemId -> { name, ts }
 let expClipboard = { mode: null, ids: [] };
 let lastAuthEmail = "";
+let authEpoch = 0;
+let expTreeQuotaSeq = 0;
+let cleanerLoadSeq = 0;
+
+function normalizeAcctEmail(email) {
+  const raw = String(email || "").trim().toLowerCase();
+  return raw === "__connected__" ? "" : raw;
+}
+
 let savedAccounts = [];
 let expLayoutMode = "single"; // "single" | "dual"
 const dualState = {
@@ -325,15 +334,40 @@ window.onBackendEvent = function (type, payload) {
   } else if (type === "log") {
     appendLog(payload);
   } else if (type === "auth") {
-    renderAuthStatus(payload);
+    const prevAccountEmails = savedAccounts.map((a) => normalizeAcctEmail(a && a.email)).filter(Boolean);
+    const prevEmail = lastAuthEmail;
+    renderAuthStatus(payload, { skipDualSync: true });
+    const nextAccountSet = new Set(savedAccounts.map((a) => normalizeAcctEmail(a && a.email)).filter(Boolean));
     const newEmail = payload.connected === "true" || payload.connected === true ? (payload.email || "__connected__") : "";
+    const removedSet = new Set(prevAccountEmails.filter((em) => !nextAccountSet.has(em)));
+    const prevNorm = normalizeAcctEmail(prevEmail);
+    const newNorm = normalizeAcctEmail(newEmail);
+    if (prevNorm && !newNorm && !nextAccountSet.has(prevNorm)) {
+      removedSet.add(prevNorm);
+    }
+
+    const resetSides = [];
+    for (const removed of removedSet) {
+      ["left", "right"].forEach((side) => {
+        if (normalizeAcctEmail(dualState[side].email) === removed) {
+          resetDualPaneState(side);
+          resetSides.push(side);
+        }
+      });
+      window.PhotoDriveHooks?.onAccountRemoved?.(removed);
+    }
+
     if (newEmail !== lastAuthEmail) {
-      const prevEmail = lastAuthEmail;
+      authEpoch++;
       lastAuthEmail = newEmail;
       expLoadSeq++;
+      expTreeQuotaSeq++;
+      expSearchSeq++;
+      cleanerLoadSeq++;
       expTreeLoaded = false;
       treeChildrenMap = {};
       treeExpanded = new Set(["root"]);
+      treeRootName = "Drive của tôi";
       expStack = [{ id: "root", name: "My Drive" }];
       expItemsCache = [];
       expItemsById.clear();
@@ -341,9 +375,39 @@ window.onBackendEvent = function (type, payload) {
       expFolderItemsBackup = null;
       expPendingThumbIds.clear();
       expSelectedIds.clear();
+      expSelectionAnchorId = null;
+      expSelectionFocusId = null;
+      expTreeFocusedId = null;
+      expRenderedCount = 0;
+      expClipboard = { mode: null, ids: [] };
+      expPinnedNewFolders.clear();
+      expPendingRenames.clear();
+      clearTimeout(expSearchTimer);
+      expSearchTimer = null;
+      clearTimeout(expThumbSyncTimer);
+      expThumbSyncTimer = null;
+      expThumbSyncAttempts = 0;
+      expSearchMode = "";
+      hideExpSearchBanner();
+      isExpTrashView = false;
+      expFreeBytesText = "";
+      lastOsDropTargetKey = "";
+      if ($("expSearchInput")) $("expSearchInput").value = "";
+      $("expSearchClearBtn")?.classList.add("hidden");
+      const expListEl = $("explorerList");
+      if (expListEl) {
+        window.PhotoDriveHooks?.clearDetachedTileImages?.(expListEl);
+        expListEl.innerHTML = "";
+      }
+      updateExplorerQuotaText();
+      closeUploadConflictModal();
       cleanerResult = null;
       cleanerSelectedIds.clear();
+      cleanerRenderedDupCount = 0;
+      const cleanerListEl = $("cleanerList");
+      if (cleanerListEl) cleanerListEl.innerHTML = "";
       $("cleanerQuotaWrap")?.classList.add("hidden");
+      syncDualAccountSelects();
       window.PhotoDriveHooks?.onAccountChanged?.(newEmail, prevEmail);
       if (!$("tabExplorer").classList.contains("hidden")) {
         if (expLayoutMode === "dual") {
@@ -356,10 +420,14 @@ window.onBackendEvent = function (type, payload) {
       if (!$("tabCleaner").classList.contains("hidden") && typeof loadCleanerCachedIfAny === "function") {
         loadCleanerCachedIfAny();
       }
-    } else if (expLayoutMode === "dual" && !$("tabExplorer").classList.contains("hidden")) {
+    } else {
       syncDualAccountSelects();
+      if (resetSides.length && expLayoutMode === "dual" && !$("tabExplorer").classList.contains("hidden")) {
+        resetSides.forEach((side) => loadDualPane(side));
+      }
     }
   } else if (type === "explorer_dropped") {
+    lastOsDropTargetKey = "";
     appendLog({
       ts: new Date().toTimeString().slice(0, 8),
       level: "info",
@@ -449,7 +517,7 @@ function renderAuthAccountDropdown() {
   });
 }
 
-function renderAuthStatus(auth) {
+function renderAuthStatus(auth, opts = {}) {
   const dot = $("authDot");
   const text = $("authStatusText");
   const connectBtn = $("connectOauthBtn");
@@ -459,7 +527,7 @@ function renderAuthStatus(auth) {
 
   savedAccounts = Array.isArray(auth?.accounts) ? auth.accounts : [];
   renderAuthAccountDropdown();
-  if (typeof syncDualAccountSelects === "function") syncDualAccountSelects();
+  if (!opts.skipDualSync && typeof syncDualAccountSelects === "function") syncDualAccountSelects();
 
   const connected = auth.connected === "true" || auth.connected === true;
   if (connected) {
@@ -1192,25 +1260,7 @@ async function init() {
   }
   renderRecentDirs(currentSettings.recent_dirs, currentSettings.download_dir);
   $("autoShutdownSelect").value = currentSettings.auto_shutdown_mode || "off";
-  $("speedModeSelect").value = currentSettings.speed_mode || "auto";
-  $("apiKeyInput").value = currentSettings.api_key || "";
-  $("duplicateModeSelect").value = currentSettings.duplicate_mode || "rename";
-  $("customWorkersInput").value = currentSettings.custom_workers || 6;
-  $("uploadWorkersInput").value = currentSettings.upload_workers || 4;
-  $("uploadConflictSelect").value = currentSettings.upload_conflict_mode || "ask";
-  $("maxSpeedInput").value = currentSettings.max_speed_mbps || 0;
-  $("reservePctInput").value =
-    currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
-  $("autostartCheck").checked = currentSettings.auto_start_minimized !== false;
-  $("autoResumeCheck").checked = currentSettings.auto_resume_on_startup !== false;
-  $("minimizeTrayCheck").checked = currentSettings.minimize_to_tray !== false;
-  $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
-  $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
-  $("notifyDoneCheck").checked = currentSettings.notify_on_done !== false;
-  if ($("hideLegacyCrossCopyCheck")) {
-    $("hideLegacyCrossCopyCheck").checked = isLegacyCrossCopyHidden();
-  }
-  applyLegacyCrossCopyVisibility();
+  loadSettingsIntoModal();
   syncDriveLinkButtonVisibility();
 
   if (Array.isArray(state.logs)) {
@@ -1395,10 +1445,15 @@ $("pasteBtn").addEventListener("click", async () => {
 });
 
 $("clipWatchBtn").addEventListener("click", async () => {
-  currentSettings.clipboard_watch = !currentSettings.clipboard_watch;
-  updateClipboardWatcher(currentSettings.clipboard_watch);
-  window.PhotoDriveHooks?.onSaveSettings?.(currentSettings);
-  await window.pywebview.api.save_user_settings(currentSettings);
+  const prevVal = Boolean(currentSettings.clipboard_watch);
+  const nextVal = !prevVal;
+  currentSettings.clipboard_watch = nextVal;
+  updateClipboardWatcher(nextVal);
+  const res = await window.pywebview.api.save_user_settings({ clipboard_watch: nextVal });
+  if (res && res.ok === false) {
+    currentSettings.clipboard_watch = prevVal;
+    updateClipboardWatcher(prevVal);
+  }
 });
 
 $("chooseDirBtn").addEventListener("click", async () => {
@@ -1478,8 +1533,66 @@ $("previewDownloadBtn").addEventListener("click", async () => {
 });
 
 // Settings Modal
-const openModal = () => $("settingsModal").classList.remove("hidden");
-const closeModal = () => $("settingsModal").classList.add("hidden");
+function ensureSettingsErrorEl() {
+  let el = $("settingsErrorText");
+  if (el) return el;
+  const footer = document.querySelector("#settingsModal .modal-footer");
+  if (!footer) return null;
+  el = document.createElement("div");
+  el.id = "settingsErrorText";
+  el.className = "cred-hint hidden";
+  el.setAttribute("role", "alert");
+  el.style.color = "#ff8ea1";
+  el.style.marginRight = "auto";
+  footer.insertBefore(el, footer.firstChild);
+  return el;
+}
+
+function setSettingsError(msg) {
+  const el = ensureSettingsErrorEl();
+  if (!el) return;
+  if (msg) {
+    el.textContent = String(msg);
+    el.classList.remove("hidden");
+  } else {
+    el.textContent = "";
+    el.classList.add("hidden");
+  }
+}
+
+function loadSettingsIntoModal() {
+  if (!currentSettings || typeof currentSettings !== "object") return;
+  $("speedModeSelect").value = currentSettings.speed_mode || "auto";
+  $("apiKeyInput").value = currentSettings.api_key || "";
+  $("duplicateModeSelect").value = currentSettings.duplicate_mode || "rename";
+  $("customWorkersInput").value = currentSettings.custom_workers || 6;
+  $("uploadWorkersInput").value = currentSettings.upload_workers || 4;
+  $("uploadConflictSelect").value = currentSettings.upload_conflict_mode || "ask";
+  $("maxSpeedInput").value = currentSettings.max_speed_mbps || 0;
+  $("reservePctInput").value =
+    currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
+  $("autostartCheck").checked = currentSettings.auto_start_minimized !== false;
+  $("autoResumeCheck").checked = currentSettings.auto_resume_on_startup !== false;
+  $("minimizeTrayCheck").checked = currentSettings.minimize_to_tray !== false;
+  $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
+  $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
+  $("notifyDoneCheck").checked = currentSettings.notify_on_done !== false;
+  if ($("hideLegacyCrossCopyCheck")) {
+    $("hideLegacyCrossCopyCheck").checked = isLegacyCrossCopyHidden();
+  }
+  applyLegacyCrossCopyVisibility();
+  window.PhotoDriveHooks?.onReloadSettingsModal?.(currentSettings);
+  setSettingsError("");
+}
+
+const openModal = () => {
+  loadSettingsIntoModal();
+  $("settingsModal").classList.remove("hidden");
+};
+const closeModal = () => {
+  $("settingsModal").classList.add("hidden");
+  loadSettingsIntoModal();
+};
 
 $("settingsBtn").addEventListener("click", openModal);
 $("authStatusBtn").addEventListener("click", (e) => {
@@ -1552,27 +1665,44 @@ $("closeGuideBtn").addEventListener("click", () => {
 });
 
 $("saveSettingsBtn").addEventListener("click", async () => {
-  currentSettings.speed_mode = $("speedModeSelect").value;
-  currentSettings.api_key = $("apiKeyInput").value.trim();
-  currentSettings.duplicate_mode = $("duplicateModeSelect").value;
-  currentSettings.custom_workers = Number($("customWorkersInput").value || 6);
-  currentSettings.upload_workers = Number($("uploadWorkersInput").value || 4);
-  currentSettings.upload_conflict_mode = $("uploadConflictSelect").value;
-  currentSettings.max_speed_mbps = Number($("maxSpeedInput").value || 0);
-  currentSettings.reserve_bandwidth_pct = Number($("reservePctInput").value || 20);
-  currentSettings.auto_start_minimized = $("autostartCheck").checked;
-  currentSettings.auto_resume_on_startup = $("autoResumeCheck").checked;
-  currentSettings.minimize_to_tray = $("minimizeTrayCheck").checked;
-  currentSettings.export_google_docs = $("exportDocsCheck").checked;
-  currentSettings.verify_md5 = $("verifyMd5Check").checked;
-  currentSettings.notify_on_done = $("notifyDoneCheck").checked;
+  const btn = $("saveSettingsBtn");
+  setSettingsError("");
+  const prevSettings = { ...currentSettings };
+  const draft = { ...currentSettings };
+  draft.speed_mode = $("speedModeSelect").value;
+  draft.api_key = $("apiKeyInput").value.trim();
+  draft.duplicate_mode = $("duplicateModeSelect").value;
+  draft.custom_workers = Number($("customWorkersInput").value || 6);
+  draft.upload_workers = Number($("uploadWorkersInput").value || 4);
+  draft.upload_conflict_mode = $("uploadConflictSelect").value;
+  draft.max_speed_mbps = Number($("maxSpeedInput").value || 0);
+  draft.reserve_bandwidth_pct = Number($("reservePctInput").value || 20);
+  draft.auto_start_minimized = $("autostartCheck").checked;
+  draft.auto_resume_on_startup = $("autoResumeCheck").checked;
+  draft.minimize_to_tray = $("minimizeTrayCheck").checked;
+  draft.export_google_docs = $("exportDocsCheck").checked;
+  draft.verify_md5 = $("verifyMd5Check").checked;
+  draft.notify_on_done = $("notifyDoneCheck").checked;
   if ($("hideLegacyCrossCopyCheck")) {
-    currentSettings.hide_legacy_cross_copy_controls = $("hideLegacyCrossCopyCheck").checked;
+    draft.hide_legacy_cross_copy_controls = $("hideLegacyCrossCopyCheck").checked;
   }
-  applyLegacyCrossCopyVisibility();
-  window.PhotoDriveHooks?.onSaveSettings?.(currentSettings);
-  await window.pywebview.api.save_user_settings(currentSettings);
-  closeModal();
+  window.PhotoDriveHooks?.onSaveSettings?.(draft);
+  btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.save_user_settings(draft);
+    if (!res || res.ok === false) {
+      setSettingsError(res?.error || "Không thể lưu cài đặt.");
+      return;
+    }
+    currentSettings = draft;
+    applyLegacyCrossCopyVisibility();
+    window.PhotoDriveHooks?.onSettingsSaved?.(currentSettings, prevSettings);
+    closeModal();
+  } catch (err) {
+    setSettingsError(err?.message || "Không thể lưu cài đặt.");
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 $("hideLegacyCrossCopyCheck")?.addEventListener("change", (e) => {
@@ -1592,8 +1722,12 @@ const MINI_SHARED_FOLDER_SVG = `<svg viewBox="0 0 24 20" width="18" height="15" 
 const FILE_SVG = `<svg viewBox="0 0 48 56" width="42" height="48"><path d="M8 4H30L42 16V50C42 52.2 40.2 54 38 54H8C5.8 54 4 52.2 4 50V8C4 5.8 5.8 4 8 4Z" fill="#334155"/><path d="M30 4V16H42L30 4Z" fill="#64748b"/><path d="M12 28H34M12 36H34M12 44H24" stroke="#94a3b8" stroke-width="2.5" stroke-linecap="round"/></svg>`;
 
 async function initExplorerTreeAndQuota() {
+  const mySeq = ++expTreeQuotaSeq;
+  const reqEmail = lastAuthEmail;
+  const reqEpoch = authEpoch;
   expTreeLoaded = true;
-  const qRes = await window.pywebview.api.explorer_quota();
+  const qRes = await window.pywebview.api.explorer_quota(reqEmail);
+  if (mySeq !== expTreeQuotaSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   if (qRes && qRes.ok && qRes.info) {
     const info = qRes.info;
     treeRootName = info.user_name ? `Drive của tôi [${info.user_name}]` : "Drive của tôi";
@@ -1612,7 +1746,8 @@ async function initExplorerTreeAndQuota() {
     $("explorerTree").innerHTML = `<div class="tree-loading">Kết nối Google Drive để xem cây thư mục.</div>`;
     return;
   }
-  const tRes = await window.pywebview.api.explorer_tree_children("root");
+  const tRes = await window.pywebview.api.explorer_tree_children("root", reqEmail);
+  if (mySeq !== expTreeQuotaSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   if (tRes && tRes.ok) {
     treeChildrenMap["root"] = mergePinnedTreeChildren("root", tRes.folders || []);
   }
@@ -1621,7 +1756,8 @@ async function initExplorerTreeAndQuota() {
     if (!crumb.id || crumb.id === "root" || crumb.id === "__trash__") continue;
     treeExpanded.add(crumb.id);
     if (!treeChildrenMap[crumb.id]) {
-      const subRes = await window.pywebview.api.explorer_tree_children(crumb.id);
+      const subRes = await window.pywebview.api.explorer_tree_children(crumb.id, reqEmail);
+      if (mySeq !== expTreeQuotaSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
       if (subRes && subRes.ok) {
         treeChildrenMap[crumb.id] = subRes.folders;
       }
@@ -1684,7 +1820,10 @@ window.toggleTreeFolder = async (id) => {
   } else {
     treeExpanded.add(id);
     if (!treeChildrenMap[id]) {
-      const res = await window.pywebview.api.explorer_tree_children(id);
+      const reqEmail = lastAuthEmail;
+      const reqEpoch = authEpoch;
+      const res = await window.pywebview.api.explorer_tree_children(id, reqEmail);
+      if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
       treeChildrenMap[id] = res && res.ok ? res.folders : [];
     }
   }
@@ -1777,6 +1916,13 @@ function renderThumbHtml(it, isSmall = false, accountEmail = "") {
 
 function markItemSharedInUi(id, accountEmail = "") {
   if (!id) return;
+  const targetAcct = normalizeAcctEmail(accountEmail);
+  const lbAcct = normalizeAcctEmail(lbAccountEmail);
+  if (Array.isArray(lbItems) && lbItems.length && (!targetAcct || !lbAcct || targetAcct === lbAcct)) {
+    lbItems = lbItems.map((it) => (it.id === id ? { ...it, shared: true } : it));
+  }
+  const activeAcct = normalizeAcctEmail(lastAuthEmail);
+  if (targetAcct && activeAcct && targetAcct !== activeAcct) return;
   let singleChanged = false;
   expItemsCache = expItemsCache.map((it) => {
     if (it.id === id && !it.shared) {
@@ -1791,9 +1937,6 @@ function markItemSharedInUi(id, accountEmail = "") {
     expFolderItemsBackup = expFolderItemsBackup.map((it) => (it.id === id ? { ...it, shared: true } : it));
   }
   expSortedCache = expSortedCache.map((it) => (it.id === id ? { ...it, shared: true } : it));
-  if (Array.isArray(lbItems) && lbItems.length) {
-    lbItems = lbItems.map((it) => (it.id === id ? { ...it, shared: true } : it));
-  }
   let treeChanged = false;
   for (const pid of Object.keys(treeChildrenMap)) {
     const list = treeChildrenMap[pid];
@@ -2016,7 +2159,10 @@ function scheduleExplorerThumbnailSync(folderId) {
     }
     const fetcher = window.pywebview?.api?.explorer_fetch_thumbnails;
     if (!fetcher) return;
-    const res = await fetcher(missingIds, lastAuthEmail || "");
+    const reqEmail = lastAuthEmail;
+    const reqEpoch = authEpoch;
+    const res = await fetcher(missingIds, reqEmail || "");
+    if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
     if (!res || !res.ok || cur.id !== (expStack[expStack.length - 1]?.id)) return;
     const fresh = res.items || [];
     patchExplorerThumbnailsFromServer(fresh);
@@ -2615,16 +2761,20 @@ function sortTreeChildren(list) {
 }
 
 async function refreshExplorerTreeInBackground() {
+  const reqEmail = lastAuthEmail;
+  const reqEpoch = authEpoch;
   const expandedIds = Array.from(treeExpanded).filter((id) => id && id !== "root");
   await Promise.all([
     initExplorerTreeAndQuota(),
     ...expandedIds.map(async (expId) => {
-      const tRes = await window.pywebview.api.explorer_tree_children(expId);
+      const tRes = await window.pywebview.api.explorer_tree_children(expId, reqEmail);
+      if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
       if (tRes && tRes.ok) {
         treeChildrenMap[expId] = mergePinnedTreeChildren(expId, tRes.folders || []);
       }
     }),
   ]);
+  if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   renderTree();
 }
 
@@ -3557,8 +3707,10 @@ async function runExplorerSearch(rawQuery, opts = {}) {
     return;
   }
 
-  const res = await window.pywebview.api.explorer_search_cached(q);
-  if (mySeq !== expSearchSeq) return;
+  const reqEmail = lastAuthEmail;
+  const reqEpoch = authEpoch;
+  const res = await window.pywebview.api.explorer_search_cached(q, reqEmail);
+  if (mySeq !== expSearchSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
 
   if (res && res.ok && res.data && res.data.has_cache) {
     expLoadSeq++;
@@ -3718,6 +3870,8 @@ function handleExplorerListPage(payload) {
 
 async function loadExplorer(folderId, search, opts = {}) {
   const mySeq = ++expLoadSeq;
+  const reqEmail = lastAuthEmail;
+  const reqEpoch = authEpoch;
   expStreamActiveSeq = 0;
   expStreamFolderId = "";
   if (!opts.silent) {
@@ -3730,8 +3884,8 @@ async function loadExplorer(folderId, search, opts = {}) {
     listEl.classList.remove("pd-virtualized");
     listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
   }
-  const res = await window.pywebview.api.explorer_list(folderId, search || "", "", mySeq, true);
-  if (mySeq !== expLoadSeq) return;
+  const res = await window.pywebview.api.explorer_list(folderId, search || "", reqEmail, mySeq, true);
+  if (mySeq !== expLoadSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   if (res && res.cancelled) return;
   if (!res || !res.ok) {
     if (opts.silent) return;
@@ -4173,11 +4327,60 @@ window.openUploadSource = async (jobId) => {
   }
 };
 
+function openDriveFolderInExplorer(targetId, targetName, accountEmail = "") {
+  const fid = targetId || "root";
+  const fname = targetName || (fid === "root" ? treeRootName || "My Drive" : fid);
+  const reqAcct = normalizeAcctEmail(accountEmail);
+  const activeAcct = normalizeAcctEmail(lastAuthEmail);
+  const shouldUseDual = expLayoutMode === "dual" || Boolean(reqAcct && activeAcct && reqAcct !== activeAcct);
+  const stack =
+    fid === "root"
+      ? [{ id: "root", name: "My Drive" }]
+      : [{ id: "root", name: "My Drive" }, { id: fid, name: fname }];
+
+  if (shouldUseDual) {
+    const destEmail = accountEmail || lastAuthEmail || "";
+    const normDest = normalizeAcctEmail(destEmail);
+    const pane =
+      normalizeAcctEmail(dualState.left.email) === normDest
+        ? "left"
+        : normalizeAcctEmail(dualState.right.email) === normDest
+          ? "right"
+          : activeDualPane || "left";
+    dualLoadSeq[pane] = (dualLoadSeq[pane] || 0) + 1;
+    dualState[pane].email = destEmail;
+    dualState[pane].stack = stack;
+    dualState[pane].items = [];
+    dualState[pane].selectedIds.clear();
+    dualState[pane].anchorId = null;
+    dualState[pane].query = "";
+    dualState[pane].loaded = false;
+    if ($(DUAL_DOM[pane].search)) $(DUAL_DOM[pane].search).value = "";
+    lastOsDropTargetKey = "";
+    if (expLayoutMode !== "dual") applyExplorerLayout("dual", true);
+    syncDualAccountSelects();
+    setActiveDualPane(pane);
+    switchTab("explorer", true);
+    return;
+  }
+
+  resetExplorerSearchState();
+  expStack =
+    fid === "root"
+      ? [{ id: "root", name: treeRootName || "My Drive" }]
+      : [{ id: "root", name: treeRootName || "My Drive" }, { id: fid, name: fname }];
+  if (fid !== "root") treeExpanded.add(fid);
+  persistExplorerLocation();
+  const wasTreeLoaded = expTreeLoaded;
+  switchTab("explorer", true);
+  if (wasTreeLoaded) {
+    loadExplorer(fid, "");
+  }
+}
+
 window.openUploadDriveFolder = (jobId) => {
   const job = latestUploadJobsMap[jobId];
   if (!job) return;
-  const targetId = job.target_folder_id || "root";
-  const targetName = job.target_folder_name || "My Drive";
   if (typeof isUploadExpanded !== "undefined" && isUploadExpanded) {
     isUploadExpanded = false;
     $("uploadQueueCard").classList.remove("expanded");
@@ -4185,14 +4388,7 @@ window.openUploadDriveFolder = (jobId) => {
     $("uploadPanelResizer").classList.remove("hidden");
     $("toggleExpandUploadBtn").textContent = "⤢ Mở rộng";
   }
-  resetExplorerSearchState();
-  expStack =
-    targetId === "root"
-      ? [{ id: "root", name: treeRootName || "My Drive" }]
-      : [{ id: "root", name: treeRootName || "My Drive" }, { id: targetId, name: targetName }];
-  if (targetId !== "root") treeExpanded.add(targetId);
-  persistExplorerLocation();
-  switchTab("explorer", true);
+  openDriveFolderInExplorer(job.target_folder_id || "root", job.target_folder_name || "My Drive", job.account_email || "");
 };
 
 function renderUploadJobs(jobs) {
@@ -4472,7 +4668,11 @@ const CLEANER_DUP_BATCH = 40;
 
 async function loadCleanerCachedIfAny() {
   if (cleanerResult) return;
+  const mySeq = ++cleanerLoadSeq;
+  const reqEmail = lastAuthEmail;
+  const reqEpoch = authEpoch;
   const res = await window.pywebview.api.cleaner_get_cached();
+  if (mySeq !== cleanerLoadSeq || reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
   if (res && res.ok && res.result) {
     cleanerResult = res.result;
     const s = cleanerResult.summary || {};
@@ -4664,6 +4864,9 @@ function renderCleanerResult() {
 
 function handleCleanerEvent(ev) {
   if (!ev) return;
+  if (ev.account_email && lastAuthEmail && normalizeAcctEmail(ev.account_email) !== normalizeAcctEmail(lastAuthEmail)) {
+    return;
+  }
   if (ev.stage === "scanning") {
     $("cleanerScanBtn").disabled = true;
     $("cleanerScanBtn").textContent = ev.mode === "delta" ? "Đang đồng bộ..." : "Đang quét...";
@@ -4727,9 +4930,8 @@ window.openCleanerLink = (url) => {
   if (isSafeExternalUrl(text)) window.pywebview.api.open_external_url(text);
 };
 
-window.openCleanerFolderInExplorer = (id, name) => {
-  expStack = [{ id: "root", name: treeRootName || "My Drive" }, { id, name }];
-  switchTab("explorer", true);
+window.openCleanerFolderInExplorer = (id, name, accountEmail = "") => {
+  openDriveFolderInExplorer(id, name, accountEmail || lastAuthEmail || "");
 };
 
 $("cleanerList").addEventListener("scroll", () => {
@@ -4872,8 +5074,29 @@ function syncDualViewModeBtn() {
   }
 }
 
+function resetDualPaneState(side) {
+  const st = dualState[side];
+  const dom = DUAL_DOM[side];
+  if (!st || !dom) return;
+  dualLoadSeq[side] = (dualLoadSeq[side] || 0) + 1;
+  st.email = "";
+  st.stack = [{ id: "root", name: "My Drive" }];
+  st.items = [];
+  st.selectedIds.clear();
+  st.anchorId = null;
+  st.query = "";
+  st.quotaInfo = null;
+  st.loaded = false;
+  if ($(dom.search)) $(dom.search).value = "";
+  if ($(dom.quota)) $(dom.quota).textContent = "";
+  if ($(dom.list)) $(dom.list).innerHTML = "";
+  lastOsDropTargetKey = "";
+}
+
 function setActiveDualPane(side) {
-  activeDualPane = side === "right" ? "right" : "left";
+  const next = side === "right" ? "right" : "left";
+  if (next !== activeDualPane) lastOsDropTargetKey = "";
+  activeDualPane = next;
   $("dualPaneLeft")?.classList.toggle("active-pane", activeDualPane === "left");
   $("dualPaneRight")?.classList.toggle("active-pane", activeDualPane === "right");
 }
@@ -5096,6 +5319,7 @@ async function loadDualPane(side) {
   const st = dualState[side];
   const dom = DUAL_DOM[side];
   const myDualSeq = (dualLoadSeq[side] = (dualLoadSeq[side] || 0) + 1);
+  lastOsDropTargetKey = "";
   if (!st.email) {
     st.items = [];
     st.quotaInfo = null;
@@ -5891,7 +6115,7 @@ let dualJustDragged = false;
     const types = Array.from(e.dataTransfer?.types || []);
     if (types.includes("Files")) {
       paneEl.classList.add("drag-over");
-      updateOsDropTarget(side);
+      updateOsDropTarget(side, true);
     }
   });
   paneEl?.addEventListener("dragover", (e) => {
@@ -5909,6 +6133,7 @@ let dualJustDragged = false;
   });
   paneEl?.addEventListener("drop", () => {
     paneEl.classList.remove("drag-over");
+    lastOsDropTargetKey = "";
   });
 });
 
@@ -5955,6 +6180,7 @@ $("dualSwapBtn")?.addEventListener("click", () => {
   };
   Object.assign(dualState.left, prevR);
   Object.assign(dualState.right, prevL);
+  lastOsDropTargetKey = "";
   if ($("dualLeftSearch")) $("dualLeftSearch").value = dualState.left.query || "";
   if ($("dualRightSearch")) $("dualRightSearch").value = dualState.right.query || "";
   persistUiState({
