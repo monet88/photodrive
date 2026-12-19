@@ -1077,12 +1077,24 @@ async function openPreview() {
   $("previewDownloadBtn").disabled = true;
   $("previewDownloadBtn").textContent = "Đang kiểm tra...";
 
-  const res = await window.pywebview.api.preview_link(text);
+  let res = null;
+  let scanErr = null;
+  try {
+    res = await window.pywebview.api.preview_link(text);
+  } catch (err) {
+    scanErr = err;
+  } finally {
+    if (mySeq === previewScanSeq) {
+      $("previewDownloadBtn").textContent = "⬇️ Bắt đầu tải";
+    }
+  }
   if (mySeq !== previewScanSeq || $("previewModal").classList.contains("hidden")) return;
 
-  if (!res || !res.ok) {
-    $("previewSummary").textContent = `⚠️ ${res?.error || "Không thể quét link."}`;
-    $("previewDownloadBtn").textContent = "⬇️ Bắt đầu tải";
+  if (scanErr || !res || !res.ok) {
+    const errMsg = scanErr ? (scanErr?.message || String(scanErr)) : (res?.error || "Không thể quét link.");
+    $("previewSummary").textContent = `⚠️ ${errMsg}`;
+    $("previewSelectAllBtn").disabled = true;
+    $("previewDownloadBtn").disabled = true;
     return;
   }
 
@@ -1517,19 +1529,27 @@ $("previewSelectAllBtn").addEventListener("click", () => {
   renderPreviewModal();
 });
 $("previewDownloadBtn").addEventListener("click", async () => {
-  if (!previewData || !previewSelectedIds.size) return;
+  const btn = $("previewDownloadBtn");
+  if (!previewData || !previewSelectedIds.size || btn.disabled) return;
+  btn.disabled = true;
   const allSelected = previewSelectedIds.size === previewData.files.length;
   const idsPayload = allSelected ? null : Array.from(previewSelectedIds);
-  const res = await window.pywebview.api.enqueue_filtered(
-    previewData.raw_text || previewData.url,
-    idsPayload
-  );
-  if (res && !res.ok && res.error) {
-    alert(res.error);
-    return;
+  try {
+    const res = await window.pywebview.api.enqueue_filtered(
+      previewData.raw_text || previewData.url,
+      idsPayload
+    );
+    if (res && !res.ok && res.error) {
+      alert(res.error);
+      return;
+    }
+    $("previewModal").classList.add("hidden");
+    $("linkInput").value = "";
+  } catch (err) {
+    alert(err?.message || String(err));
+  } finally {
+    btn.disabled = !previewData || previewSelectedIds.size === 0;
   }
-  $("previewModal").classList.add("hidden");
-  $("linkInput").value = "";
 });
 
 // Settings Modal
@@ -1949,7 +1969,7 @@ function markItemSharedInUi(id, accountEmail = "") {
   if (singleChanged) {
     const listEl = $("explorerList");
     const prevTop = listEl ? listEl.scrollTop : 0;
-    if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    if (listEl.classList.contains("pd-virtualized") && window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
       window.PhotoDriveHooks.refreshVirtualGalleryInPlace?.();
       if (listEl) listEl.scrollTop = prevTop;
     } else if (listEl) {
@@ -2027,7 +2047,7 @@ function renderExplorerItemHtml(it) {
         <div class="details-name-cell">
           ${renderThumbHtml(it, true)}
           <div style="min-width:0;overflow:hidden;">
-            <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.name)}</div>
+            <div class="exp-item-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.name)}</div>
             ${it.folder_path ? `<div class="exp-item-path">📁 ${escapeHtml(it.folder_path)}</div>` : ""}
           </div>
         </div>
@@ -2354,6 +2374,7 @@ function renderExplorerItems(opts = {}) {
 
   if (!expSortedCache.length) {
     window.PhotoDriveHooks?.clearDetachedTileImages?.(listEl);
+    window.PhotoDriveHooks?.resetVirtualState?.();
     listEl.classList.remove("pd-virtualized");
     const emptyMsg = expSearchMode
       ? "Không tìm thấy file hoặc thư mục nào phù hợp."
@@ -2368,6 +2389,7 @@ function renderExplorerItems(opts = {}) {
   }
 
   window.PhotoDriveHooks?.clearDetachedTileImages?.(listEl);
+  window.PhotoDriveHooks?.resetVirtualState?.();
   listEl.classList.remove("pd-virtualized");
   listEl.innerHTML =
     expViewMode === "details"
@@ -2878,7 +2900,7 @@ $("explorerList").addEventListener("mousedown", (e) => {
     const nextSel = new Set(initialSelected);
     let firstHit = null;
     let lastHit = null;
-    if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    if (listEl.classList.contains("pd-virtualized") && window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
       const hitIds = window.PhotoDriveHooks.getVirtualItemsInViewportRect(left, top, right, bottom);
       for (let i = 0; i < hitIds.length; i++) {
         const itemId = hitIds[i];
@@ -2922,25 +2944,30 @@ $("explorerList").addEventListener("mousedown", (e) => {
     }
   };
 
-  const onUp = () => {
+  const cleanupMarquee = (finalize) => {
     document.removeEventListener("mousemove", onMove);
     document.removeEventListener("mouseup", onUp);
+    window.removeEventListener("blur", onBlur);
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
-    if (moved) {
+    if (finalize && moved) {
       updateMarquee(lastClientX, lastClientY);
     }
     if (boxEl) boxEl.remove();
-    if (moved) {
+    if (finalize && moved) {
       expJustFinishedMarquee = true;
       setTimeout(() => { expJustFinishedMarquee = false; }, 0);
     }
   };
 
+  const onUp = () => cleanupMarquee(true);
+  const onBlur = () => cleanupMarquee(false);
+
   document.addEventListener("mousemove", onMove);
   document.addEventListener("mouseup", onUp);
+  window.addEventListener("blur", onBlur);
 });
 
 $("expMainPane").addEventListener("click", (e) => {
@@ -2994,15 +3021,21 @@ window.addEventListener(
       if (!$("tabExplorer").classList.contains("hidden")) {
         if (expLayoutMode === "dual") refreshDualExplorerAll();
         else refreshExplorerAll();
-      } else if (!$("tabCleaner").classList.contains("hidden") && window.pywebview?.api?.cleaner_get_state) {
-        window.pywebview.api.cleaner_get_state().then((res) => {
-          if (res && res.ok && res.data) renderCleanerResult(res.data);
-        });
+      } else if (!$("tabCleaner").classList.contains("hidden") && window.pywebview?.api?.cleaner_get_cached) {
+        const reqEmail = lastAuthEmail;
+        const reqEpoch = authEpoch;
+        window.pywebview.api.cleaner_get_cached().then((res) => {
+          if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
+          if (res && res.ok && res.result) {
+            cleanerResult = res.result;
+            renderCleanerResult();
+          }
+        }).catch(() => {});
       } else {
         window.pywebview?.api?.get_initial_state?.().then((st) => {
-          if (st?.jobs) { jobs = st.jobs; renderJobs(); }
-          if (st?.upload_jobs) { uploadJobs = st.upload_jobs; renderUploadJobs(); }
-        });
+          if (Array.isArray(st?.jobs)) renderJobs(st.jobs);
+          if (Array.isArray(st?.upload_jobs)) renderUploadJobs(st.upload_jobs);
+        }).catch(() => {});
       }
       return;
     }
@@ -3010,7 +3043,19 @@ window.addEventListener(
     // Handle Studio Lightbox shortcuts when open
     if ($("lightboxModal") && !$("lightboxModal").classList.contains("hidden")) {
       if (hasNonLightboxModal()) return;
+      if (key === "Tab") {
+        window.PhotoDriveHooks?.trapFocusInModal?.($("lightboxModal"), e);
+        return;
+      }
       const targetEl = e.target && e.target.nodeType === 1 ? e.target : document.activeElement;
+      if (targetEl?.id === "lbSlideshowSec" && (key === "Escape" || key === "ArrowLeft" || key === "ArrowRight")) {
+        e.preventDefault();
+        e.stopPropagation();
+        targetEl.blur();
+        if (key === "ArrowLeft") stepLightbox(-1);
+        else if (key === "ArrowRight") stepLightbox(1);
+        return;
+      }
       const isTyping = Boolean(
         targetEl && (["INPUT", "SELECT", "TEXTAREA"].includes(targetEl.tagName) || targetEl.isContentEditable)
       );
@@ -3221,6 +3266,7 @@ let lbZoom = 1;
 let lbPanX = 0;
 let lbPanY = 0;
 let lbAccountEmail = "";
+let lbPrevFocusEl = null;
 let lbRenderSeq = 0;
 let lbImageLoaded = false;
 let lbDragActive = false;
@@ -3367,7 +3413,11 @@ function openStudioLightbox(item, customList = null, accountEmail = "") {
     lbItems = [item];
     lbIndex = 0;
   }
-  $("lightboxModal").classList.remove("hidden");
+  const lbEl = $("lightboxModal");
+  if (!lbPrevFocusEl) lbPrevFocusEl = document.activeElement;
+  lbEl.classList.remove("hidden");
+  lbEl.tabIndex = -1;
+  lbEl.focus({ preventScroll: true });
   renderStudioLightboxCurrent();
 }
 
@@ -3392,6 +3442,11 @@ function closeStudioLightbox() {
   $("lightboxViewport")?.classList.remove("panning");
   lbAccountEmail = "";
   lbImageLoaded = false;
+  const prevFocus = lbPrevFocusEl;
+  lbPrevFocusEl = null;
+  if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function") {
+    prevFocus.focus({ preventScroll: true });
+  }
 }
 
 function stepLightbox(delta) {
@@ -3928,7 +3983,7 @@ async function loadExplorer(folderId, search, opts = {}) {
     renderExplorerItems();
   }
   if (opts.selectId) {
-    if (window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
+    if (listEl.classList.contains("pd-virtualized") && window.PhotoDriveHooks?.isGalleryVirtualized?.()) {
       const idx = expSortedCache.findIndex((x) => x.id === opts.selectId);
       if (idx >= 0) window.PhotoDriveHooks.scrollVirtualGalleryToIndex?.(idx);
       syncExplorerSelectionClasses();
@@ -5006,13 +5061,21 @@ $("cleanerClearSelBtn").addEventListener("click", () => {
 });
 
 $("cleanerTrashSelBtn").addEventListener("click", async () => {
+  const btn = $("cleanerTrashSelBtn");
   const ids = Array.from(cleanerSelectedIds);
-  if (!ids.length) return;
+  if (!ids.length || btn.disabled) return;
   if (!confirm(`Chuyển ${ids.length} file đã chọn vào Thùng rác Google Drive?\n(Bạn vẫn có thể khôi phục lại trong Thùng rác nếu cần.)`)) {
     return;
   }
-  const res = await window.pywebview.api.cleaner_trash_files(ids);
-  if (res && !res.ok && res.error) alert(res.error);
+  btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.cleaner_trash_files(ids);
+    if (res && !res.ok && res.error) alert(res.error);
+  } catch (err) {
+    alert(err?.message || String(err));
+  } finally {
+    updateCleanerSelectionButton();
+  }
 });
 
 $("cleanerEmptyTrashBtn").addEventListener("click", async () => {
