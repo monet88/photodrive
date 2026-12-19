@@ -47,6 +47,72 @@ def test_sanitize_filename_cross_platform():
     assert sanitize_filename('photo: "test"/1?.jpg') == "photo_ _test__1_.jpg"
     assert sanitize_filename("CON.txt") == "_CON.txt"
     assert sanitize_filename("   ...") == "untitled"
+    assert sanitize_filename("clip\x7fname.jpg") == "clip_name.jpg"
+    assert "\x7f" not in sanitize_filename("a\x7f\x01b.png")
+    # Long extension (>200 chars) must not trigger a negative slice or exceed 200 chars
+    long_ext = sanitize_filename("a." + "x" * 250)
+    assert len(long_ext) <= 200
+    assert long_ext.startswith("a.")
+    # Truncation exposing trailing spaces/dots or Windows reserved stem must be re-sanitized
+    trailing_space = sanitize_filename("a" * 199 + "   " + "b" * 20)
+    assert len(trailing_space) <= 200
+    assert not trailing_space.endswith((" ", "."))
+    reserved_spaced = sanitize_filename("CON" + " " * 196 + "." + "x" * 200)
+    assert len(reserved_spaced) <= 200
+    assert reserved_spaced.upper() != "CON"
+    assert reserved_spaced == "_CON"
+    assert sanitize_filename("CON .txt") == "_CON .txt"
+
+
+def test_drive_id_and_resource_key_validators():
+    from core.drive_parser import is_valid_drive_id, is_valid_resource_key
+
+    assert is_valid_drive_id("1AbCdEfGhIjKlMnOpQrStUvWxYz") is True
+    assert is_valid_drive_id("a" * 10) is True
+    assert is_valid_drive_id("a" * 80) is True
+    assert is_valid_drive_id("a" * 9) is False
+    assert is_valid_drive_id("a" * 81) is False
+    assert is_valid_drive_id("root") is False
+    assert is_valid_drive_id("root", allow_root=True) is True
+    assert is_valid_drive_id("root\n", allow_root=True) is False
+    assert is_valid_drive_id("1AbCdEfGhIj\n") is False
+    assert is_valid_drive_id("../etc/passwd") is False
+    assert is_valid_drive_id("") is False
+
+    assert is_valid_resource_key("0-aBcDeFgHiJkLmNoPqRsTuVwXyZ") is True
+    assert is_valid_resource_key("rk-abc_123") is True
+    assert is_valid_resource_key("") is False
+    for bad in ("rk/evil", "rk,evil", "rk;evil", "rk:evil", "rk\r\nX-Injected: 1", "rk evil", "rk\x7f"):
+        assert is_valid_resource_key(bad) is False, bad
+
+
+def test_parse_single_link_rejects_non_google_hosts_and_bounds_id():
+    # Non-Google hosts and subdomain/userinfo/scheme spoofing
+    for bad_url in (
+        "https://evil.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz",
+        "http://evil.com/file/d/1XyZ9876543210AbCdEf/view",
+        "https://drive.google.com.evil.com/file/d/1XyZ9876543210AbCdEf/view",
+        "evil.com/drive.google.com/file/d/1XyZ9876543210AbCdEf/view",
+        "https://drive.google.com@evil.com/file/d/1XyZ9876543210AbCdEf/view",
+        "https://evil.com/?id=1XyZ9876543210AbCdEf",
+        "ftp://drive.google.com/file/d/1XyZ9876543210AbCdEf/view",
+        "javascript://drive.google.com/file/d/1XyZ9876543210AbCdEf/view",
+        # ID too short (<10) or too long (>80)
+        "https://drive.google.com/file/d/shortid/view",
+        f"https://drive.google.com/file/d/{'a' * 81}/view",
+        f"https://drive.google.com/drive/folders/{'b' * 81}",
+        # Embedded newline in raw ID
+        "1AbCdEfGhIj\nKlMnOpQrStUvWxYz",
+    ):
+        assert parse_single_link(bad_url) is None, bad_url
+
+    # Scheme-less valid Google host and bounded 10/80-char IDs
+    schemeless = parse_single_link("drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz")
+    assert schemeless is not None and schemeless.item_id == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    id80 = parse_single_link(f"https://drive.google.com/file/d/{'a' * 80}/view")
+    assert id80 is not None and id80.item_id == "a" * 80
+    id10 = parse_single_link(f"https://docs.google.com/document/d/{'c' * 10}/edit")
+    assert id10 is not None and id10.item_id == "c" * 10
 
 
 def test_resolve_unique_path_handles_duplicates(tmp_path: Path):
@@ -276,6 +342,7 @@ def test_streaming_upload_resumes_and_preserves_exact_bytes(tmp_path: Path, monk
             job.uploaded_bytes = max(0, job.uploaded_bytes + nbytes)
             progress_calls.append((nbytes, counted_for_speed))
 
+        monkeypatch.setattr("core.uploader._is_valid_session_uri", lambda uri: True)
         status, err = mgr._upload_one(job, task, {}, on_chunk)
         assert status == "ok", f"Unexpected status={status}, err={err}"
         assert bytes(received) == payload
@@ -587,7 +654,7 @@ def test_upload_history_persistence_and_resume_across_restart(tmp_path: Path):
                 size=2048,
                 drive_parent_id="root",
                 relative_path="RAW_28_11.rar",
-                session_uri="https://upload.example.com/resumable/abc123",
+                session_uri="https://www.googleapis.com/upload/drive/v3/files?upload_id=abc123",
                 uploaded_offset=1024,
                 completed=False,
             ),
@@ -608,7 +675,7 @@ def test_upload_history_persistence_and_resume_across_restart(tmp_path: Path):
     assert restored.pause_event.is_set()
     assert len(restored.tasks) == 2
     assert restored.tasks[0].completed is True
-    assert restored.tasks[1].session_uri == "https://upload.example.com/resumable/abc123"
+    assert restored.tasks[1].session_uri == "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc123"
     assert restored.tasks[1].uploaded_offset == 1024
     assert restored.elapsed_sec == 120.5
 
@@ -745,6 +812,9 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
         def get_access_token(self):
             return "fake-token"
 
+        def get_access_token_for_account(self, email: str = ""):
+            return "fake-token"
+
     cache_file = tmp_path / "cleaner_cache.json.gz"
     done_ev = threading.Event()
     trash_done_ev = threading.Event()
@@ -760,8 +830,8 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
     c1 = DriveCleaner(auth=FakeAuth(), on_event=on_ev, cache_path=cache_file)
 
     raw_items = [
-        {"id": "dup1", "name": "IMG_01.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-28T10:00:00Z"},
-        {"id": "dup2", "name": "IMG_01_copy.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-29T10:00:00Z"},
+        {"id": "dup_item_001", "name": "IMG_01.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-28T10:00:00Z"},
+        {"id": "dup_item_002", "name": "IMG_01_copy.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-29T10:00:00Z"},
     ]
 
     def fake_api_1(method, path, params=None, json_body=None):
@@ -788,11 +858,11 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
 
     # Trashing from restored cache updates disk cache too
     def fake_trash_api(method, path, params=None, json_body=None):
-        assert method == "PATCH" and path == "files/dup2"
+        assert method == "PATCH" and path == "files/dup_item_002"
         return {}
 
     c2._api_request = fake_trash_api  # type: ignore[method-assign]
-    assert c2.trash_files(["dup2"])["ok"] is True
+    assert c2.trash_files(["dup_item_002"])["ok"] is True
     assert trash_done_ev.wait(timeout=3.0)
 
     c3 = DriveCleaner(auth=FakeAuth(), on_event=on_ev, cache_path=cache_file)
@@ -913,6 +983,9 @@ def test_cleaner_cached_search_and_sync(tmp_path: Path):
         def get_access_token(self):
             return "fake-token"
 
+        def get_access_token_for_account(self, email: str = ""):
+            return "fake-token"
+
     cache_file = tmp_path / "cleaner_cache.json.gz"
     done_ev = threading.Event()
 
@@ -987,6 +1060,9 @@ def test_cleaner_parallel_sharded_scan_and_delta_sync(tmp_path: Path):
 
     class FakeAuth(DriveAuthManager):
         def get_access_token(self):
+            return "fake-token"
+
+        def get_access_token_for_account(self, email: str = ""):
             return "fake-token"
 
     cache_file = tmp_path / "cleaner_delta_cache.json.gz"
@@ -1092,6 +1168,7 @@ def test_cleaner_parallel_sharded_scan_and_delta_sync(tmp_path: Path):
 
 def test_download_history_persistence_and_crash_resume_without_duplicates(tmp_path: Path, monkeypatch):
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
     import re as _re
     import threading
     from core.downloader import DownloadJob, DownloadManager, FileTask
@@ -1110,6 +1187,14 @@ def test_download_history_persistence_and_crash_resume_without_duplicates(tmp_pa
     (out_dir / "done.bin").write_bytes(payload_done)
     (out_dir / "almost.bin").write_bytes(payload_almost)
     (out_dir / "partial.bin.part").write_bytes(payload_part[:half])
+    (out_dir / "partial.bin.part.meta").write_text(
+        json.dumps({
+            "file_id": "f_part",
+            "size": len(payload_part),
+            "md5_checksum": hashlib.md5(payload_part).hexdigest(),
+        }),
+        encoding="utf-8",
+    )
 
     state = {"requested_ids": [], "resumed_start": None}
 
@@ -1470,7 +1555,7 @@ def test_upload_dynamic_worker_scaling_mid_job(tmp_path, monkeypatch):
 
     mgr = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None, history_path=tmp_path / "dyn_up.json")
     monkeypatch.setattr(mgr.auth, "get_service", lambda: object())
-    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid: {})
+    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid, stop_event=None: {})
 
     tasks = []
     for i in range(6):

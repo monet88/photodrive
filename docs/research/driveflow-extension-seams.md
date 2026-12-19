@@ -2,6 +2,17 @@
 
 Primary-source architecture research for Wayfinder ticket [#2](https://github.com/monet88/photodrive/issues/2), inspecting the exact source code of `hoangdiep99/DriveFlow`, `Tpdriver-app/TPDriver`, and `k4z3x0r/GDrive_Turbo_Copy`.
 
+## Current Live Seam Map (Symbol-Keyed)
+
+_Sections 1–6 below record the pre-v1.0.0 baseline audit; line numbers in `ui/app.js` and Python modules have shifted since v1.0.0. Use these symbol-keyed entrypoints for live navigation:_
+
+- **Script load order (`ui/index.html`)**: Classic `<script src="gallery.js">` loads **before** `<script src="app.js">` (no `type="module"` due to `file://` origin, per ADR-0003).
+- **Frontend hooks (`ui/gallery.js` ↔ `ui/app.js`)**:
+  - `window.PhotoDriveHooks`: `onInit`, `onSaveSettings`, `onBackendEvent`, `onAccountChanged`, `renderThumbHtml`, `filterGalleryItems`, `renderGalleryItemHtml`, `isGalleryVirtualized`, `renderVirtualizedGallery`, `refreshVirtualGalleryInPlace`, `onVirtualGalleryScroll`, `openInEditor`, `revealEditFile`, Lightbox & Slideshow hooks (`isLightboxInspectable`, `toggleLightboxSlideshow`, `scheduleLightboxPrefetch`, `abortLightboxPrefetch`).
+  - `window.PhotoDriveGallery`: `getContext`, `getState`, `getSettings`, `syncSettings`, `registerModal`, `getAutoCopyShareNext`.
+- **Python bridge (`core/gallery_bridge.py` → `main.py`)**: `GalleryBridgeMixin` (`gallery_*` bridge methods, `open_file_dialog`, `detect_drivelink_exe`, `launch_drivelink_exe`) is mixed into `AppBridge(GalleryBridgeMixin)` (`get_initial_state`, `save_ui_state` allowlist, `save_user_settings`, `_emit_to_ui`, `explorer_*`, `shutdown`).
+- **Frozen seam (`ADR-0002`)**: `core/transfer.py` remains untouched (`0` diff).
+
 ## Audited Primary Sources (Pinned Commits)
 
 | Repo | Commit SHA | Files Inspected |

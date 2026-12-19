@@ -21,3 +21,8 @@ assets/icon.iconset/
 Thumbs.db
 node_modules/
 .wrangler/
+
+# Local agent skills & indexes
+.agents/
+.codegraph/
+skills-lock.json

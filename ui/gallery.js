@@ -120,6 +120,9 @@
 
   function applyGalleryStateToDom() {
     const active = isGalleryActiveEffective();
+    if (!isGalleryVirtualized()) {
+      resetVirtualState();
+    }
     document.body.classList.toggle("pd-gallery-active", active);
     const expCard = document.getElementById("explorerCard");
     if (expCard) expCard.classList.toggle("pd-gallery-active", active);
@@ -179,6 +182,9 @@
       persistGalleryState({ gallery_mode: _galleryMode });
     }
     _ctx?.renderExplorerItems?.();
+    if (isGalleryActiveEffective()) {
+      _ctx?.pruneSelectionToVisible?.();
+    }
   }
 
   function mountGalleryControls(settings) {
@@ -266,7 +272,7 @@
     if (listEl && typeof ResizeObserver !== "undefined" && !listEl._pdResizeObserved) {
       listEl._pdResizeObserved = true;
       const ro = new ResizeObserver(() => {
-        if (isGalleryVirtualized() && _vState.items.length > 0) {
+        if (listEl.classList.contains("pd-virtualized") && isGalleryVirtualized() && _vState.items.length > 0) {
           const g = computeVirtualGridGeometry(listEl);
           const totalRows = Math.ceil(_vState.items.length / g.cols);
           const viewH = listEl.clientHeight || 400;
@@ -364,6 +370,12 @@
     return isGalleryActiveEffective() && _ctx?.getExpLayoutMode?.() !== "dual";
   }
 
+  function resetVirtualState() {
+    _vState.items = [];
+    _vState.startRow = -1;
+    _vState.endRow = -1;
+  }
+
   function clearDetachedTileImages(rootEl) {
     if (!rootEl) return;
     const imgs = rootEl.querySelectorAll("img");
@@ -450,9 +462,7 @@
   function renderVirtualizedGallery(listEl, items, opts = {}) {
     if (!listEl || !isGalleryVirtualized()) return false;
     if (!Array.isArray(items) || !items.length) {
-      _vState.items = [];
-      _vState.startRow = -1;
-      _vState.endRow = -1;
+      resetVirtualState();
       listEl.classList.remove("pd-virtualized");
       return false;
     }
@@ -479,7 +489,7 @@
       const aIdx = items.findIndex((x) => x && x.id === opts.anchorId);
       if (aIdx >= 0) {
         const aRow = Math.floor(aIdx / g.cols);
-        listEl.scrollTop = Math.max(0, aRow * g.rowStride + (Number(opts.anchorOffset) || 0));
+        listEl.scrollTop = Math.max(0, g.padTop + aRow * g.rowStride + (Number(opts.anchorOffset) || 0));
       }
     } else if (!opts.preserveScroll) {
       listEl.scrollTop = 0;
@@ -495,6 +505,7 @@
     const sorted = _ctx?.getExpSortedCache?.() || [];
     if (!sorted.length) {
       clearDetachedTileImages(listEl);
+      resetVirtualState();
       listEl.classList.remove("pd-virtualized");
       listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
       return true;
@@ -503,16 +514,19 @@
   }
 
   function onVirtualGalleryScroll() {
-    if (!isGalleryVirtualized() || !_vState.items.length) return false;
     const listEl = document.getElementById("explorerList");
-    if (!listEl) return false;
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !isGalleryVirtualized() || !_vState.items.length) {
+      return false;
+    }
     paintVirtualWindow(listEl, _vState.items, null, false);
     return true;
   }
 
   function scrollVirtualGalleryToIndex(idx) {
     const listEl = document.getElementById("explorerList");
-    if (!listEl || !isGalleryVirtualized() || !_vState.items.length) return false;
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !isGalleryVirtualized() || !_vState.items.length) {
+      return false;
+    }
     const g = computeVirtualGridGeometry(listEl);
     const row = Math.floor(Math.max(0, idx) / g.cols);
     const rowTop = g.padTop + row * g.rowStride;
@@ -531,7 +545,9 @@
   function getFirstVisibleVirtualAnchor() {
     const listEl = document.getElementById("explorerList");
     const items = _vState.items;
-    if (!listEl || !items.length || !isGalleryVirtualized()) return null;
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !items.length || !isGalleryVirtualized()) {
+      return null;
+    }
     const g = computeVirtualGridGeometry(listEl);
     const scrollTop = Math.max(0, listEl.scrollTop || 0);
     const relTop = Math.max(0, scrollTop - g.padTop);
@@ -548,7 +564,9 @@
   function getVirtualItemsInViewportRect(left, top, right, bottom) {
     const listEl = document.getElementById("explorerList");
     const items = _vState.items;
-    if (!listEl || !items.length || !isGalleryVirtualized()) return [];
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !items.length || !isGalleryVirtualized()) {
+      return [];
+    }
     const listRect = listEl.getBoundingClientRect();
     const g = computeVirtualGridGeometry(listEl);
     const scrollTop = listEl.scrollTop || 0;
@@ -689,7 +707,7 @@
   let _undoTimerId = null;
   let _infoTimerId = null;
   let _undoInFlight = false;
-  const _recentSnapshots = new Map(); // id -> item object
+  const _recentSnapshots = new Map(); // `${normalizedAccount}:${id}` -> item object
 
   function ensureUndoToastEl() {
     let el = document.getElementById("pdUndoToast");
@@ -783,29 +801,37 @@
     const out = new Map();
     if (!_ctx) return out;
     const idSet = new Set(ids);
-    const expItems = _ctx.getExpItemsCache?.() || [];
-    for (const it of expItems) {
-      if (it && idSet.has(it.id)) out.set(it.id, { ...it });
+    const targetAcct = normalizeRawEmail(accountEmail);
+    const activeAcct = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+    if (!targetAcct || !activeAcct || targetAcct === activeAcct) {
+      const expItems = _ctx.getExpItemsCache?.() || [];
+      for (const it of expItems) {
+        if (it && idSet.has(it.id)) out.set(it.id, { ...it });
+      }
     }
     const dual = _ctx.getDualState?.();
     if (dual) {
       ["left", "right"].forEach((s) => {
         const st = dual[s];
-        if (!st || (accountEmail && st.email && st.email !== accountEmail)) return;
+        const stAcct = normalizeRawEmail(st?.email);
+        if (!st || (targetAcct && stAcct && stAcct !== targetAcct)) return;
         for (const it of st.items || []) {
           if (it && idSet.has(it.id) && !out.has(it.id)) out.set(it.id, { ...it });
         }
       });
     }
     const lb = _ctx.getLightboxState?.();
-    if (lb && Array.isArray(lb.items)) {
+    const lbAcct = normalizeRawEmail(lb?.accountEmail);
+    const lbMatches = targetAcct ? Boolean(lbAcct && targetAcct === lbAcct) : !lbAcct;
+    if (lb?.open && Array.isArray(lb.items) && lbMatches) {
       for (const it of lb.items) {
         if (it && idSet.has(it.id) && !out.has(it.id)) out.set(it.id, { ...it });
       }
     }
     for (const id of ids) {
-      if (!out.has(id) && _recentSnapshots.has(id)) {
-        out.set(id, { ..._recentSnapshots.get(id) });
+      const sKey = snapshotKey(accountEmail, id);
+      if (!out.has(id) && _recentSnapshots.has(sKey)) {
+        out.set(id, { ..._recentSnapshots.get(sKey) });
       }
     }
     return out;
@@ -813,12 +839,14 @@
 
   function renameExplorerItemInPlace(id, newName, accountEmail = "") {
     if (!_ctx || !id || !newName) return false;
+    const targetAcct = normalizeRawEmail(accountEmail);
     const dual = _ctx.getDualState?.();
     if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
       let changed = false;
       ["left", "right"].forEach((side) => {
         const st = dual[side];
-        if (!st || (accountEmail && st.email && st.email !== accountEmail)) return;
+        const stAcct = normalizeRawEmail(st?.email);
+        if (!st || (targetAcct && stAcct && stAcct !== targetAcct)) return;
         if (st.items.some((x) => x.id === id)) {
           st.items = st.items.map((x) => (x.id === id ? { ...x, name: newName } : x));
           _ctx.renderDualPaneInPlace?.(side);
@@ -828,8 +856,8 @@
       return changed;
     }
 
-    const activeEmail = _ctx.getLastAuthEmail?.() || "";
-    if (accountEmail && activeEmail && accountEmail !== activeEmail) return false;
+    const activeEmail = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+    if (targetAcct && activeEmail && targetAcct !== activeEmail) return false;
     const curItems = _ctx.getExpItemsCache?.() || [];
     let updatedItem = null;
     const nextItems = curItems.map((it) => {
@@ -859,12 +887,18 @@
       } else {
         const card = listEl.querySelector(`.exp-item[data-id="${CSS.escape(id)}"]`);
         if (card) {
-          const nameEl = card.querySelector(".exp-item-name");
+          const nameEl = card.querySelector(".exp-item-name, .exp-name");
           if (nameEl) nameEl.textContent = newName;
-          card.title = newName;
+          const rawNameEl = card.querySelector(".pd-raw-meta-name");
+          if (rawNameEl) rawNameEl.textContent = newName;
+          const shareNote = updatedItem.shared ? "\n👥 Đang chia sẻ" : "";
+          card.title = (updatedItem.folder_path ? `${newName}\n📁 ${updatedItem.folder_path}` : newName) + shareNote;
         }
         listEl.scrollTop = prevTop;
       }
+    }
+    if (updatedItem.is_folder) {
+      _ctx.syncTreeAfterFolderChange?.();
     }
     return true;
   }
@@ -872,15 +906,17 @@
   function removeExplorerItemsInPlace(ids, accountEmail = "") {
     if (!_ctx || !Array.isArray(ids) || !ids.length) return;
     const idSet = new Set(ids);
+    const targetAcct = normalizeRawEmail(accountEmail);
     const snaps = snapshotItemsById(ids, accountEmail);
-    snaps.forEach((v, k) => _recentSnapshots.set(k, v));
+    snaps.forEach((v, k) => _recentSnapshots.set(snapshotKey(accountEmail, k), v));
 
     const dual = _ctx.getDualState?.();
     if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
       ["left", "right"].forEach((side) => {
         const st = dual[side];
         if (!st) return;
-        if (accountEmail && st.email && st.email !== accountEmail) return;
+        const stAcct = normalizeRawEmail(st.email);
+        if (targetAcct && stAcct && stAcct !== targetAcct) return;
         const before = st.items.length;
         st.items = st.items.filter((x) => !idSet.has(x.id));
         idSet.forEach((id) => st.selectedIds.delete(id));
@@ -897,8 +933,8 @@
       return;
     }
 
-    const activeEmail = _ctx.getLastAuthEmail?.() || "";
-    if (accountEmail && activeEmail && accountEmail !== activeEmail) return;
+    const activeEmail = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+    if (targetAcct && activeEmail && targetAcct !== activeEmail) return;
 
     const listEl = document.getElementById("explorerList");
     const prevTop = listEl ? listEl.scrollTop : 0;
@@ -919,7 +955,7 @@
         if (isGalleryVirtualized()) {
           if (!sorted.length) {
             clearDetachedTileImages(listEl);
-            _vState.items = [];
+            resetVirtualState();
             listEl.classList.remove("pd-virtualized");
             listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
           } else {
@@ -954,11 +990,12 @@
   function restoreExplorerItemsInPlace(restoredIds, undoEntry) {
     if (!_ctx || !Array.isArray(restoredIds) || !restoredIds.length || !undoEntry) return false;
     const targetEmail = undoEntry.accountEmail || "";
+    const targetAcct = normalizeRawEmail(targetEmail);
     const restoredIdSet = new Set(restoredIds);
     const itemsToRestore = [];
     for (const meta of undoEntry.items) {
       if (!restoredIdSet.has(meta.id)) continue;
-      const snap = undoEntry.snapshotById.get(meta.id) || _recentSnapshots.get(meta.id);
+      const snap = undoEntry.snapshotById.get(meta.id) || _recentSnapshots.get(snapshotKey(targetEmail, meta.id));
       itemsToRestore.push(
         snap
           ? { ...snap }
@@ -977,12 +1014,17 @@
     if (!itemsToRestore.length) return false;
 
     let handled = false;
+    const matchedForLightbox = [];
     const dual = _ctx.getDualState?.();
-    if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
+    const isDual = _ctx.getExpLayoutMode?.() === "dual" && Boolean(dual);
+    const lb = _ctx.getLightboxState?.();
+    const lbEmail = normalizeRawEmail(lb?.accountEmail || (isDual ? "" : _ctx.getLastAuthEmail?.()));
+    if (isDual) {
       let insertedAny = false;
       ["left", "right"].forEach((side) => {
         const st = dual[side];
-        if (!st || (targetEmail && st.email !== targetEmail)) return;
+        const stAcct = normalizeRawEmail(st?.email);
+        if (!st || !targetAcct || !stAcct || stAcct !== targetAcct) return;
         const cur = st.stack[st.stack.length - 1];
         const curId = cur?.id || "root";
         const matching = itemsToRestore.filter((it) => {
@@ -991,19 +1033,25 @@
         });
         if (!matching.length) return;
         const existing = new Set(st.items.map((x) => x.id));
+        let sideInserted = false;
         for (const it of matching) {
           if (!existing.has(it.id)) {
             st.items.push(it);
             existing.add(it.id);
+            sideInserted = true;
             insertedAny = true;
           }
         }
-        if (insertedAny) _ctx.renderDualPaneInPlace?.(side);
+        if (sideInserted) _ctx.renderDualPaneInPlace?.(side);
+        if (lbEmail && stAcct === lbEmail) {
+          matchedForLightbox.push(...matching);
+        }
       });
-      handled = insertedAny;
+      if (!insertedAny) return false;
+      handled = true;
     } else {
-      const activeEmail = _ctx.getLastAuthEmail?.() || "";
-      if (targetEmail && activeEmail && targetEmail !== activeEmail) return false;
+      const activeEmail = normalizeRawEmail(_ctx.getLastAuthEmail?.());
+      if (!targetAcct || !activeEmail || targetAcct !== activeEmail) return false;
       if (_ctx.getIsExpTrashView?.()) return false;
 
       const stack = _ctx.getExpStack?.() || [];
@@ -1013,6 +1061,7 @@
         return !meta?.parent_id || meta.parent_id === curFolderId;
       });
       if (!matching.length) return false;
+      matchedForLightbox.push(...matching);
 
       const listEl = document.getElementById("explorerList");
       const prevTop = listEl ? listEl.scrollTop : 0;
@@ -1071,17 +1120,21 @@
     }
 
     // Update open Lightbox if applicable (both single-pane and dual-pane)
-    const lb = _ctx.getLightboxState?.();
-    if (lb && lb.open && (!lb.accountEmail || !targetEmail || lb.accountEmail === targetEmail)) {
+    if (lb && lb.open && lbEmail && targetAcct && lbEmail === targetAcct && matchedForLightbox.length) {
       const lbExisting = new Set(lb.items.map((x) => x.id));
       const nextLb = [...lb.items];
-      for (const it of itemsToRestore) {
+      let lbAdded = false;
+      for (const it of matchedForLightbox) {
         if (!it.is_folder && isLightboxInspectable(it) && !lbExisting.has(it.id)) {
           nextLb.push(it);
+          lbExisting.add(it.id);
+          lbAdded = true;
         }
       }
-      _ctx.setLightboxItems?.(nextLb, lb.index);
-      _ctx.renderStudioLightboxCurrent?.();
+      if (lbAdded) {
+        _ctx.setLightboxItems?.(nextLb, lb.index);
+        _ctx.renderStudioLightboxCurrent?.();
+      }
     }
     return handled;
   }
@@ -1095,6 +1148,13 @@
     const entry = _undoState;
     _undoInFlight = true;
     dismissUndoToast();
+    const notifyRestore = (msg, kind = "info") => {
+      if (_undoState && _undoState !== entry) {
+        showToast(msg, kind);
+      } else {
+        showInfoToast(msg);
+      }
+    };
     try {
       const res = await window.pywebview?.api?.explorer_restore_many?.(entry.ids, entry.accountEmail);
       const restored = Array.isArray(res?.restored) ? res.restored : res?.ok ? entry.ids : [];
@@ -1108,13 +1168,13 @@
           const label = names.length <= 2 ? names.join(", ") : `${names[0]} và ${names.length - 1} mục khác`;
           const folderLabel = entry.items[0]?.parent_id === "root" ? "My Drive" : entry.items[0]?.parent_id || "Drive";
           const acctLabel = entry.accountEmail ? ` (${entry.accountEmail})` : "";
-          showInfoToast(`Đã khôi phục ${label} về ${folderLabel}${acctLabel}`);
+          notifyRestore(`Đã khôi phục ${label} về ${folderLabel}${acctLabel}`, "info");
         }
       } else if (res?.error) {
-        showInfoToast(`Không thể khôi phục: ${res.error}`);
+        notifyRestore(`Không thể khôi phục: ${res.error}`, "warn");
       }
     } catch (err) {
-      showInfoToast(`Không thể khôi phục: ${err?.message || err}`);
+      notifyRestore(`Không thể khôi phục: ${err?.message || err}`, "warn");
     } finally {
       _undoInFlight = false;
     }
@@ -1126,7 +1186,7 @@
     const accountEmail = payload.account_email || "";
     const ids = items.map((x) => x.id);
     const snapshotById = snapshotItemsById(ids, accountEmail);
-    snapshotById.forEach((v, k) => _recentSnapshots.set(k, v));
+    snapshotById.forEach((v, k) => _recentSnapshots.set(snapshotKey(accountEmail, k), v));
 
     clearUndoTimers();
     _undoState = {
@@ -1170,22 +1230,69 @@
   const FILE_SVG = `<svg viewBox="0 0 48 56" width="42" height="48"><path d="M8 4H30L40 14V50C40 52.2 38.2 54 36 54H8C5.8 54 4 52.2 4 50V8C4 5.8 5.8 4 8 4Z" fill="#1e293b" stroke="#475569" stroke-width="2"/><path d="M30 4V14H40" fill="#334155"/></svg>`;
 
   function escapeHtml(s) {
-    return String(s || "")
+    return String(s ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function normalizeRawEmail(email) {
+    const raw = String(email || "").trim().toLowerCase();
+    return raw === "__connected__" ? "" : raw;
   }
 
   function normalizeAccountKey(email) {
     const ctxEmail = _ctx?.getLastAuthEmail?.() || "";
     const liveEmail = ctxEmail && ctxEmail !== "__connected__" ? ctxEmail : "";
     const stateEmail = (_state && _state.auth && _state.auth.email) || "";
-    const raw = String(email || liveEmail || stateEmail || "")
-      .trim()
-      .toLowerCase();
-    const cleaned = raw.replace(/[^a-zA-Z0-9._@-]+/g, "_");
-    return cleaned || "default";
+    const raw = normalizeRawEmail(email || liveEmail || stateEmail);
+    return raw || "default";
+  }
+
+  function snapshotKey(accountEmail, id) {
+    return `${normalizeAccountKey(accountEmail)}:${id}`;
+  }
+
+  let _thumbErrorBound = false;
+
+  function isSafeHttpsUrl(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return false;
+    try {
+      const parsed = new URL(text);
+      return parsed.protocol === "https:";
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function ensureThumbErrorListener() {
+    if (_thumbErrorBound || typeof document === "undefined") return;
+    _thumbErrorBound = true;
+    // Capture phase is required because <img> error events do not bubble.
+    document.addEventListener(
+      "error",
+      (event) => {
+        const target = event && event.target;
+        if (target && target.tagName === "IMG" && target.dataset.pdThumb === "1") {
+          onThumbError(target);
+        }
+      },
+      true
+    );
+  }
+
+  function cancelPendingProxyFetches() {
+    try {
+      const call = window.pywebview?.api?.gallery_cancel_pending?.();
+      if (call && typeof call.catch === "function") {
+        call.catch(() => {});
+      }
+    } catch (_err) {
+      // Ignore bridge teardown errors
+    }
   }
 
   function buildProxyImageUrl(it, size = 400, accountEmail = "") {
@@ -1196,7 +1303,7 @@
       const ver = it.thumbnailVersion || it.modifiedTimeRaw || "";
       return `${proxy.base_url}/v1/${encodeURIComponent(proxy.token)}/img/${encodeURIComponent(acct)}/${encodeURIComponent(it.id)}?s=${Number(size) || 400}&v=${encodeURIComponent(ver)}`;
     }
-    return it.thumbnailLink || "";
+    return isSafeHttpsUrl(it.thumbnailLink) ? it.thumbnailLink : "";
   }
 
   function isImageLikeItem(it) {
@@ -1213,8 +1320,11 @@
     if (it.thumbnailLink || (it.from_cache && isImageLikeItem(it))) {
       const cls = isSmall ? "details-thumb" : "exp-thumb-img";
       const src = buildProxyImageUrl(it, 400, accountEmail);
-      // Omit crossorigin so no-CORS <img> loads succeed from file:// on WebView2 and WKWebView.
-      return `<img src="${escapeHtml(src)}" class="${cls}" data-file-id="${escapeHtml(it.id)}" data-account="${escapeHtml(accountEmail || "")}" data-small="${isSmall ? "1" : "0"}" draggable="false" loading="lazy" onerror="window.PhotoDriveHooks?.onThumbError?.(this)" />`;
+      if (src) {
+        const acctAttr = normalizeAccountKey(accountEmail);
+        // Omit crossorigin so no-CORS <img> loads succeed from file:// on WebView2 and WKWebView.
+        return `<img src="${escapeHtml(src)}" class="${cls}" data-pd-thumb="1" data-file-id="${escapeHtml(it.id)}" data-account="${escapeHtml(acctAttr)}" data-small="${isSmall ? "1" : "0"}" draggable="false" loading="lazy" referrerpolicy="no-referrer" />`;
+      }
     }
     return isSmall
       ? `<span class="pd-no-thumb pd-no-thumb-placeholder" style="font-size:16px;">📄</span>`
@@ -1237,7 +1347,7 @@
     host.querySelectorAll(".pd-thumb-retry-btn, .pd-no-thumb-placeholder").forEach((el) => el.remove());
 
     const fileId = imgEl.dataset.fileId || "";
-    const accountEmail = imgEl.dataset.account || "";
+    const accountEmail = imgEl.dataset.account || normalizeAccountKey("");
     const isSmall = imgEl.dataset.small === "1";
 
     let status = "no_thumb";
@@ -1335,10 +1445,6 @@
     const settingsBtn = document.getElementById("settingsBtn");
     if (settingsBtn) {
       settingsBtn.addEventListener("click", () => {
-        const input = document.getElementById("pdPixelCacheMaxMbInput");
-        if (input && _settings) {
-          input.value = String(Math.max(100, Math.min(200, Number(_settings.pixel_cache_max_mb || 150))));
-        }
         refreshPixelCacheStats();
       });
     }
@@ -1346,6 +1452,56 @@
 
   // --- Local Editor Handoff & Edit Cache ---
   let _activeHandoffId = "";
+  let _editConflictAccountEmail = "";
+  let _editConflictPrevFocusEl = null;
+
+  function trapFocusInModal(modalEl, e) {
+    if (!modalEl || e.key !== "Tab") return;
+    const focusables = Array.from(
+      modalEl.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => {
+      if (el.closest(".hidden")) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== "none" && cs.visibility !== "hidden";
+    });
+    if (!focusables.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (!modalEl.contains(active) || active === modalEl) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    }
+  }
+
+  function closeEditConflictModal() {
+    _editConflictAccountEmail = "";
+    const modal = document.getElementById("pdEditConflictModal");
+    if (modal) modal.classList.add("hidden");
+    const prev = _editConflictPrevFocusEl;
+    _editConflictPrevFocusEl = null;
+    if (prev && prev.isConnected && typeof prev.focus === "function") {
+      prev.focus();
+    }
+  }
+
+  function focusEditConflictModal(modal) {
+    if (!modal) return;
+    if (!_editConflictPrevFocusEl) _editConflictPrevFocusEl = document.activeElement;
+    modal.tabIndex = -1;
+    modal.focus({ preventScroll: true });
+  }
 
   function ensureEditorProgressToast() {
     let el = document.getElementById("pdEditorProgressToast");
@@ -1359,8 +1515,10 @@
     `;
     document.body.appendChild(el);
     document.getElementById("pdEditorCancelBtn")?.addEventListener("click", async () => {
+      const hid = _activeHandoffId;
+      _activeHandoffId = "";
       try {
-        await window.pywebview?.api?.gallery_cancel_editor_handoff?.(_activeHandoffId);
+        await window.pywebview?.api?.gallery_cancel_editor_handoff?.(hid);
       } catch (_err) {
         // Ignore cancel errors
       }
@@ -1369,18 +1527,35 @@
     return el;
   }
 
+  function hideEditorProgressToastFor(handoffId) {
+    const hid = String(handoffId || "");
+    if (_activeHandoffId && hid !== _activeHandoffId) {
+      return false;
+    }
+    ensureEditorProgressToast().classList.add("hidden");
+    if (!hid || hid === _activeHandoffId) {
+      _activeHandoffId = "";
+    }
+    return true;
+  }
+
   function updateEditorProgressToast(payload) {
     if (!payload || typeof payload !== "object") return;
     const state = payload.state || "";
+    const hid = String(payload.handoff_id || "");
     const el = ensureEditorProgressToast();
-    if (state === "done" || state === "cancelled" || state === "error") {
+    if (state === "done" || state === "cancelled" || state === "error" || state === "abuse_warning") {
+      if (!_activeHandoffId || hid !== _activeHandoffId) {
+        return;
+      }
       el.classList.add("hidden");
+      _activeHandoffId = "";
       if (state === "error" && payload.error) {
         showToast(payload.error, "warn");
       }
       return;
     }
-    _activeHandoffId = String(payload.handoff_id || _activeHandoffId || "");
+    _activeHandoffId = hid || _activeHandoffId || "";
     const total = Number(payload.total || 0);
     const completed = Number(payload.completed || 0);
     const curName = payload.current_name ? `: ${payload.current_name}` : "";
@@ -1415,14 +1590,15 @@
       </div>
     `;
     document.body.appendChild(modal);
-    document.getElementById("pdEditConflictCloseBtn")?.addEventListener("click", () => {
-      modal.classList.add("hidden");
-    });
+    document.getElementById("pdEditConflictCloseBtn")?.addEventListener("click", closeEditConflictModal);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !modal.classList.contains("hidden")) {
+      if (modal.classList.contains("hidden")) return;
+      if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        modal.classList.add("hidden");
+        closeEditConflictModal();
+      } else if (e.key === "Tab") {
+        trapFocusInModal(modal, e);
       }
     }, { capture: true });
     return modal;
@@ -1435,7 +1611,10 @@
     const footerEl = document.getElementById("pdEditConflictFooter");
     if (!listEl || !descEl || !footerEl) return;
 
-    const closeModal = () => modal.classList.add("hidden");
+    const closeModal = closeEditConflictModal;
+    _editConflictAccountEmail = normalizeRawEmail(accountEmail);
+    const titleEl = document.getElementById("pdEditConflictTitle");
+    if (titleEl) titleEl.textContent = "Phát hiện chỉnh sửa cục bộ trong Edit Cache";
 
     if (conflicts.length === 1) {
       const c = conflicts[0];
@@ -1509,6 +1688,39 @@
     }
 
     modal.classList.remove("hidden");
+    focusEditConflictModal(modal);
+  }
+
+  function openAbuseConfirmModal(warnings, items, resolvedAccountEmail, prevResolutions, handoffId) {
+    const modal = ensureEditConflictModal();
+    const listEl = document.getElementById("pdEditConflictList");
+    const descEl = document.getElementById("pdEditConflictDesc");
+    const footerEl = document.getElementById("pdEditConflictFooter");
+    const titleEl = document.getElementById("pdEditConflictTitle");
+    if (!listEl || !descEl || !footerEl) return;
+
+    const closeModal = closeEditConflictModal;
+    _editConflictAccountEmail = normalizeRawEmail(resolvedAccountEmail);
+    if (titleEl) titleEl.textContent = "Cảnh báo bảo mật từ Google Drive";
+    const names = warnings.map((w) => w.name || w.file_id).join(", ");
+    descEl.textContent = `Google Drive cảnh báo file sau có thể không an toàn: ${names}. Chỉ tiếp tục nếu bạn tin tưởng nguồn file này.`;
+    listEl.classList.add("hidden");
+    listEl.innerHTML = "";
+    footerEl.innerHTML = `
+      <button type="button" class="btn-secondary" id="pdAbuseCancelBtn">Huỷ</button>
+      <button type="button" class="btn-primary" id="pdAbuseConfirmBtn">Vẫn tải và mở</button>
+    `;
+    document.getElementById("pdAbuseCancelBtn").onclick = closeModal;
+    document.getElementById("pdAbuseConfirmBtn").onclick = () => {
+      const nextRes = { ...(prevResolutions || {}) };
+      warnings.forEach((w) => {
+        if (w.file_id) nextRes[w.file_id] = "acknowledge_abuse";
+      });
+      closeModal();
+      openInEditor(items, resolvedAccountEmail, nextRes, handoffId);
+    };
+    modal.classList.remove("hidden");
+    focusEditConflictModal(modal);
   }
 
   async function openInEditor(items, accountEmail = "", resolutions = null, handoffId = "") {
@@ -1517,6 +1729,7 @@
     const api = window.pywebview?.api;
     if (!api?.gallery_open_in_editor) return { ok: false, error: "Bridge chưa sẵn sàng." };
 
+    const resolvedAccountEmail = normalizeRawEmail(accountEmail || _ctx?.getLastAuthEmail?.());
     const curStack = _ctx?.getExpStack?.() || [];
     const curFolder = curStack[curStack.length - 1] || { id: "root", name: "My Drive" };
     const normalized = list.map((it) => ({
@@ -1528,13 +1741,17 @@
     try {
       const res = await api.gallery_open_in_editor(
         normalized,
-        accountEmail || _ctx?.getLastAuthEmail?.() || "",
+        resolvedAccountEmail,
         resolutions,
         handoffId
       );
-      ensureEditorProgressToast().classList.add("hidden");
+      hideEditorProgressToastFor(res?.handoff_id || handoffId);
       if (res && res.status === "conflict" && Array.isArray(res.conflicts) && res.conflicts.length) {
-        openEditConflictModal(res.conflicts, normalized, accountEmail, res.handoff_id || "");
+        openEditConflictModal(res.conflicts, normalized, resolvedAccountEmail, res.handoff_id || "");
+        return res;
+      }
+      if (res && res.status === "abuse_warning" && Array.isArray(res.abuse_warnings) && res.abuse_warnings.length) {
+        openAbuseConfirmModal(res.abuse_warnings, normalized, resolvedAccountEmail, resolutions, res.handoff_id || handoffId);
         return res;
       }
       if (res && !res.ok && !res.cancelled && res.error) {
@@ -1542,7 +1759,7 @@
       }
       return res;
     } catch (err) {
-      ensureEditorProgressToast().classList.add("hidden");
+      hideEditorProgressToastFor(handoffId);
       showToast(`Lỗi mở Editor: ${err?.message || err}`, "warn");
       return { ok: false, error: String(err) };
     }
@@ -1556,7 +1773,7 @@
       "",
       item.parent_id || "",
       item.parent_name || "",
-      accountEmail || _ctx?.getLastAuthEmail?.() || ""
+      normalizeRawEmail(accountEmail || _ctx?.getLastAuthEmail?.())
     );
     if (res && !res.ok && res.error) {
       showToast(res.error, "warn");
@@ -1662,7 +1879,6 @@
             if (!ed) return;
             if (modeSelect) modeSelect.value = "path";
             if (pathInput) pathInput.value = ed.path;
-            syncSettings({ local_editor_mode: "path", local_editor_path: ed.path });
           });
         });
       }).catch(() => {});
@@ -1673,7 +1889,6 @@
       if (res && res.ok && res.path) {
         if (modeSelect) modeSelect.value = "path";
         if (pathInput) pathInput.value = res.path;
-        syncSettings({ local_editor_mode: "path", local_editor_path: res.path });
       }
     });
 
@@ -1682,6 +1897,8 @@
       if (res && res.ok) {
         syncSettings({ edit_cache_dir: res.path || "" });
         refreshEditCacheStats();
+      } else if (res && !res.ok && !res.cancelled && res.error) {
+        showToast(res.error, "warn");
       }
     });
 
@@ -1692,28 +1909,43 @@
     document.getElementById("pdClearEditCacheBtn")?.addEventListener("click", async () => {
       const res = await window.pywebview?.api?.gallery_clear_edit_cache?.();
       const statsLabel = document.getElementById("pdEditCacheStatsText");
-      if (statsLabel && res && res.ok !== false) {
+      if (res && res.ok === false && res.error) {
+        showToast(res.error, "warn");
+      }
+      if (statsLabel && res && typeof res.used_bytes === "number") {
         statsLabel.textContent = formatEditCacheStats(res);
       }
     });
 
     document.getElementById("settingsBtn")?.addEventListener("click", () => {
-      const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
-      if (settingCb && _settings) {
-        settingCb.checked = _settings.auto_copy_share_link !== false;
-      }
-      if (modeSelect && _settings) {
-        const curMode = _settings.local_editor_mode || "default";
-        const curPath = _settings.local_editor_path || "";
-        if (curMode === "bundle_id" && curPath && isMac) {
-          modeSelect.value = `bundle:${curPath}`;
-        } else {
-          modeSelect.value = curMode === "path" ? "path" : "default";
-        }
-        if (pathInput) pathInput.value = curPath;
-      }
       refreshEditCacheStats();
     });
+  }
+
+  function onReloadSettingsModal(settings) {
+    const src = settings && typeof settings === "object" ? settings : _settings;
+    if (!src) return;
+    const pcInput = document.getElementById("pdPixelCacheMaxMbInput");
+    if (pcInput) {
+      pcInput.value = String(Math.max(100, Math.min(200, Number(src.pixel_cache_max_mb || 150))));
+    }
+    const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
+    if (settingCb) {
+      settingCb.checked = src.auto_copy_share_link !== false;
+    }
+    const modeSelect = document.getElementById("pdEditorModeSelect");
+    const pathInput = document.getElementById("pdEditorPathInput");
+    if (modeSelect) {
+      const isMac = Boolean(_ctx?.isMacPlatform?.());
+      const curMode = src.local_editor_mode || "default";
+      const curPath = src.local_editor_path || "";
+      if (curMode === "bundle_id" && curPath && isMac) {
+        modeSelect.value = `bundle:${curPath}`;
+      } else {
+        modeSelect.value = curMode === "path" ? "path" : "default";
+      }
+      if (pathInput) pathInput.value = curPath;
+    }
   }
 
   // --- 1. Bootstrap & Settings Sync ---
@@ -1724,6 +1956,7 @@
     if (_ctx && typeof _ctx.registerModal === "function") {
       _registeredModals.forEach((id) => _ctx.registerModal(id));
     }
+    ensureThumbErrorListener();
     ensureUndoToastEl();
     mountPixelCacheSettings();
     refreshPixelCacheStats();
@@ -1737,15 +1970,14 @@
     if (settings && typeof settings === "object") {
       const modal = document.getElementById("settingsModal");
       const modalOpen = Boolean(modal && !modal.classList.contains("hidden"));
+      if (!modalOpen) return;
       const input = document.getElementById("pdPixelCacheMaxMbInput");
-      if (input && modalOpen) {
-        const clamped = Math.max(100, Math.min(200, Number(input.value || 150) || 150));
-        input.value = String(clamped);
-        settings.pixel_cache_max_mb = clamped;
+      if (input) {
+        settings.pixel_cache_max_mb = Math.max(100, Math.min(200, Number(input.value || 150) || 150));
       }
       const modeSelect = document.getElementById("pdEditorModeSelect");
       const pathInput = document.getElementById("pdEditorPathInput");
-      if (modeSelect && modalOpen) {
+      if (modeSelect) {
         const val = modeSelect.value || "default";
         if (val.startsWith("bundle:")) {
           settings.local_editor_mode = "bundle_id";
@@ -1756,13 +1988,23 @@
         }
       }
       const settingCb = document.getElementById("settingAutoCopyShareLinkCheck");
-      if (settingCb && modalOpen) {
+      if (settingCb) {
         settings.auto_copy_share_link = Boolean(settingCb.checked);
-        _settings = settings;
-        syncAutoShareCheckboxes(_settings.auto_copy_share_link !== false, true);
-      } else {
-        _settings = settings;
       }
+    }
+  }
+
+  function onSettingsSaved(committedSettings, prevSettings) {
+    if (!committedSettings || typeof committedSettings !== "object") return;
+    _settings = committedSettings;
+    const input = document.getElementById("pdPixelCacheMaxMbInput");
+    if (input) {
+      input.value = String(Math.max(100, Math.min(200, Number(committedSettings.pixel_cache_max_mb || 150) || 150)));
+    }
+    const prevAutoShare = Boolean(prevSettings?.auto_copy_share_link !== false);
+    const nextAutoShare = Boolean(committedSettings.auto_copy_share_link !== false);
+    if (prevAutoShare !== nextAutoShare) {
+      syncAutoShareCheckboxes(nextAutoShare, true);
     }
   }
 
@@ -1815,7 +2057,14 @@
       removeExplorerItemsInPlace(ids, acct);
       _ctx?.invalidateCleanerResult?.();
     } else if (type === "explorer_permanent_delete") {
-      dismissUndoToast();
+      if (_undoState) {
+        const evAcct = normalizeRawEmail(payload?.account_email);
+        const undoAcct = normalizeRawEmail(_undoState.accountEmail);
+        const acctMatch = !evAcct || !undoAcct || evAcct === undoAcct;
+        const evIds = Array.isArray(payload?.file_ids) ? payload.file_ids : [];
+        const idOverlap = !evIds.length || evIds.some((id) => _undoState.ids?.includes(id));
+        if (acctMatch && idOverlap) dismissUndoToast();
+      }
     } else if (type === "upload_auto_shared" && payload && typeof payload === "object") {
       if (payload.ok) {
         const count = Number(payload.count || 1);
@@ -1850,9 +2099,30 @@
     } else if (newEmail !== "__connected__") {
       _state.auth.email = String(newEmail);
     }
+    cancelPendingProxyFetches();
     // Keep _undoState intact across account switches so Undo restores on the originating account.
     if (_ctx?.getLightboxState?.()?.open) {
       _ctx?.closeStudioLightbox?.();
+    }
+  }
+
+  function onAccountRemoved(removedEmail) {
+    const removed = normalizeRawEmail(removedEmail);
+    if (!removed) return;
+    const prefix = `${normalizeAccountKey(removed)}:`;
+    for (const key of Array.from(_recentSnapshots.keys())) {
+      if (key.startsWith(prefix)) _recentSnapshots.delete(key);
+    }
+    if (_undoState && normalizeRawEmail(_undoState.accountEmail) === removed) {
+      dismissUndoToast();
+    }
+    const lb = _ctx?.getLightboxState?.();
+    if (lb?.open && normalizeRawEmail(lb.accountEmail) === removed) {
+      _ctx?.closeStudioLightbox?.();
+    }
+    const conflictModal = document.getElementById("pdEditConflictModal");
+    if (conflictModal && !conflictModal.classList.contains("hidden") && _editConflictAccountEmail === removed) {
+      closeEditConflictModal();
     }
   }
 
@@ -2060,7 +2330,7 @@
     });
   }
 
-  function abortLightboxPrefetch() {
+  function abortLightboxPrefetch(opts = null) {
     if (_lbPrefetchTimer) {
       clearTimeout(_lbPrefetchTimer);
       _lbPrefetchTimer = null;
@@ -2071,10 +2341,13 @@
       pre.src = "";
     }
     _lbPrefetchImgs = [];
+    if (!opts || opts.cancelBackend !== false) {
+      cancelPendingProxyFetches();
+    }
   }
 
   function scheduleLightboxPrefetch(seq) {
-    abortLightboxPrefetch();
+    abortLightboxPrefetch({ cancelBackend: false });
     const lb = _ctx?.getLightboxState?.();
     const items = lb?.items || [];
     if (items.length <= 1) return;
@@ -2106,8 +2379,11 @@
   window.PhotoDriveHooks = {
     onInit,
     onSaveSettings,
+    onSettingsSaved,
+    onReloadSettingsModal,
     onBackendEvent,
     onAccountChanged,
+    onAccountRemoved,
     removeExplorerItemsInPlace,
     renameExplorerItemInPlace,
     buildProxyImageUrl,
@@ -2118,6 +2394,8 @@
     syncGalleryListClasses,
     syncSpecialViewState,
     isGalleryVirtualized,
+    resetVirtualState,
+    trapFocusInModal,
     getVirtualGridColumns,
     renderVirtualizedGallery,
     refreshVirtualGalleryInPlace,

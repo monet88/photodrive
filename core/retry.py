@@ -290,9 +290,11 @@ def execute_with_retry(
 
             if sleep_fn is not None:
                 sleep_fn(delay)
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError("Operation cancelled") from None
             elif stop_event is not None:
                 if stop_event.wait(timeout=delay):
-                    raise exc
+                    raise InterruptedError("Operation cancelled") from None
             else:
                 time.sleep(delay)
 

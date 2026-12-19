@@ -102,7 +102,11 @@ class PhotoDriveBrowserHarness:
         self._pw_cm = sync_playwright()
         self._pw = self._pw_cm.__enter__()
         self._browser = self._pw.chromium.launch(headless=True)
-        self._context = self._browser.new_context(viewport=self.viewport)
+        if self.platform_override.lower().startswith("mac"):
+            ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        else:
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        self._context = self._browser.new_context(viewport=self.viewport, user_agent=ua)
         self.page = self._context.new_page()
         self.page.on("pageerror", lambda err: self.page_errors.append(str(err)))
         self.page.on(

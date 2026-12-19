@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -112,26 +113,101 @@ def get_default_download_dir() -> str:
     return str(downloads)
 
 
+def _guard_windows_reserved(name: str) -> str:
+    stem = name.partition(".")[0]
+    if stem.rstrip(" ").upper() in _WINDOWS_RESERVED:
+        return f"_{name}"
+    return name
+
+
 def sanitize_filename(name: str, fallback: str = "untitled") -> str:
     """Sanitize a file or folder name safely for both Windows and macOS."""
     if not name:
         return fallback
-    # Replace control chars and Windows/macOS illegal characters
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    # Replace control chars (including DEL) and Windows/macOS illegal characters
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name)
     # Windows does not allow trailing dots or spaces
     cleaned = cleaned.strip(" .")
     if not cleaned:
         cleaned = fallback
-    stem, dot, ext = cleaned.partition(".")
-    if stem.upper() in _WINDOWS_RESERVED:
-        cleaned = f"_{stem}{dot}{ext}"
-    # Keep segment length reasonable (< 200 chars)
+    cleaned = _guard_windows_reserved(cleaned)
+    # Keep segment length reasonable (<= 200 chars)
     if len(cleaned) > 200:
-        if "." in cleaned:
-            base, ext = os.path.splitext(cleaned)
+        base, ext = os.path.splitext(cleaned)
+        # Cap ext length so (200 - len(ext)) is never negative or leaves an empty stem.
+        if ext and len(ext) < 64 and base:
             cleaned = base[: 200 - len(ext)] + ext
         else:
             cleaned = cleaned[:200]
+        # Re-strip trailing dots/spaces exposed by truncation and re-check reserved names.
+        cleaned = cleaned.strip(" .")
+        if not cleaned:
+            cleaned = fallback
+        cleaned = _guard_windows_reserved(cleaned)
+        if len(cleaned) > 200:
+            cleaned = cleaned[:200].strip(" .") or fallback
+    return cleaned
+
+
+def _coerce_int_clamped(val: Any, lo: int, hi: int, default: int) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_float_nonneg(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(0.0, parsed)
+
+
+_BOOL_USER_SETTINGS = (
+    "auto_copy_share_link",
+    "hide_legacy_cross_copy_controls",
+    "auto_start_minimized",
+    "clipboard_watch",
+    "notify_on_done",
+    "minimize_to_tray",
+    "auto_resume_on_startup",
+    "export_google_docs",
+    "verify_md5",
+    "gallery_mode",
+)
+
+
+def coerce_user_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    """Validate and coerce known settings keys present in patch without touching unrelated keys."""
+    cleaned = dict(patch or {})
+    if "pixel_cache_max_mb" in cleaned:
+        cleaned["pixel_cache_max_mb"] = _coerce_int_clamped(cleaned["pixel_cache_max_mb"], 100, 200, 150)
+    if "gallery_thumb_size" in cleaned:
+        cleaned["gallery_thumb_size"] = _coerce_int_clamped(cleaned["gallery_thumb_size"], 140, 320, 200)
+    if "lb_slideshow_sec" in cleaned:
+        sec = _coerce_int_clamped(cleaned["lb_slideshow_sec"], 2, 10, 3)
+        cleaned["lb_slideshow_sec"] = sec if sec in (2, 3, 5, 10) else 3
+    if "custom_workers" in cleaned:
+        cleaned["custom_workers"] = _coerce_int_clamped(cleaned["custom_workers"], 1, 16, 6)
+    if "upload_workers" in cleaned:
+        cleaned["upload_workers"] = _coerce_int_clamped(cleaned["upload_workers"], 1, 12, 4)
+    if "reserve_bandwidth_pct" in cleaned:
+        cleaned["reserve_bandwidth_pct"] = _coerce_int_clamped(cleaned["reserve_bandwidth_pct"], 0, 60, 20)
+    if "max_speed_mbps" in cleaned:
+        cleaned["max_speed_mbps"] = _coerce_float_nonneg(cleaned["max_speed_mbps"], 0.0)
+    if "local_editor_mode" in cleaned:
+        mode = cleaned["local_editor_mode"]
+        cleaned["local_editor_mode"] = mode if mode in ("default", "path", "bundle_id") else "default"
+    for key in _BOOL_USER_SETTINGS:
+        if key in cleaned:
+            cleaned[key] = bool(cleaned[key])
     return cleaned
 
 
@@ -156,7 +232,7 @@ def load_settings() -> dict[str, Any]:
         "clipboard_watch": True,
         "notify_on_done": True,
         "minimize_to_tray": True,
-        "auto_start_minimized": True,
+        "auto_start_minimized": False,
         "auto_resume_on_startup": True,
         "auto_shutdown_mode": "off",  # "off" | "sleep" | "shutdown"
         "window_width": 1160,
@@ -198,10 +274,19 @@ def load_settings() -> dict[str, Any]:
                 defaults["upload_conflict_ask_init"] = True
         except Exception:
             pass
-    try:
-        defaults["pixel_cache_max_mb"] = max(100, min(200, int(defaults.get("pixel_cache_max_mb", 150) or 150)))
-    except (TypeError, ValueError):
-        defaults["pixel_cache_max_mb"] = 150
+    numeric_defaults = {
+        k: defaults[k]
+        for k in (
+            "pixel_cache_max_mb",
+            "gallery_thumb_size",
+            "lb_slideshow_sec",
+            "custom_workers",
+            "upload_workers",
+            "reserve_bandwidth_pct",
+            "max_speed_mbps",
+        )
+    }
+    defaults.update(coerce_user_settings(numeric_defaults))
     if not defaults.get("download_dir"):
         defaults["download_dir"] = str(get_default_download_dir())
     if not isinstance(defaults.get("recent_dirs"), list) or not defaults["recent_dirs"]:
@@ -209,7 +294,12 @@ def load_settings() -> dict[str, Any]:
     return defaults
 
 
-def atomic_write_json(path: Path, data: Any, indent: int | None = 2) -> None:
+def atomic_write_json(
+    path: Path,
+    data: Any,
+    indent: int | None = 2,
+    mode: int | None = None,
+) -> None:
     """Write JSON data to path atomically via a same-directory temp file and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_file = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
@@ -219,9 +309,23 @@ def atomic_write_json(path: Path, data: Any, indent: int | None = 2) -> None:
     else:
         kwargs["indent"] = indent
     try:
-        with tmp_file.open("w", encoding="utf-8") as f:
-            json.dump(data, f, **kwargs)
-            f.flush()
+        if mode is not None and os.name == "posix":
+            fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            try:
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    fchmod(fd, mode)
+                f = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
+            with f:
+                json.dump(data, f, **kwargs)
+                f.flush()
+        else:
+            with tmp_file.open("w", encoding="utf-8") as f:
+                json.dump(data, f, **kwargs)
+                f.flush()
         os.replace(tmp_file, path)
     except Exception:
         tmp_file.unlink(missing_ok=True)
