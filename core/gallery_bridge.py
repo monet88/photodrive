@@ -292,13 +292,7 @@ class GalleryBridgeMixin:
         )
         if not picked:
             return {"ok": False, "cancelled": True}
-        settings = getattr(self, "_settings", None)
-        if isinstance(settings, dict):
-            lock = getattr(self, "_save_lock", None) or nullcontext()
-            with lock:
-                settings["local_editor_path"] = picked
-                settings["local_editor_mode"] = "path"
-                save_settings(dict(settings))
+        # Dialog-only: Draft Settings modal persists local_editor_path/mode on explicit Save.
         return {"ok": True, "path": picked, "mode": "path"}
 
     def gallery_choose_edit_cache_dir(self) -> dict[str, Any]:

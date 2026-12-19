@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -24,9 +25,18 @@ SCOPES = ["https://www.googleapis.com/auth/drive"]
 OAUTH_LOCAL_SERVER_TIMEOUT_SEC = 180
 
 
-def _safe_account_key(email: str) -> str:
+def _legacy_account_key(email: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9._@-]+", "_", (email or "").strip().lower())
     return cleaned or "default"
+
+
+def _safe_account_key(email: str) -> str:
+    norm = (email or "").strip().lower()
+    if not norm:
+        return "default"
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+    cleaned = re.sub(r"[^a-zA-Z0-9._@-]+", "_", norm)
+    return f"{cleaned}_{digest}"
 
 
 def _is_invalid_grant_error(exc: BaseException) -> bool:
@@ -73,8 +83,13 @@ class DriveAuthManager:
 
         self._load_cached_token()
 
-    def _account_token_path(self, email: str) -> Path:
-        return self.accounts_dir / f"{_safe_account_key(email)}.json"
+    def _account_token_path(self, email: str, *, for_read: bool = False) -> Path:
+        hashed = self.accounts_dir / f"{_safe_account_key(email)}.json"
+        if for_read and not hashed.exists():
+            legacy = self.accounts_dir / f"{_legacy_account_key(email)}.json"
+            if legacy.exists():
+                return legacy
+        return hashed
 
     def _save_accounts_index(self) -> None:
         try:
@@ -139,7 +154,7 @@ class DriveAuthManager:
                     em = str(entry.get("email") or "").strip().lower()
                     if not em:
                         continue
-                    creds = self._load_creds_file(self._account_token_path(em), persist_email=em)
+                    creds = self._load_creds_file(self._account_token_path(em, for_read=True), persist_email=em)
                     if creds is not None:
                         self._account_creds[em] = creds
                         self._account_profiles[em] = {
@@ -213,7 +228,7 @@ class DriveAuthManager:
             else:
                 creds = self._account_creds.get(target)
                 if creds is None and target and target not in self._revoked_accounts:
-                    tp = self._account_token_path(target)
+                    tp = self._account_token_path(target, for_read=True)
                     if tp.exists():
                         creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
                         if creds is not None:
@@ -435,6 +450,7 @@ class DriveAuthManager:
                 self._account_order.remove(target)
             try:
                 self._account_token_path(target).unlink(missing_ok=True)
+                (self.accounts_dir / f"{_legacy_account_key(target)}.json").unlink(missing_ok=True)
             except Exception:
                 pass
 
@@ -480,7 +496,7 @@ class DriveAuthManager:
             else:
                 creds = self._account_creds.get(target)
                 if creds is None and target and target not in self._revoked_accounts:
-                    tp = self._account_token_path(target)
+                    tp = self._account_token_path(target, for_read=True)
                     if tp.exists():
                         creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
                         if creds is not None:

@@ -808,9 +808,14 @@ def test_pixel_cache_purge_account_and_clear_cache_ordering(tmp_path: Path) -> N
         store.put("acct-a@example.com", "file-acct-a01", "v1", 400, png, "image/png")
         store.put("acct-b@example.com", "file-acct-b01", "v1", 400, png, "image/png")
 
-        # Persisted index tracks account_key
+        # Persisted index tracks hashed account_key
+        from core.pixel_cache import normalize_account_key
+
         idx = json.loads((tmp_path / "index.json").read_text(encoding="utf-8"))
-        assert {e["account_key"] for e in idx["entries"]} == {"acct-a@example.com", "acct-b@example.com"}
+        assert {e["account_key"] for e in idx["entries"]} == {
+            normalize_account_key("acct-a@example.com"),
+            normalize_account_key("acct-b@example.com"),
+        }
 
         # Empty email purge must be a safe no-op (never wipes active account)
         stats_noop = server.purge_account("")

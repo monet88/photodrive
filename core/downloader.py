@@ -1149,6 +1149,11 @@ class DownloadManager:
                 for t in (done_tasks + skipped_tasks)
             )
 
+            with job.path_lock:
+                if not job.used_names:
+                    for t in job.tasks:
+                        if t.local_path is not None:
+                            job.used_names.setdefault(t.local_path.parent, set()).add(t.local_path.name.lower())
             if not final_tasks:
                 with self._lock:
                     if run_token.stop_event.is_set() or job.run_gen != run_token.gen:
@@ -1580,6 +1585,7 @@ class DownloadManager:
 
         tasks: list[FileTask] = []
         scan_lock = threading.Lock()
+        visited_folders: set[str] = {str(meta["id"])}
         scan_state = [time.monotonic()]
         first_error: list[Exception] = []
 
@@ -1624,6 +1630,10 @@ class DownloadManager:
                         continue
 
                     if mime == FOLDER_MIME:
+                        with scan_lock:
+                            if item["id"] in visited_folders:
+                                continue
+                            visited_folders.add(item["id"])
                         sub_name = sanitize_filename(item.get("name") or item["id"])
                         next_rel = f"{rel_prefix}/{sub_name}" if rel_prefix else sub_name
                         subfolders.append((item["id"], local_dir / sub_name, next_rel))

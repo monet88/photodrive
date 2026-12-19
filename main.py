@@ -791,11 +791,18 @@ class AppBridge(GalleryBridgeMixin):
             target_email = raw_email.lower() or active_before
             was_active = not raw_email or target_email == active_before
             self._auth.remove_account(email)
-            self._reset_account_context()
+            if was_active:
+                self._reset_account_context()
             self._clear_undo_stash_for_account(target_email)
             if target_email:
                 self._account_root_ids.pop(target_email, None)
                 self._pixel_cache.purge_account(target_email)
+                try:
+                    cache_file = self._cleaner._resolve_account_cache_path(target_email, allow_migrate=False)
+                    if cache_file.exists() and not cache_file.is_symlink():
+                        cache_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
             new_active = self._auth.get_active_email()
             if was_active:
                 self._cleaner.switch_account(new_active)

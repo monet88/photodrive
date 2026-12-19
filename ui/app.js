@@ -2724,11 +2724,13 @@ async function pasteHere() {
 }
 
 let expNameModalResolve = null;
+let expNamePrevFocusEl = null;
 
 function openExpNameModal({ title, label, initialValue = "", selectStem = false, confirmLabel = "Xác nhận" }) {
   return new Promise((resolve) => {
     if (expNameModalResolve) expNameModalResolve(null);
     expNameModalResolve = resolve;
+    if (!expNamePrevFocusEl) expNamePrevFocusEl = document.activeElement;
     const modal = $("expNameModal");
     const input = $("expNameInput");
     if (!modal || !input) {
@@ -2759,6 +2761,11 @@ function closeExpNameModal(result) {
   $("expNameInput")?.blur();
   const modal = $("expNameModal");
   if (modal) modal.classList.add("hidden");
+  const prevFocus = expNamePrevFocusEl;
+  expNamePrevFocusEl = null;
+  if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function") {
+    prevFocus.focus({ preventScroll: true });
+  }
   const r = expNameModalResolve;
   expNameModalResolve = null;
   if (r) r(result);
@@ -3048,13 +3055,19 @@ window.addEventListener(
       return;
     }
 
+    // Trap Tab focus inside the topmost visible modal (covers #expNameModal, #settingsModal, #previewModal, etc.)
+    if (key === "Tab") {
+      const openModals = Array.from(document.querySelectorAll(".modal-backdrop:not(.hidden)"));
+      if (openModals.length) {
+        const topModal = openModals[openModals.length - 1];
+        window.PhotoDriveHooks?.trapFocusInModal?.(topModal, e);
+        return;
+      }
+    }
+
     // Handle Studio Lightbox shortcuts when open
     if ($("lightboxModal") && !$("lightboxModal").classList.contains("hidden")) {
       if (hasNonLightboxModal()) return;
-      if (key === "Tab") {
-        window.PhotoDriveHooks?.trapFocusInModal?.($("lightboxModal"), e);
-        return;
-      }
       const targetEl = e.target && e.target.nodeType === 1 ? e.target : document.activeElement;
       if (targetEl?.id === "lbSlideshowSec" && (key === "Escape" || key === "ArrowLeft" || key === "ArrowRight")) {
         e.preventDefault();

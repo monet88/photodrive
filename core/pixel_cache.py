@@ -91,12 +91,18 @@ def _is_allowed_upstream_url(url: str) -> bool:
     return bool(host) and (host in _ALLOWED_UPSTREAM_HOSTS or bool(_ALLOWED_UPSTREAM_HOST_RE.fullmatch(host)))
 
 
+def _hash_account_key(raw: str) -> str:
+    cleaned = _SAFE_KEY_RE.sub("_", raw)
+    if cleaned == raw:
+        return cleaned
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{cleaned}_{digest}"
+
+
 def _normalize_purge_account_key(account_email: str) -> str:
     """Normalize a non-empty account email for purging without falling back to active account."""
     raw = (account_email or "").strip().lower()
-    if not raw:
-        return ""
-    return _SAFE_KEY_RE.sub("_", raw)
+    return _hash_account_key(raw) if raw else ""
 
 
 def _strip_win_extended_prefix(path_str: str) -> str:
@@ -190,8 +196,7 @@ def normalize_account_key(account_email: str = "", auth: Any = None) -> str:
             raw = (auth.get_active_email() or "").strip().lower()
         except Exception:
             raw = ""
-    cleaned = _SAFE_KEY_RE.sub("_", raw)
-    return cleaned or "default"
+    return _hash_account_key(raw) if raw else "default"
 
 
 def rewrite_thumbnail_url(url: str, size: int) -> str:
