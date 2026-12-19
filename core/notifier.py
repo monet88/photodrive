@@ -33,22 +33,16 @@ def _ensure_windows_aumid_registered(*, winreg_mod: Any = None, force: bool = Fa
         return False
 
 
-def _escape_applescript_string(text: str) -> str:
-    """Escape backslashes, quotes, and newlines for AppleScript double-quoted strings."""
-    return (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\r\n", "\\n")
-        .replace("\r", "\\n")
-        .replace("\n", "\\n")
-    )
+_MACOS_NOTIFY_SCRIPT = (
+    "on run argv\n"
+    "    display notification (item 2 of argv) with title (item 1 of argv)\n"
+    "end run"
+)
 
 
 def build_macos_osascript_command(title: str, message: str) -> list[str]:
-    """Build an osascript command list with properly escaped AppleScript notification text."""
-    safe_t = _escape_applescript_string(title)
-    safe_m = _escape_applescript_string(message)
-    return ["osascript", "-e", f'display notification "{safe_m}" with title "{safe_t}"']
+    """Build an osascript command passing notification title and message via argv."""
+    return ["osascript", "-e", _MACOS_NOTIFY_SCRIPT, "--", str(title or ""), str(message or "")]
 
 
 def build_windows_toast_script(title: str, message: str) -> str:
@@ -108,18 +102,38 @@ def trigger_power_action(mode: str) -> None:
                 if mode == "shutdown":
                     subprocess.run(
                         ["shutdown", "/s", "/t", "15", "/c", "DriveFlow da tai xong toan bo file."],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=10,
                     )
                 elif mode == "sleep":
                     subprocess.run(
                         ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=10,
                     )
             elif system == "Darwin":
                 if mode == "shutdown":
-                    subprocess.run(["osascript", "-e", 'tell application "System Events" to shut down'])
+                    subprocess.run(
+                        ["osascript", "-e", 'tell application "System Events" to shut down'],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
                 elif mode == "sleep":
-                    subprocess.run(["pmset", "sleepnow"])
+                    subprocess.run(
+                        ["pmset", "sleepnow"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
         except Exception:
             pass
 

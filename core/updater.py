@@ -57,7 +57,7 @@ def cleanup_old_installers(
 ) -> int:
     """Remove leftover DriveFlow installer files (.exe/.dmg/.part/.tmp) except optional keep_path."""
     target_dir = update_dir or get_update_dir()
-    if not target_dir.exists() or not target_dir.is_dir():
+    if target_dir.is_symlink() or target_dir.is_junction() or not target_dir.exists() or not target_dir.is_dir():
         return 0
     keep_resolved: Optional[Path] = None
     if keep_path is not None:
@@ -68,7 +68,7 @@ def cleanup_old_installers(
 
     removed = 0
     for entry in target_dir.iterdir():
-        if not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
             continue
         low = entry.name.lower()
         if not (low.endswith((".exe", ".dmg", ".part", ".tmp")) or low.startswith("driveflow-setup")):
