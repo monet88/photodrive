@@ -826,8 +826,8 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
     c1 = DriveCleaner(auth=FakeAuth(), on_event=on_ev, cache_path=cache_file)
 
     raw_items = [
-        {"id": "dup1", "name": "IMG_01.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-28T10:00:00Z"},
-        {"id": "dup2", "name": "IMG_01_copy.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-29T10:00:00Z"},
+        {"id": "dup_item_001", "name": "IMG_01.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-28T10:00:00Z"},
+        {"id": "dup_item_002", "name": "IMG_01_copy.CR3", "mimeType": "image/x-canon-cr3", "size": "25000000", "md5Checksum": "abc123", "parents": ["root_id"], "modifiedTime": "2026-11-29T10:00:00Z"},
     ]
 
     def fake_api_1(method, path, params=None, json_body=None):
@@ -854,11 +854,11 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
 
     # Trashing from restored cache updates disk cache too
     def fake_trash_api(method, path, params=None, json_body=None):
-        assert method == "PATCH" and path == "files/dup2"
+        assert method == "PATCH" and path == "files/dup_item_002"
         return {}
 
     c2._api_request = fake_trash_api  # type: ignore[method-assign]
-    assert c2.trash_files(["dup2"])["ok"] is True
+    assert c2.trash_files(["dup_item_002"])["ok"] is True
     assert trash_done_ev.wait(timeout=3.0)
 
     c3 = DriveCleaner(auth=FakeAuth(), on_event=on_ev, cache_path=cache_file)
