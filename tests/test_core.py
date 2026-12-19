@@ -47,6 +47,72 @@ def test_sanitize_filename_cross_platform():
     assert sanitize_filename('photo: "test"/1?.jpg') == "photo_ _test__1_.jpg"
     assert sanitize_filename("CON.txt") == "_CON.txt"
     assert sanitize_filename("   ...") == "untitled"
+    assert sanitize_filename("clip\x7fname.jpg") == "clip_name.jpg"
+    assert "\x7f" not in sanitize_filename("a\x7f\x01b.png")
+    # Long extension (>200 chars) must not trigger a negative slice or exceed 200 chars
+    long_ext = sanitize_filename("a." + "x" * 250)
+    assert len(long_ext) <= 200
+    assert long_ext.startswith("a.")
+    # Truncation exposing trailing spaces/dots or Windows reserved stem must be re-sanitized
+    trailing_space = sanitize_filename("a" * 199 + "   " + "b" * 20)
+    assert len(trailing_space) <= 200
+    assert not trailing_space.endswith((" ", "."))
+    reserved_spaced = sanitize_filename("CON" + " " * 196 + "." + "x" * 200)
+    assert len(reserved_spaced) <= 200
+    assert reserved_spaced.upper() != "CON"
+    assert reserved_spaced == "_CON"
+    assert sanitize_filename("CON .txt") == "_CON .txt"
+
+
+def test_drive_id_and_resource_key_validators():
+    from core.drive_parser import is_valid_drive_id, is_valid_resource_key
+
+    assert is_valid_drive_id("1AbCdEfGhIjKlMnOpQrStUvWxYz") is True
+    assert is_valid_drive_id("a" * 10) is True
+    assert is_valid_drive_id("a" * 80) is True
+    assert is_valid_drive_id("a" * 9) is False
+    assert is_valid_drive_id("a" * 81) is False
+    assert is_valid_drive_id("root") is False
+    assert is_valid_drive_id("root", allow_root=True) is True
+    assert is_valid_drive_id("root\n", allow_root=True) is False
+    assert is_valid_drive_id("1AbCdEfGhIj\n") is False
+    assert is_valid_drive_id("../etc/passwd") is False
+    assert is_valid_drive_id("") is False
+
+    assert is_valid_resource_key("0-aBcDeFgHiJkLmNoPqRsTuVwXyZ") is True
+    assert is_valid_resource_key("rk-abc_123") is True
+    assert is_valid_resource_key("") is False
+    for bad in ("rk/evil", "rk,evil", "rk;evil", "rk:evil", "rk\r\nX-Injected: 1", "rk evil", "rk\x7f"):
+        assert is_valid_resource_key(bad) is False, bad
+
+
+def test_parse_single_link_rejects_non_google_hosts_and_bounds_id():
+    # Non-Google hosts and subdomain/userinfo/scheme spoofing
+    for bad_url in (
+        "https://evil.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz",
+        "http://evil.com/file/d/1XyZ9876543210AbCdEf/view",
+        "https://drive.google.com.evil.com/file/d/1XyZ9876543210AbCdEf/view",
+        "evil.com/drive.google.com/file/d/1XyZ9876543210AbCdEf/view",
+        "https://drive.google.com@evil.com/file/d/1XyZ9876543210AbCdEf/view",
+        "https://evil.com/?id=1XyZ9876543210AbCdEf",
+        "ftp://drive.google.com/file/d/1XyZ9876543210AbCdEf/view",
+        "javascript://drive.google.com/file/d/1XyZ9876543210AbCdEf/view",
+        # ID too short (<10) or too long (>80)
+        "https://drive.google.com/file/d/shortid/view",
+        f"https://drive.google.com/file/d/{'a' * 81}/view",
+        f"https://drive.google.com/drive/folders/{'b' * 81}",
+        # Embedded newline in raw ID
+        "1AbCdEfGhIj\nKlMnOpQrStUvWxYz",
+    ):
+        assert parse_single_link(bad_url) is None, bad_url
+
+    # Scheme-less valid Google host and bounded 10/80-char IDs
+    schemeless = parse_single_link("drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz")
+    assert schemeless is not None and schemeless.item_id == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    id80 = parse_single_link(f"https://drive.google.com/file/d/{'a' * 80}/view")
+    assert id80 is not None and id80.item_id == "a" * 80
+    id10 = parse_single_link(f"https://docs.google.com/document/d/{'c' * 10}/edit")
+    assert id10 is not None and id10.item_id == "c" * 10
 
 
 def test_resolve_unique_path_handles_duplicates(tmp_path: Path):

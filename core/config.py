@@ -112,26 +112,39 @@ def get_default_download_dir() -> str:
     return str(downloads)
 
 
+def _guard_windows_reserved(name: str) -> str:
+    stem = name.partition(".")[0]
+    if stem.rstrip(" ").upper() in _WINDOWS_RESERVED:
+        return f"_{name}"
+    return name
+
+
 def sanitize_filename(name: str, fallback: str = "untitled") -> str:
     """Sanitize a file or folder name safely for both Windows and macOS."""
     if not name:
         return fallback
-    # Replace control chars and Windows/macOS illegal characters
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    # Replace control chars (including DEL) and Windows/macOS illegal characters
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name)
     # Windows does not allow trailing dots or spaces
     cleaned = cleaned.strip(" .")
     if not cleaned:
         cleaned = fallback
-    stem, dot, ext = cleaned.partition(".")
-    if stem.upper() in _WINDOWS_RESERVED:
-        cleaned = f"_{stem}{dot}{ext}"
-    # Keep segment length reasonable (< 200 chars)
+    cleaned = _guard_windows_reserved(cleaned)
+    # Keep segment length reasonable (<= 200 chars)
     if len(cleaned) > 200:
-        if "." in cleaned:
-            base, ext = os.path.splitext(cleaned)
+        base, ext = os.path.splitext(cleaned)
+        # Cap ext length so (200 - len(ext)) is never negative or leaves an empty stem.
+        if ext and len(ext) < 64 and base:
             cleaned = base[: 200 - len(ext)] + ext
         else:
             cleaned = cleaned[:200]
+        # Re-strip trailing dots/spaces exposed by truncation and re-check reserved names.
+        cleaned = cleaned.strip(" .")
+        if not cleaned:
+            cleaned = fallback
+        cleaned = _guard_windows_reserved(cleaned)
+        if len(cleaned) > 200:
+            cleaned = cleaned[:200].strip(" .") or fallback
     return cleaned
 
 
