@@ -1247,11 +1247,8 @@
     const ctxEmail = _ctx?.getLastAuthEmail?.() || "";
     const liveEmail = ctxEmail && ctxEmail !== "__connected__" ? ctxEmail : "";
     const stateEmail = (_state && _state.auth && _state.auth.email) || "";
-    const raw = String(email || liveEmail || stateEmail || "")
-      .trim()
-      .toLowerCase();
-    const cleaned = raw.replace(/[^a-zA-Z0-9._@-]+/g, "_");
-    return cleaned || "default";
+    const raw = normalizeRawEmail(email || liveEmail || stateEmail);
+    return raw || "default";
   }
 
   function snapshotKey(accountEmail, id) {
@@ -1732,7 +1729,7 @@
     const api = window.pywebview?.api;
     if (!api?.gallery_open_in_editor) return { ok: false, error: "Bridge chưa sẵn sàng." };
 
-    const resolvedAccountEmail = String(accountEmail || _ctx?.getLastAuthEmail?.() || "").trim().toLowerCase();
+    const resolvedAccountEmail = normalizeRawEmail(accountEmail || _ctx?.getLastAuthEmail?.());
     const curStack = _ctx?.getExpStack?.() || [];
     const curFolder = curStack[curStack.length - 1] || { id: "root", name: "My Drive" };
     const normalized = list.map((it) => ({
@@ -1776,7 +1773,7 @@
       "",
       item.parent_id || "",
       item.parent_name || "",
-      accountEmail || _ctx?.getLastAuthEmail?.() || ""
+      normalizeRawEmail(accountEmail || _ctx?.getLastAuthEmail?.())
     );
     if (res && !res.ok && res.error) {
       showToast(res.error, "warn");

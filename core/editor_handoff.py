@@ -1238,6 +1238,7 @@ class EditorHandoffManager:
         try:
             cache_root = self.resolve_cache_root()
             acct_email = self._resolve_account_email(account_email)
+            account_root = self._account_dir(cache_root, acct_email)
             index = self._get_index()
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
@@ -1286,6 +1287,7 @@ class EditorHandoffManager:
                         entry = index.get(acct_email, fid)
                         if entry and entry.get("local_path"):
                             dest = _assert_contained_cache_path(Path(entry["local_path"]), cache_root)
+                            dest = _assert_contained_cache_path(dest, account_root)
                             if not is_allowed_edit_extension(dest.name):
                                 raise ValueError(f"Định dạng file '{dest.name}' không được phép trong Edit Cache.")
                         else:
@@ -1301,6 +1303,7 @@ class EditorHandoffManager:
                             if _find_owner(dest) not in (None, fid):
                                 dest = _disambiguate_from_base(dest, fid, _find_owner)
                             dest = _assert_contained_cache_path(dest, cache_root)
+                            dest = _assert_contained_cache_path(dest, account_root)
                         planned_owners[os.path.normcase(_clean_abs_path(dest))] = fid
 
                         choice = res_map.get(fid)
@@ -1459,6 +1462,7 @@ class EditorHandoffManager:
             for p in to_launch_local + downloaded_paths:
                 try:
                     safe_p = _assert_contained_cache_path(p, cache_root)
+                    safe_p = _assert_contained_cache_path(safe_p, account_root)
                 except ValueError as exc:
                     return {"ok": False, "handoff_id": hid, "error": str(exc)}
                 lres = launch_in_editor(safe_p, editor_mode=editor_mode, editor_path=editor_path, runner=self._runner)
@@ -1469,6 +1473,7 @@ class EditorHandoffManager:
             for p in to_reveal_local:
                 try:
                     safe_p = _assert_contained_cache_path(p, cache_root)
+                    safe_p = _assert_contained_cache_path(safe_p, account_root)
                 except ValueError as exc:
                     return {"ok": False, "handoff_id": hid, "error": str(exc)}
                 rres = reveal_in_file_manager(safe_p, runner=self._runner)

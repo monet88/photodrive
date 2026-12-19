@@ -91,12 +91,17 @@ def _is_allowed_upstream_url(url: str) -> bool:
     return bool(host) and (host in _ALLOWED_UPSTREAM_HOSTS or bool(_ALLOWED_UPSTREAM_HOST_RE.fullmatch(host)))
 
 
+_HASHED_ACCT_KEY_RE = re.compile(r"^ak_[0-9a-f]{12}_")
+
+
 def _hash_account_key(raw: str) -> str:
+    if _HASHED_ACCT_KEY_RE.match(raw):
+        return raw
     cleaned = _SAFE_KEY_RE.sub("_", raw)
     if cleaned == raw:
         return cleaned
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-    return f"{cleaned}_{digest}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"ak_{digest}_{cleaned}"
 
 
 def _normalize_purge_account_key(account_email: str) -> str:

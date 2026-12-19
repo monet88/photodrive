@@ -386,7 +386,7 @@ def test_pause_then_resume_uses_per_run_token_no_stale_finalize_or_share(
     events: list[tuple[str, Any]] = []
     auth = _MultiAuth(svc=object())
     mgr = _make_mgr(tmp_path, auth, events=events)
-    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid: {})
+    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid, stop_event=None: {})
 
     share_calls: list[str] = []
     share_called = threading.Event()
@@ -514,7 +514,7 @@ def test_symlinks_and_junctions_rejected_everywhere(
     events: list[tuple[str, Any]] = []
     mgr = _make_mgr(tmp_path, auth, events=events)
     monkeypatch.setattr(mgr, "_list_folder_entries", lambda svc, fid: ({}, {}))
-    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid: {})
+    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid, stop_event=None: {})
     monkeypatch.setattr(
         mgr, "_ensure_drive_folder", lambda svc, pid, name, cache, account_email="", stop_event=None: "drv_root_12345"
     )

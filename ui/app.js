@@ -348,6 +348,9 @@ window.onBackendEvent = function (type, payload) {
 
     const resetSides = [];
     for (const removed of removedSet) {
+      if (normalizeAcctEmail(lbAccountEmail) === removed) {
+        closeExpNameModal(null);
+      }
       ["left", "right"].forEach((side) => {
         if (normalizeAcctEmail(dualState[side].email) === removed) {
           resetDualPaneState(side);
@@ -2184,7 +2187,7 @@ function scheduleExplorerThumbnailSync(folderId) {
     if (!fetcher) return;
     const reqEmail = lastAuthEmail;
     const reqEpoch = authEpoch;
-    const res = await fetcher(missingIds, reqEmail || "");
+    const res = await fetcher(missingIds, normalizeAcctEmail(reqEmail));
     if (reqEpoch !== authEpoch || reqEmail !== lastAuthEmail) return;
     if (!res || !res.ok || cur.id !== (expStack[expStack.length - 1]?.id)) return;
     const fresh = res.items || [];
@@ -3055,11 +3058,19 @@ window.addEventListener(
       return;
     }
 
-    // Trap Tab focus inside the topmost visible modal (covers #expNameModal, #settingsModal, #previewModal, etc.)
+    // Trap Tab focus inside the topmost visible modal ordered by z-index (e.g. #expNameModal over #lightboxModal).
     if (key === "Tab") {
       const openModals = Array.from(document.querySelectorAll(".modal-backdrop:not(.hidden)"));
       if (openModals.length) {
-        const topModal = openModals[openModals.length - 1];
+        let topModal = openModals[0];
+        let topZ = parseInt(getComputedStyle(topModal).zIndex, 10) || 0;
+        for (let i = 1; i < openModals.length; i++) {
+          const z = parseInt(getComputedStyle(openModals[i]).zIndex, 10) || 0;
+          if (z >= topZ) {
+            topModal = openModals[i];
+            topZ = z;
+          }
+        }
         window.PhotoDriveHooks?.trapFocusInModal?.(topModal, e);
         return;
       }
@@ -3534,6 +3545,7 @@ $("lbRenameBtn")?.addEventListener("click", async () => {
   const cur = lbItems[lbIndex];
   if (!cur) return;
   lbActionInFlight = true;
+  const reqAcct = normalizeAcctEmail(lbAccountEmail);
   try {
     window.PhotoDriveHooks?.pauseLightboxSlideshow?.();
     const next = await openExpNameModal({
@@ -3544,8 +3556,9 @@ $("lbRenameBtn")?.addEventListener("click", async () => {
       confirmLabel: "Lưu tên mới",
     });
     if (!next || next === cur.name) return;
-    const res = lbAccountEmail
-      ? await window.pywebview.api.explorer_rename(cur.id, next, lbAccountEmail)
+    if ($("lightboxModal")?.classList.contains("hidden") || normalizeAcctEmail(lbAccountEmail) !== reqAcct) return;
+    const res = reqAcct
+      ? await window.pywebview.api.explorer_rename(cur.id, next, reqAcct)
       : await window.pywebview.api.explorer_rename(cur.id, next);
     if (res && res.ok) {
       const idx = lbItems.findIndex((x) => x.id === cur.id);
@@ -4416,7 +4429,7 @@ function openDriveFolderInExplorer(targetId, targetName, accountEmail = "") {
   const fname = targetName || (fid === "root" ? treeRootName || "My Drive" : fid);
   const reqAcct = normalizeAcctEmail(accountEmail);
   const activeAcct = normalizeAcctEmail(lastAuthEmail);
-  const shouldUseDual = expLayoutMode === "dual" || Boolean(reqAcct && activeAcct && reqAcct !== activeAcct);
+  const shouldUseDual = expLayoutMode === "dual" || Boolean(reqAcct && reqAcct !== activeAcct);
   const stack =
     fid === "root"
       ? [{ id: "root", name: "My Drive" }]
@@ -4426,8 +4439,8 @@ function openDriveFolderInExplorer(targetId, targetName, accountEmail = "") {
     const destEmail = accountEmail || lastAuthEmail || "";
     const normDest = normalizeAcctEmail(destEmail);
     const available = typeof getAvailableDualAccounts === "function" ? getAvailableDualAccounts() : [];
-    if (normDest && available.length && !available.some((a) => normalizeAcctEmail(a?.email) === normDest)) {
-      window.PhotoDriveHooks?.showToast?.(`Tài khoản ${destEmail} không còn được kết nối.`, true);
+    if (normDest && !available.some((a) => normalizeAcctEmail(a?.email) === normDest)) {
+      window.PhotoDriveHooks?.showToast?.(`Tài khoản ${destEmail} không còn được kết nối.`, "warn");
       return;
     }
     const pane =
@@ -5486,10 +5499,10 @@ function handleDualItemAdded(payload) {
   if (!payload || !payload.item || !payload.item.id) return;
   const parentId = payload.parent_id || "root";
   const item = payload.item;
-  const targetEmail = payload.account_email || lastAuthEmail || "";
+  const targetEmail = normalizeAcctEmail(payload.account_email || lastAuthEmail);
   ["left", "right"].forEach((side) => {
     const st = dualState[side];
-    if (!st.email || (targetEmail && st.email !== targetEmail)) return;
+    if (!st.email || (targetEmail && normalizeAcctEmail(st.email) !== targetEmail)) return;
     const cur = st.stack[st.stack.length - 1];
     if (!cur || cur.id !== parentId) return;
     const idx = st.items.findIndex((x) => x.id === item.id);
@@ -6357,6 +6370,12 @@ window.openTransferDestFolder = (jobId) => {
   const job = latestTransferJobsMap[jobId];
   if (!job) return;
   const dstEmail = job.dst_email || "";
+  const normDst = normalizeAcctEmail(dstEmail);
+  const available = typeof getAvailableDualAccounts === "function" ? getAvailableDualAccounts() : [];
+  if (normDst && !available.some((a) => normalizeAcctEmail(a?.email) === normDst)) {
+    window.PhotoDriveHooks?.showToast?.(`Tài khoản ${dstEmail} không còn được kết nối.`, "warn");
+    return;
+  }
   const targetId = job.dst_folder_id || "root";
   const targetName = job.dst_folder_name || "My Drive";
   if (expLayoutMode !== "dual") applyExplorerLayout("dual", true);

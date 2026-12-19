@@ -1425,7 +1425,9 @@ class UploadManager:
         cache[key] = fid
         return fid
 
-    def _list_existing_children(self, svc: Any, folder_id: str) -> dict[str, dict[str, Any]]:
+    def _list_existing_children(
+        self, svc: Any, folder_id: str, stop_event: Optional[threading.Event] = None
+    ) -> dict[str, dict[str, Any]]:
         safe_folder = _require_drive_id(folder_id, allow_root=True, label="folder_id")
         out: dict[str, dict[str, Any]] = {}
         page_token: Optional[str] = None
@@ -1440,7 +1442,8 @@ class UploadManager:
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
                 )
-                .execute()
+                .execute(),
+                stop_event=stop_event,
             )
             for f in resp.get("files", []):
                 name = f.get("name") or ""
@@ -1611,78 +1614,90 @@ class UploadManager:
             raise RuntimeError("Chưa kết nối tài khoản Google Drive.")
 
         if not job.tasks:
-            job.status = "preparing"
+            with self._lock:
+                if self._is_run_stopped(job, run_token):
+                    return
+                job.status = "preparing"
             self._emit_jobs()
             folder_cache: dict[tuple[str, str], str] = {}
             tasks: list[UploadFileTask] = []
 
-            for raw_p in job.local_paths:
-                p = Path(raw_p)
-                if self._is_run_stopped(job, run_token):
-                    break
-                if _is_link_or_reparse(p) or not p.exists():
-                    continue
-                if p.is_file():
-                    tasks.append(
-                        UploadFileTask(
-                            local_path=p,
-                            name=p.name,
-                            size=p.stat().st_size,
-                            drive_parent_id=job.target_folder_id,
-                            relative_path=p.name,
+            try:
+                for raw_p in job.local_paths:
+                    p = Path(raw_p)
+                    if self._is_run_stopped(job, run_token):
+                        break
+                    if _is_link_or_reparse(p) or not p.exists():
+                        continue
+                    if p.is_file():
+                        tasks.append(
+                            UploadFileTask(
+                                local_path=p,
+                                name=p.name,
+                                size=p.stat().st_size,
+                                drive_parent_id=job.target_folder_id,
+                                relative_path=p.name,
+                            )
                         )
-                    )
-                elif p.is_dir():
-                    root_norm = _norm_local_path(p)
-                    root_drive_id = self._ensure_drive_folder(
-                        svc,
-                        job.target_folder_id,
-                        p.name,
-                        folder_cache,
-                        account_email=job.account_email,
-                        stop_event=run_token.stop_event,
-                    )
-                    self._record_top_level_id(job, root_drive_id, p.name)
-                    for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
-                        if self._is_run_stopped(job, run_token):
-                            break
-                        cur_dir = Path(dirpath)
-                        dirnames[:] = [
-                            d
-                            for d in dirnames
-                            if not _is_link_or_reparse(cur_dir / d) and _is_within_root(cur_dir / d, root_norm)
-                        ]
-                        rel_parts = cur_dir.relative_to(p).parts
-                        parent_drive_id = root_drive_id
-                        for part in rel_parts:
+                    elif p.is_dir():
+                        root_norm = _norm_local_path(p)
+                        root_drive_id = self._ensure_drive_folder(
+                            svc,
+                            job.target_folder_id,
+                            p.name,
+                            folder_cache,
+                            account_email=job.account_email,
+                            stop_event=run_token.stop_event,
+                        )
+                        self._record_top_level_id(job, root_drive_id, p.name)
+                        for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
                             if self._is_run_stopped(job, run_token):
                                 break
-                            parent_drive_id = self._ensure_drive_folder(
-                                svc,
-                                parent_drive_id,
-                                part,
-                                folder_cache,
-                                account_email=job.account_email,
-                                stop_event=run_token.stop_event,
-                            )
-                        for fname in filenames:
-                            fpath = cur_dir / fname
-                            if _is_link_or_reparse(fpath) or not _is_within_root(fpath, root_norm):
-                                continue
-                            if fpath.is_file():
-                                tasks.append(
-                                    UploadFileTask(
-                                        local_path=fpath,
-                                        name=fname,
-                                        size=fpath.stat().st_size,
-                                        drive_parent_id=parent_drive_id,
-                                        relative_path=str(fpath.relative_to(p.parent)),
-                                    )
+                            cur_dir = Path(dirpath)
+                            dirnames[:] = [
+                                d
+                                for d in dirnames
+                                if not _is_link_or_reparse(cur_dir / d) and _is_within_root(cur_dir / d, root_norm)
+                            ]
+                            rel_parts = cur_dir.relative_to(p).parts
+                            parent_drive_id = root_drive_id
+                            for part in rel_parts:
+                                if self._is_run_stopped(job, run_token):
+                                    break
+                                parent_drive_id = self._ensure_drive_folder(
+                                    svc,
+                                    parent_drive_id,
+                                    part,
+                                    folder_cache,
+                                    account_email=job.account_email,
+                                    stop_event=run_token.stop_event,
                                 )
+                            for fname in filenames:
+                                fpath = cur_dir / fname
+                                if _is_link_or_reparse(fpath) or not _is_within_root(fpath, root_norm):
+                                    continue
+                                if fpath.is_file():
+                                    tasks.append(
+                                        UploadFileTask(
+                                            local_path=fpath,
+                                            name=fname,
+                                            size=fpath.stat().st_size,
+                                            drive_parent_id=parent_drive_id,
+                                            relative_path=str(fpath.relative_to(p.parent)),
+                                        )
+                                    )
+            except InterruptedError:
+                pass
 
-            if self._is_run_stopped(job, run_token):
-                if job.run_gen == run_token.gen and run_token.reason != "removed":
-                    job.status = "cancelled" if (run_token.reason == "cancelled" or job.cancel_event.is_set()) else "paused"
+            with self._lock:
+                if self._is_run_stopped(job, run_token):
+                    emit_stopped = job.run_gen == run_token.gen and run_token.reason != "removed"
+                    if emit_stopped:
+                        job.status = "cancelled" if (run_token.reason == "cancelled" or job.cancel_event.is_set()) else "paused"
+                else:
+                    emit_stopped = None
+            if emit_stopped is not None:
+                if emit_stopped:
                     self._emit_jobs()
                 return
 
@@ -1710,9 +1725,15 @@ class UploadManager:
         job.failed_files = 0
         job.uploaded_bytes = sum(t.size if t.completed else t.uploaded_offset for t in job.tasks)
 
-        if self._is_run_stopped(job, run_token):
-            if job.run_gen == run_token.gen and run_token.reason != "removed":
-                job.status = "cancelled" if (run_token.reason == "cancelled" or job.cancel_event.is_set()) else "paused"
+        with self._lock:
+            if self._is_run_stopped(job, run_token):
+                emit_stopped = job.run_gen == run_token.gen and run_token.reason != "removed"
+                if emit_stopped:
+                    job.status = "cancelled" if (run_token.reason == "cancelled" or job.cancel_event.is_set()) else "paused"
+            else:
+                emit_stopped = None
+        if emit_stopped is not None:
+            if emit_stopped:
                 self._emit_jobs()
             return
 
@@ -1724,16 +1745,21 @@ class UploadManager:
 
         # Pre-check existing files only for Drive folders still having pending uploads
         existing_by_folder: dict[str, dict[str, dict[str, Any]]] = {}
-        for t in pending:
-            if t.drive_parent_id not in existing_by_folder:
-                existing_by_folder[t.drive_parent_id] = self._list_existing_children(
-                    svc, t.drive_parent_id
-                )
-
-        if self._is_run_stopped(job, run_token):
+        try:
+            for t in pending:
+                if self._is_run_stopped(job, run_token):
+                    return
+                if t.drive_parent_id not in existing_by_folder:
+                    existing_by_folder[t.drive_parent_id] = self._list_existing_children(
+                        svc, t.drive_parent_id, stop_event=run_token.stop_event
+                    )
+        except InterruptedError:
             return
 
-        job.status = "uploading"
+        with self._lock:
+            if self._is_run_stopped(job, run_token):
+                return
+            job.status = "uploading"
         self._log("info", f"Bắt đầu tải lên '{job.title}': {len(pending)}/{len(job.tasks)} file còn lại ({job.upload_workers} luồng).")
         self._emit_jobs()
 
@@ -2238,6 +2264,8 @@ class UploadManager:
                         if put_resp.status_code in (404, 410):
                             task.session_uri = None
                             raise RuntimeError(f"HTTP {put_resp.status_code} (khởi tạo lại phiên upload)")
+                        if 300 <= put_resp.status_code < 400:
+                            raise RuntimeError(f"Unexpected upload HTTP {put_resp.status_code}")
                         put_resp.raise_for_status()
                         _record_remote_entry(put_resp, overwrite_id)
                         task.completed = True
@@ -2347,6 +2375,8 @@ class UploadManager:
                             if put_resp.status_code in (429, 500, 502, 503, 504):
                                 needs_offset_sync = True
                                 raise RuntimeError(f"HTTP {put_resp.status_code}")
+                            if 300 <= put_resp.status_code < 400:
+                                raise RuntimeError(f"Unexpected upload HTTP {put_resp.status_code}")
                             put_resp.raise_for_status()
 
                     task.completed = True

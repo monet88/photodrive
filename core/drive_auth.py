@@ -84,9 +84,11 @@ class DriveAuthManager:
         self._load_cached_token()
 
     def _account_token_path(self, email: str, *, for_read: bool = False) -> Path:
-        hashed = self.accounts_dir / f"{_safe_account_key(email)}.json"
-        if for_read and not hashed.exists():
-            legacy = self.accounts_dir / f"{_legacy_account_key(email)}.json"
+        norm = (email or "").strip().lower()
+        hashed = self.accounts_dir / f"{_safe_account_key(norm)}.json"
+        # Only fall back to legacy unhashed path when no special char was substituted (prevents a+1 vs a_1 cross-read).
+        if for_read and not hashed.exists() and _legacy_account_key(norm) == norm:
+            legacy = self.accounts_dir / f"{norm}.json"
             if legacy.exists():
                 return legacy
         return hashed
@@ -275,6 +277,12 @@ class DriveAuthManager:
                 self._last_refresh_ts[key] = time.monotonic()
             return creds if creds.valid else None
 
+    def _unlink_account_tokens_locked(self, target_key: str) -> None:
+        self._account_token_path(target_key).unlink(missing_ok=True)
+        legacy_key = _legacy_account_key(target_key)
+        if not any(_legacy_account_key(em) == legacy_key for em in self._account_order if em != target_key):
+            (self.accounts_dir / f"{legacy_key}.json").unlink(missing_ok=True)
+
     def _quarantine_revoked(self, target: str) -> None:
         with self._lock:
             target_key = (target or "").strip().lower()
@@ -296,7 +304,7 @@ class DriveAuthManager:
                 self._account_order.remove(target_key)
             self._revoked_accounts.add(target_key)
             try:
-                self._account_token_path(target_key).unlink(missing_ok=True)
+                self._unlink_account_tokens_locked(target_key)
             except OSError:
                 pass
 
@@ -408,7 +416,7 @@ class DriveAuthManager:
         with self._lock:
             creds = self._account_creds.get(target)
             if creds is None and target not in self._revoked_accounts:
-                tp = self._account_token_path(target)
+                tp = self._account_token_path(target, for_read=True)
                 if tp.exists():
                     creds = self._load_creds_file(tp, persist_email=target, allow_refresh=False)
                     if creds is not None:
@@ -449,8 +457,7 @@ class DriveAuthManager:
             if target in self._account_order:
                 self._account_order.remove(target)
             try:
-                self._account_token_path(target).unlink(missing_ok=True)
-                (self.accounts_dir / f"{_legacy_account_key(target)}.json").unlink(missing_ok=True)
+                self._unlink_account_tokens_locked(target)
             except Exception:
                 pass
 

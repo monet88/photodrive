@@ -794,18 +794,25 @@ class AppBridge(GalleryBridgeMixin):
             if was_active:
                 self._reset_account_context()
             self._clear_undo_stash_for_account(target_email)
+            new_active = self._auth.get_active_email()
+            if was_active:
+                self._cleaner.switch_account(new_active)
             if target_email:
                 self._account_root_ids.pop(target_email, None)
                 self._pixel_cache.purge_account(target_email)
                 try:
+                    from core.cleaner import _get_cache_path_lock
+
                     cache_file = self._cleaner._resolve_account_cache_path(target_email, allow_migrate=False)
-                    if cache_file.exists() and not cache_file.is_symlink():
-                        cache_file.unlink(missing_ok=True)
+                    with _get_cache_path_lock(cache_file):
+                        if (
+                            cache_file.exists()
+                            and not cache_file.is_symlink()
+                            and self._cleaner._read_cache_owner_unlocked(cache_file) == target_email
+                        ):
+                            cache_file.unlink(missing_ok=True)
                 except Exception:
                     pass
-            new_active = self._auth.get_active_email()
-            if was_active:
-                self._cleaner.switch_account(new_active)
             payload = self._auth_payload()
             self._emit_to_ui("auth", payload)
             return {"ok": True, "auth": payload}

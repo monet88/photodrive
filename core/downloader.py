@@ -1085,6 +1085,23 @@ class DownloadManager:
         prev_elapsed = job.elapsed_sec
         api_key = self.get_api_key()
 
+        def _seed_used_names_from_tasks(task_list: list[FileTask]) -> None:
+            with job.path_lock:
+                for t in task_list:
+                    if t.local_path is None:
+                        continue
+                    parent = t.local_path.parent
+                    if parent not in job.used_names:
+                        existing: set[str] = set()
+                        try:
+                            for entry in parent.iterdir():
+                                if not entry.name.lower().startswith(".") and ".part" not in entry.name.lower():
+                                    existing.add(entry.name.lower())
+                        except OSError:
+                            pass
+                        job.used_names[parent] = existing
+                    job.used_names[parent].add(t.local_path.name.lower())
+
         if retry_only and job.failed_tasks:
             final_tasks = list(job.failed_tasks)
             for t in final_tasks:
@@ -1093,6 +1110,7 @@ class DownloadManager:
                 t.reported_bytes = 0
             job.failed_tasks = []
             job.failed_files = 0
+            _seed_used_names_from_tasks(job.tasks or final_tasks)
         elif not retry_only and job.tasks:
             # Resuming an interrupted or paused job with previously scanned FileTasks:
             # skip re-scanning and avoid renaming already-finished files to "... (1)".
@@ -1149,11 +1167,7 @@ class DownloadManager:
                 for t in (done_tasks + skipped_tasks)
             )
 
-            with job.path_lock:
-                if not job.used_names:
-                    for t in job.tasks:
-                        if t.local_path is not None:
-                            job.used_names.setdefault(t.local_path.parent, set()).add(t.local_path.name.lower())
+            _seed_used_names_from_tasks(job.tasks)
             if not final_tasks:
                 with self._lock:
                     if run_token.stop_event.is_set() or job.run_gen != run_token.gen:

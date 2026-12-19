@@ -1555,7 +1555,7 @@ def test_upload_dynamic_worker_scaling_mid_job(tmp_path, monkeypatch):
 
     mgr = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None, history_path=tmp_path / "dyn_up.json")
     monkeypatch.setattr(mgr.auth, "get_service", lambda: object())
-    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid: {})
+    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid, stop_event=None: {})
 
     tasks = []
     for i in range(6):
