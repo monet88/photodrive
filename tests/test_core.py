@@ -1158,6 +1158,7 @@ def test_cleaner_parallel_sharded_scan_and_delta_sync(tmp_path: Path):
 
 def test_download_history_persistence_and_crash_resume_without_duplicates(tmp_path: Path, monkeypatch):
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
     import re as _re
     import threading
     from core.downloader import DownloadJob, DownloadManager, FileTask
@@ -1176,6 +1177,14 @@ def test_download_history_persistence_and_crash_resume_without_duplicates(tmp_pa
     (out_dir / "done.bin").write_bytes(payload_done)
     (out_dir / "almost.bin").write_bytes(payload_almost)
     (out_dir / "partial.bin.part").write_bytes(payload_part[:half])
+    (out_dir / "partial.bin.part.meta").write_text(
+        json.dumps({
+            "file_id": "f_part",
+            "size": len(payload_part),
+            "md5_checksum": hashlib.md5(payload_part).hexdigest(),
+        }),
+        encoding="utf-8",
+    )
 
     state = {"requested_ids": [], "resumed_start": None}
 
