@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 SPEED_WORKERS = {
     "auto": 6,
