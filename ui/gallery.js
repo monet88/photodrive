@@ -1359,8 +1359,10 @@
     `;
     document.body.appendChild(el);
     document.getElementById("pdEditorCancelBtn")?.addEventListener("click", async () => {
+      const hid = _activeHandoffId;
+      _activeHandoffId = "";
       try {
-        await window.pywebview?.api?.gallery_cancel_editor_handoff?.(_activeHandoffId);
+        await window.pywebview?.api?.gallery_cancel_editor_handoff?.(hid);
       } catch (_err) {
         // Ignore cancel errors
       }
@@ -1369,18 +1371,35 @@
     return el;
   }
 
+  function hideEditorProgressToastFor(handoffId) {
+    const hid = String(handoffId || "");
+    if (_activeHandoffId && hid !== _activeHandoffId) {
+      return false;
+    }
+    ensureEditorProgressToast().classList.add("hidden");
+    if (!hid || hid === _activeHandoffId) {
+      _activeHandoffId = "";
+    }
+    return true;
+  }
+
   function updateEditorProgressToast(payload) {
     if (!payload || typeof payload !== "object") return;
     const state = payload.state || "";
+    const hid = String(payload.handoff_id || "");
     const el = ensureEditorProgressToast();
-    if (state === "done" || state === "cancelled" || state === "error") {
+    if (state === "done" || state === "cancelled" || state === "error" || state === "abuse_warning") {
+      if (!_activeHandoffId || hid !== _activeHandoffId) {
+        return;
+      }
       el.classList.add("hidden");
+      _activeHandoffId = "";
       if (state === "error" && payload.error) {
         showToast(payload.error, "warn");
       }
       return;
     }
-    _activeHandoffId = String(payload.handoff_id || _activeHandoffId || "");
+    _activeHandoffId = hid || _activeHandoffId || "";
     const total = Number(payload.total || 0);
     const completed = Number(payload.completed || 0);
     const curName = payload.current_name ? `: ${payload.current_name}` : "";
@@ -1436,6 +1455,8 @@
     if (!listEl || !descEl || !footerEl) return;
 
     const closeModal = () => modal.classList.add("hidden");
+    const titleEl = document.getElementById("pdEditConflictTitle");
+    if (titleEl) titleEl.textContent = "Phát hiện chỉnh sửa cục bộ trong Edit Cache";
 
     if (conflicts.length === 1) {
       const c = conflicts[0];
@@ -1511,12 +1532,43 @@
     modal.classList.remove("hidden");
   }
 
+  function openAbuseConfirmModal(warnings, items, resolvedAccountEmail, prevResolutions, handoffId) {
+    const modal = ensureEditConflictModal();
+    const listEl = document.getElementById("pdEditConflictList");
+    const descEl = document.getElementById("pdEditConflictDesc");
+    const footerEl = document.getElementById("pdEditConflictFooter");
+    const titleEl = document.getElementById("pdEditConflictTitle");
+    if (!listEl || !descEl || !footerEl) return;
+
+    const closeModal = () => modal.classList.add("hidden");
+    if (titleEl) titleEl.textContent = "Cảnh báo bảo mật từ Google Drive";
+    const names = warnings.map((w) => w.name || w.file_id).join(", ");
+    descEl.textContent = `Google Drive cảnh báo file sau có thể không an toàn: ${names}. Chỉ tiếp tục nếu bạn tin tưởng nguồn file này.`;
+    listEl.classList.add("hidden");
+    listEl.innerHTML = "";
+    footerEl.innerHTML = `
+      <button type="button" class="btn-secondary" id="pdAbuseCancelBtn">Huỷ</button>
+      <button type="button" class="btn-primary" id="pdAbuseConfirmBtn">Vẫn tải và mở</button>
+    `;
+    document.getElementById("pdAbuseCancelBtn").onclick = closeModal;
+    document.getElementById("pdAbuseConfirmBtn").onclick = () => {
+      const nextRes = { ...(prevResolutions || {}) };
+      warnings.forEach((w) => {
+        if (w.file_id) nextRes[w.file_id] = "acknowledge_abuse";
+      });
+      closeModal();
+      openInEditor(items, resolvedAccountEmail, nextRes, handoffId);
+    };
+    modal.classList.remove("hidden");
+  }
+
   async function openInEditor(items, accountEmail = "", resolutions = null, handoffId = "") {
     const list = Array.isArray(items) ? items.filter(Boolean) : items ? [items] : [];
     if (!list.length) return { ok: false, error: "Chưa chọn ảnh nào." };
     const api = window.pywebview?.api;
     if (!api?.gallery_open_in_editor) return { ok: false, error: "Bridge chưa sẵn sàng." };
 
+    const resolvedAccountEmail = String(accountEmail || _ctx?.getLastAuthEmail?.() || "").trim().toLowerCase();
     const curStack = _ctx?.getExpStack?.() || [];
     const curFolder = curStack[curStack.length - 1] || { id: "root", name: "My Drive" };
     const normalized = list.map((it) => ({
@@ -1528,13 +1580,17 @@
     try {
       const res = await api.gallery_open_in_editor(
         normalized,
-        accountEmail || _ctx?.getLastAuthEmail?.() || "",
+        resolvedAccountEmail,
         resolutions,
         handoffId
       );
-      ensureEditorProgressToast().classList.add("hidden");
+      hideEditorProgressToastFor(res?.handoff_id || handoffId);
       if (res && res.status === "conflict" && Array.isArray(res.conflicts) && res.conflicts.length) {
-        openEditConflictModal(res.conflicts, normalized, accountEmail, res.handoff_id || "");
+        openEditConflictModal(res.conflicts, normalized, resolvedAccountEmail, res.handoff_id || "");
+        return res;
+      }
+      if (res && res.status === "abuse_warning" && Array.isArray(res.abuse_warnings) && res.abuse_warnings.length) {
+        openAbuseConfirmModal(res.abuse_warnings, normalized, resolvedAccountEmail, resolutions, res.handoff_id || handoffId);
         return res;
       }
       if (res && !res.ok && !res.cancelled && res.error) {
@@ -1542,7 +1598,7 @@
       }
       return res;
     } catch (err) {
-      ensureEditorProgressToast().classList.add("hidden");
+      hideEditorProgressToastFor(handoffId);
       showToast(`Lỗi mở Editor: ${err?.message || err}`, "warn");
       return { ok: false, error: String(err) };
     }
@@ -1697,7 +1753,7 @@
       if (res && res.ok === false && res.error) {
         showToast(res.error, "warn");
       }
-      if (statsLabel && res && res.ok !== false) {
+      if (statsLabel && res && typeof res.used_bytes === "number") {
         statsLabel.textContent = formatEditCacheStats(res);
       }
     });
