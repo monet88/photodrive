@@ -2747,16 +2747,14 @@ function openExpNameModal({ title, label, initialValue = "", selectStem = false,
     $("expNameConfirmBtn").textContent = confirmLabel || "Xác nhận";
     input.value = initialValue || "";
     modal.classList.remove("hidden");
-    requestAnimationFrame(() => {
-      input.focus();
-      if (selectStem && input.value.includes(".")) {
-        const dotIdx = input.value.lastIndexOf(".");
-        if (dotIdx > 0) input.value ? input.setSelectionRange(0, dotIdx) : null;
-        else input.select();
-      } else {
-        input.select();
-      }
-    });
+    input.focus();
+    if (selectStem && input.value.includes(".")) {
+      const dotIdx = input.value.lastIndexOf(".");
+      if (dotIdx > 0) input.setSelectionRange(0, dotIdx);
+      else input.select();
+    } else {
+      input.select();
+    }
   });
 }
 
