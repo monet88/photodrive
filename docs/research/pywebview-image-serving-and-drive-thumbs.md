@@ -2,8 +2,8 @@
 
 > **Ticket**: `monet88/photodrive#3` (`wayfinder:research`)
 > **Primary sources audited**:
-> - `hoangdiep99/DriveFlow` (`main` @ `8d2b6abba940`): `main.py`, `requirements.txt`, `core/config.py`, `core/drive_auth.py`, `core/uploader.py`, `ui/app.js`, `ui/index.html`, `tests/test_core.py`, `build/build_win.bat`, `build/build_mac.sh`, `build/installer.iss`, `.github/workflows/build.yml`, `README_MAC.md`
-> - `Tpdriver-app/TPDriver` (`main` @ `c4bbb83bcb52`): `tpdriver/drive.py`, `tpdriver/system.py`
+> - `DriveFlow` (`main` @ `8d2b6abba940`): `main.py`, `requirements.txt`, `core/config.py`, `core/drive_auth.py`, `core/uploader.py`, `ui/app.js`, `ui/index.html`, `tests/test_core.py`, `build/build_win.bat`, `build/build_mac.sh`, `build/installer.iss`, `.github/workflows/build.yml`, `README_MAC.md`
+> - `TPDriver` (`main` @ `c4bbb83bcb52`): `tpdriver/drive.py`, `tpdriver/system.py`
 > - `r0x0r/pywebview` (tags `5.4`, `6.2.1`, and `master` / upcoming `7.0`): `webview/__init__.py`, `webview/http.py`, `webview/window.py`, `webview/util.py`, `webview/platforms/cocoa.py`, `webview/platforms/edgechromium.py`, `docs/guide/migration.md`
 > - Official platform docs: Apple Developer Documentation (ATS / `NSAppTransportSecurity` / `NSAllowsLocalNetworking` / `NSExceptionDomains`), Microsoft Learn (WebView2 local content & flags), MDN (Mixed Content / Secure Contexts), Google Drive API v3 Reference & Guides, Google Drive Help, Google Cloud App Engine Images API / Google Photos API docs, macOS `open(1)` man page, Adobe HelpX.
 
@@ -21,7 +21,7 @@
 
 ### 1.1 How `DriveFlow` Currently Boots `pywebview`
 
-Primary source inspection of `hoangdiep99/DriveFlow@8d2b6abba940`:
+Primary source inspection of `DriveFlow@8d2b6abba940`:
 
 - **Resource resolution (`main.py:41-45`)**: `get_resource_base()` returns `Path(sys._MEIPASS)` when `getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")`, otherwise `Path(__file__).resolve().parent`.
 - **Window creation (`main.py:1267-1287`)**:
@@ -150,7 +150,7 @@ Verified directly against Google Drive API v3 REST Resource: `files` (`https://d
 
 - **Credentialed fetching (`Authorization: Bearer`)**:
   - Official Drive API v3 docs explicitly require a credentialed request for non-public files (`files` reference above) and explicitly recommend a **proxy server** due to CORS.
-  - Proven in `Tpdriver-app/TPDriver@c4bbb83bcb52` (`tpdriver/drive.py:116-124, 138-140, 266-269`): `DriveClient.thumbnail_bytes()` issues `requests.Session.request("GET", link, headers={"Authorization": f"Bearer {token}", ...})` (also forwarding `X-Goog-Drive-Resource-Keys` when present), refreshing once on `401`.
+  - Proven in `TPDriver@c4bbb83bcb52` (`tpdriver/drive.py:116-124, 138-140, 266-269`): `DriveClient.thumbnail_bytes()` issues `requests.Session.request("GET", link, headers={"Authorization": f"Bearer {token}", ...})` (also forwarding `X-Goog-Drive-Resource-Keys` when present), refreshing once on `401`.
   - Even though some fresh `lh*.googleusercontent.com` URLs contain signed capability paths that happen to load unauthenticated, private Google Docs (`docs.google.com/feeds/vt`), domain-restricted Workspace files, and localhost/file-origin WebView requests return `403`/`404` or fail CORS without server-side Bearer auth. Always fetch from Python using `DriveAuthManager.get_access_token_for_account(email)` (`DriveFlow/core/drive_auth.py:330-334`) with a thread-local `requests.Session` connection pool.
 - **Expiry duration & HTTP error codes**:
   - Google's official docs state only *"Typically lasts on the order of hours"* (no guaranteed SLA; ~6–8 hours is commonly observed in practice, never hardcode an assumption that links live 8 hours).
@@ -185,7 +185,7 @@ Verified directly against Google Drive API v3 REST Resource: `files` (`https://d
 
 ## 3. macOS CI, Packaging, and Local Editor Handoff Constraints
 
-### 3.1 Audit of `DriveFlow` CI & Build Scripts (`hoangdiep99/DriveFlow@8d2b6abba940`)
+### 3.1 Audit of `DriveFlow` CI & Build Scripts (`DriveFlow@8d2b6abba940`)
 
 | File | Verified Current State | Gaps / Required Fixes |
 | --- | --- | --- |

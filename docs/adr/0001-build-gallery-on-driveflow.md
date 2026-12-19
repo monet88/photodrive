@@ -1,11 +1,11 @@
 # Build the Gallery on DriveFlow instead of TPDriver
 
-We build the team photo gallery by extending `hoangdiep99/DriveFlow` (Python + `pywebview`) rather than `Tpdriver-app/TPDriver` (Python + `PySide6`). `DriveFlow` already provides a studio-grade dark UI, 8 responsive Explorer grid layouts, incremental batch rendering, and a working Studio Lightbox, cutting delivery effort by more than half while giving the photography team a polished interface from day one.
+We build the team photo gallery by extending `DriveFlow` (Python + `pywebview`) rather than `TPDriver` (Python + `PySide6`). `DriveFlow` already provides a studio-grade dark UI, 8 responsive Explorer grid layouts, incremental batch rendering, and a working Studio Lightbox, cutting delivery effort by more than half while giving the photography team a polished interface from day one.
 
 ## Considered Options
 
-- **Extend `Tpdriver-app/TPDriver` (PySide6)**: Cleaner 15-file codebase with built-in Bearer-authenticated `thumbnail_bytes`, disk cache folder, Undo Trash, and auto-copy share link, but uses plain Qt Fusion styling and has no Lightbox; reaching studio-grade polish would require custom Qt item delegates, full stylesheet work, and a ground-up Lightbox widget.
-- **Extend `hoangdiep99/DriveFlow` (chosen)**: Ships polished UI and Lightbox already, with macOS `.dmg` GitHub Actions packaging in place.
+- **Extend `TPDriver` (PySide6)**: Cleaner 15-file codebase with built-in Bearer-authenticated `thumbnail_bytes`, disk cache folder, Undo Trash, and auto-copy share link, but uses plain Qt Fusion styling and has no Lightbox; reaching studio-grade polish would require custom Qt item delegates, full stylesheet work, and a ground-up Lightbox widget.
+- **Extend `DriveFlow` (chosen)**: Ships polished UI and Lightbox already, with macOS `.dmg` GitHub Actions packaging in place.
 
 ## Consequences
 

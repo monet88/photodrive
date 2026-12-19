@@ -14,17 +14,17 @@ AppId={{8E6B3A42-9D1C-4B7E-A915-7C2E4F1D6B80}}
 AppName=DriveFlow
 AppVersion={#MyAppVersion}
 AppVerName=DriveFlow v{#MyAppVersion}
-AppPublisher=Hoàng Điệp · DriveFlow
-AppPublisherURL=https://hoangdiep99.github.io/DriveFlow/
-AppSupportURL=https://www.facebook.com/HoangdiepLN
-AppUpdatesURL=https://hoangdiep99.github.io/DriveFlow/
-AppCopyright=Copyright © 2026 Hoàng Điệp (DriveFlow)
+AppPublisher=PhotoDrive
+AppPublisherURL=https://github.com/monet88/photodrive
+AppSupportURL=https://github.com/monet88/photodrive/issues
+AppUpdatesURL=https://github.com/monet88/photodrive/releases
+AppCopyright=Copyright © 2026 PhotoDrive
 VersionInfoVersion={#MyAppVersion}.0
-VersionInfoCompany=Hoàng Điệp · DriveFlow
+VersionInfoCompany=PhotoDrive
 VersionInfoDescription=Bộ cài đặt DriveFlow - Tải & Quản lý Google Drive tốc độ cao
 VersionInfoProductName=DriveFlow
 VersionInfoProductVersion={#MyAppVersion}
-VersionInfoCopyright=Copyright © 2026 Hoàng Điệp (DriveFlow)
+VersionInfoCopyright=Copyright © 2026 PhotoDrive
 DefaultDirName={autopf}\DriveFlow
 DefaultGroupName=DriveFlow
 DisableWelcomePage=no
@@ -83,13 +83,13 @@ ButtonBrowse=&Chọn...
 ButtonWizardBrowse=&Duyệt thư mục...
 ButtonNewFolder=&Tạo thư mục mới
 ClickNext=Bấm Tiếp tục để đi tiếp, hoặc Huỷ bỏ để thoát cài đặt.
-BeveledLabel=DriveFlow · Hoàng Điệp
+BeveledLabel=PhotoDrive
 BrowseDialogTitle=Chọn thư mục cài đặt
 BrowseDialogLabel=Chọn thư mục bên dưới rồi bấm Đồng ý.
 NewFolderName=Thư mục mới
 
 WelcomeLabel1=Chào mừng đến với [name]
-WelcomeLabel2=Trình cài đặt sẽ đưa [name/ver] lên máy tính của bạn.%n%n• Tải nguyên cấu trúc thư mục Drive — không nén ZIP, không sót file%n• Explorer 2 khung: kéo thả, dán Ctrl+V, chọn nhiều file Ctrl / Shift%n• Chống mất điện, kiểm tra MD5 & tự cập nhật 1 chạm%n%nPhát triển bởi Hoàng Điệp · Miễn phí 100%
+WelcomeLabel2=Trình cài đặt sẽ đưa [name/ver] lên máy tính của bạn.%n%n• Tải nguyên cấu trúc thư mục Drive — không nén ZIP, không sót file%n• Explorer 2 khung: kéo thả, dán Ctrl+V, chọn nhiều file Ctrl / Shift%n• Chống mất điện, kiểm tra MD5 & tự cập nhật 1 chạm%n%nMiễn phí 100%
 
 WizardInfoBefore=Thông tin ứng dụng & Tính năng
 InfoBeforeLabel=Tìm hiểu thông tin, tính năng nổi bật và cam kết bảo mật của DriveFlow.
@@ -160,7 +160,7 @@ Source: "{#MyAppSource}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdir
 
 [Icons]
 Name: "{autoprograms}\DriveFlow"; Filename: "{app}\DriveFlow.exe"; AppUserModelID: "PhotoDrive.Gallery"
-Name: "{autoprograms}\Trang chủ DriveFlow"; Filename: "https://hoangdiep99.github.io/DriveFlow/"
+Name: "{autoprograms}\Trang chủ DriveFlow"; Filename: "https://github.com/monet88/photodrive"
 Name: "{autoprograms}\Gỡ cài đặt DriveFlow"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\DriveFlow"; Filename: "{app}\DriveFlow.exe"; Tasks: desktopicon
 
@@ -179,14 +179,14 @@ procedure WebsiteLinkClick(Sender: TObject);
 var
   ErrorCode: Integer;
 begin
-  ShellExec('open', 'https://hoangdiep99.github.io/DriveFlow/', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+  ShellExec('open', 'https://github.com/monet88/photodrive', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
 
 procedure InitializeWizard;
 begin
   WebsiteLinkLabel := TNewStaticText.Create(WizardForm);
   WebsiteLinkLabel.Parent := WizardForm;
-  WebsiteLinkLabel.Caption := 'Trang chủ: hoangdiep99.github.io/DriveFlow';
+  WebsiteLinkLabel.Caption := 'github.com/monet88/photodrive';
   WebsiteLinkLabel.Font.Style := [fsUnderline];
   WebsiteLinkLabel.Font.Color := clHotLight;
   WebsiteLinkLabel.Cursor := crHand;

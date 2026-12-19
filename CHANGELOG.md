@@ -52,7 +52,7 @@ First official release of **PhotoDrive Gallery**, extending the `DriveFlow` base
 
 ### Security & Reliability
 
-- **Wave 1 Safety Gate**: Disabled the upstream `hoangdiep99/DriveFlow` auto-updater and external download telemetry (`core/updater.py`, `main.py`, `ui/app.js`) so upstream releases cannot overwrite PhotoDrive.
+- **Wave 1 Safety Gate**: Disabled the upstream `upstream DriveFlow` auto-updater and external download telemetry (`core/updater.py`, `main.py`, `ui/app.js`) so upstream releases cannot overwrite PhotoDrive.
 - **Hardened Loopback & Filesystem Boundaries**: Timing-safe loopback token validation (`hmac.compare_digest`), symlink and path-traversal containment across Pixel Cache and Edit Cache, and Base64-encoded PowerShell / escaped AppleScript toast payloads.
 - **Resilient Auth & Retry Policy**: Per-account OAuth token locking (`core/drive_auth.py`) and unified Drive/HTTP retry policies (`core/retry.py`).
 

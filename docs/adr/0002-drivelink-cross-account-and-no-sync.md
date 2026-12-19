@@ -1,6 +1,6 @@
 # Keep Cross-Account Copy in DriveLink-Desktop and cut two-way sync permanently
 
-Cross-account server-side copying remains in `Quhuy007/DriveLink-Desktop` (Windows, C#/.NET 10) rather than being rebuilt or actively maintained inside the gallery app, and two-way folder/file synchronization is permanently out of scope. Local editing is strictly one-way **Local Editor Handoff** (download original to **Edit Cache** and launch editor); photographers upload exported results explicitly when ready.
+Cross-account server-side copying remains in `DriveLink-Desktop` (Windows, C#/.NET 10) rather than being rebuilt or actively maintained inside the gallery app, and two-way folder/file synchronization is permanently out of scope. Local editing is strictly one-way **Local Editor Handoff** (download original to **Edit Cache** and launch editor); photographers upload exported results explicitly when ready.
 
 ## Considered Options
 

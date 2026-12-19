@@ -17,12 +17,12 @@ Review-time judgement calls for `code-review` and `ponytail-review`. Mechanical 
 
 - **No cross-setting clobbering**: Toggling one setting (e.g., Clipboard Watch) must preserve independent user opt-outs (`auto_copy_share_link`).
 - **CI permissions & secrets**: Keep workflow-level `permissions: contents: read`; restrict `contents: write` and release/OAuth secrets to trusted tag/release jobs (`refs/tags/v*` or explicit `workflow_dispatch`), never PRs.
-- **Upstream auto-updater**: Keep `hoangdiep99/DriveFlow` auto-updater and external telemetry disabled (`tests/test_t11_foundation.py`).
+- **Upstream auto-updater**: Keep `upstream DriveFlow` auto-updater and external telemetry disabled (`tests/test_t11_foundation.py`).
 - **Frozen seam**: Keep `core/transfer.py` untouched (`ADR-0002`).
 
 ## 4. Release Gating
 
-- Never promote a GitHub Release or upload to Cloudflare R2 before all checks in `docs/mac-release-smoke-test.md` are verified on real macOS. `v*` tags stage Draft Releases only.
+- Never promote a GitHub Release before all checks in `docs/mac-release-smoke-test.md` are verified on real macOS. `v*` tags stage Draft Releases only.
 
 ## 5. Test Fidelity & Windows Live Probes
 

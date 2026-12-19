@@ -1,6 +1,6 @@
 # PhotoDrive Gallery
 
-Photo gallery extension built on `hoangdiep99/DriveFlow` for an internal photography and retouching team browsing, inspecting, and managing Google Drive image folders.
+Photo gallery extension built on `DriveFlow` for an internal photography and retouching team browsing, inspecting, and managing Google Drive image folders.
 
 ## Language
 

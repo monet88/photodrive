@@ -1,6 +1,6 @@
 # DriveFlow Explorer, Lightbox, and Modular Extension Seams
 
-Primary-source architecture research for Wayfinder ticket [#2](https://github.com/monet88/photodrive/issues/2), inspecting the exact source code of `hoangdiep99/DriveFlow`, `Tpdriver-app/TPDriver`, and `k4z3x0r/GDrive_Turbo_Copy`.
+Primary-source architecture research for Wayfinder ticket [#2](https://github.com/monet88/photodrive/issues/2), inspecting the exact source code of `DriveFlow`, `TPDriver`, and `GDrive_Turbo_Copy`.
 
 ## Current Live Seam Map (Symbol-Keyed)
 
@@ -17,9 +17,9 @@ _Sections 1–6 below record the pre-v1.0.0 baseline audit; line numbers in `ui/
 
 | Repo | Commit SHA | Files Inspected |
 | :--- | :--- | :--- |
-| `hoangdiep99/DriveFlow` | `8d2b6abba940` | `main.py`, `ui/index.html`, `ui/app.js`, `ui/styles.css`, `core/uploader.py`, `core/config.py`, `core/downloader.py`, `core/cleaner.py`, `core/drive_auth.py`, `build/build_win.bat`, `build/build_mac.sh`, `build/installer.iss`, `.github/workflows/build.yml`, `requirements.txt` |
-| `Tpdriver-app/TPDriver` | `c4bbb83bcb52` | `tpdriver/ui/main_window.py`, `tpdriver/drive.py`, `tpdriver/system.py`, `tpdriver/ui/drive_pane.py`, `requirements.txt` |
-| `k4z3x0r/GDrive_Turbo_Copy` | `19ce07778294` | `src/gdrive_turbo_copy/pacer.py`, `src/gdrive_turbo_copy/retry.py`, `pyproject.toml` |
+| `DriveFlow` | `8d2b6abba940` | `main.py`, `ui/index.html`, `ui/app.js`, `ui/styles.css`, `core/uploader.py`, `core/config.py`, `core/downloader.py`, `core/cleaner.py`, `core/drive_auth.py`, `build/build_win.bat`, `build/build_mac.sh`, `build/installer.iss`, `.github/workflows/build.yml`, `requirements.txt` |
+| `TPDriver` | `c4bbb83bcb52` | `tpdriver/ui/main_window.py`, `tpdriver/drive.py`, `tpdriver/system.py`, `tpdriver/ui/drive_pane.py`, `requirements.txt` |
+| `GDrive_Turbo_Copy` | `19ce07778294` | `src/gdrive_turbo_copy/pacer.py`, `src/gdrive_turbo_copy/retry.py`, `pyproject.toml` |
 
 ## Executive Verdict
 
@@ -230,9 +230,9 @@ Every new feature maps cleanly to a small, explicit hook contract (`window.Photo
 
 ## 5. Full-File Audit Addendum (`ui/app.js` L1–5342, `core/updater.py`, `TPDriver`, `DriveLink-Desktop`)
 
-Additional verified constraints discovered by auditing all 5,342 lines of `DriveFlow:ui/app.js`, `DriveFlow:core/updater.py`, `Tpdriver-app/TPDriver@c4bbb83bcb52`, and `Quhuy007/DriveLink-Desktop@5a873a37946f`:
+Additional verified constraints discovered by auditing all 5,342 lines of `DriveFlow:ui/app.js`, `DriveFlow:core/updater.py`, `TPDriver@c4bbb83bcb52`, and `DriveLink-Desktop@5a873a37946f`:
 
-1. **Upstream auto-updater overwrite hazard (`DriveFlow:core/updater.py:22-25`, `ui/app.js:3239-3285`)**: `triggerFocusUpdateCheck()` polls `check_updates_quiet()` every 45 s on window focus/visibility against `hoangdiep99/DriveFlow` GitHub releases, an R2 mirror, and an external download counter (`driveflow-counter.diephoang1295-801.workers.dev`). Disable or retarget `core/updater.py` and `#updateWebBtn` (`ui/app.js:3267`) so stock `DriveFlow` updates never overwrite PhotoDrive or send telemetry externally.
+1. **Upstream auto-updater overwrite hazard (`DriveFlow:core/updater.py:22-25`, `ui/app.js:3239-3285`)**: `triggerFocusUpdateCheck()` polls `check_updates_quiet()` every 45 s on window focus/visibility against `DriveFlow` GitHub releases, an R2 mirror, and an external download counter (`driveflow-counter` worker). Disable or retarget `core/updater.py` and `#updateWebBtn` (`ui/app.js:3267`) so stock `DriveFlow` updates never overwrite PhotoDrive or send telemetry externally.
 2. **No standalone cross-account copy tab (`DriveFlow:ui/index.html:78-80,158,260-264,309`, `ui/app.js:4220,4613-4625,4872-5047,5190,5252`)**: `DriveFlow` only has 3 tabs (`download`, `explorer`, `cleaner`). Legacy cross-account transfers live inside Dual-pane Explorer via the 4 center bridge buttons, Dual-pane context-menu transfer items (`L4613-4625`), cross-pane drag (`L4872-5047`), and `#transferQueueWrap` (`L5252`). Hiding transfer controls (while preserving Dual-pane browsing) avoids both contradicting US #14 and blanking Explorer when `exp_view_layout === "dual"` is persisted (`L1092, L4220`).
 3. **Additional virtualizer, scroll-reset & Dual-pane couplings (`ui/app.js`)**:
    - Guard/bypass `appendExplorerBatch()` on `#explorerList` scroll (`L1856`) and arrow navigation (`L2502`), replace DOM-measuring `getExplorerGridColumns()` (`L1880-1893`) with virtualizer geometry, and route `handleExplorerItemAdded` (`L1684-1768`), `markItemSharedInUi` (`L1515`), `renameExpItem` (`L3087-3089`), `trashExpItem` (`L3098`), and `upload_jobs` completion (`L167`) away from full `renderExplorerItems()` / `refreshExplorerAll()` resets.
@@ -243,7 +243,7 @@ Additional verified constraints discovered by auditing all 5,342 lines of `Drive
 4. **`TPDriver` reuse nuances (`tpdriver/drive.py`, `fsutil.py`, `transfers.py`)**:
    - Adopt Unicode NFC normalization, reserved Windows device-name checks (including `"CON .jpg"`), and 200-byte UTF-8 clamping from `fsutil.py:10-64` (fixing its post-truncation re-check gap), and adopt `transfers.py:950-962`'s recording of existing Drive IDs on `skip_same`.
    - Do **not** copy `drive.py:116-124`'s global `X-Goog-Drive-Resource-Keys` header injection onto CDN requests (scope per-file to Drive API calls only), and never pass `\\?\` extended paths to `explorer /select,` or GUI editors.
-5. **`DriveLink-Desktop` real Windows install & single-instance contract (`Quhuy007/DriveLink-Desktop@5a873a37946f`)**:
+5. **`DriveLink-Desktop` real Windows install & single-instance contract (`DriveLink-Desktop@5a873a37946f`)**:
    - Primary Velopack installer (`scripts/Build-UpdateRelease.ps1:18`, `--packId QuangHuy.DriveLink --mainExe DriveLink.exe`) installs to **`%LOCALAPPDATA%\QuangHuy.DriveLink\current\DriveLink.exe`**; Startup registry stores `"<exe>" --background` at `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `DriveLink.QuangHuy` (`Services/StartupRegistration.cs:6-7,13,20`). `%LOCALAPPDATA%\DriveLink\` is DriveLink's **user data folder** (`pending-grants.dat`, `accounts.dat`), not its install directory.
    - `App.xaml.cs:35-43` uses single-instance mutex `Local\DriveLink.QuangHuy.<UserName>` + `Show` event to safely raise an existing/tray-hidden window (`ShowFromTray()`). Confirmed zero folder/file/job handoff CLI args (only internal flags `--background`, `--ui-preview*`, `--lite`, `--light`, `--dark`).
 
@@ -251,7 +251,7 @@ Additional verified constraints discovered by auditing all 5,342 lines of `Drive
 
 ## 6. Full Python Backend & Secondary-File Audit Addendum (`core/cleaner.py`, `core/downloader.py`, `core/drive_auth.py`, `core/config.py`, `core/notifier.py`, `core/uploader.py`, `main.py`, `DriveLink-Desktop`)
 
-Verified directly against all remaining Python modules of `hoangdiep99/DriveFlow@8d2b6abba940` (imported on `monet88/photodrive` `main` @ `9c1df7c`) and `Quhuy007/DriveLink-Desktop@5a873a37946f` (`Services/CrossBatch.cs`, `Ui/ThemeChoice.cs`):
+Verified directly against all remaining Python modules of `DriveFlow@8d2b6abba940` (imported on `monet88/photodrive` `main` @ `9c1df7c`) and `DriveLink-Desktop@5a873a37946f` (`Services/CrossBatch.cs`, `Ui/ThemeChoice.cs`):
 
 1. **`pywebview 6.x` removed dialog constants (`main.py:175,285,473,1057,1067`)**: `pywebview 6.0` removed `webview.OPEN_DIALOG`, `webview.FOLDER_DIALOG`, and `webview.SAVE_DIALOG` in favor of `webview.FileDialog.{OPEN,FOLDER,SAVE}`. Under `pywebview>=5.0,<7.0` (which installs 6.x on Python 3.13 CI), every existing and new file/folder picker will raise `AttributeError` unless routed through a 5.x/6.x compatibility helper normalizing `FileDialog` enum + `str | tuple[str]` returns.
 2. **`DriveAuthManager` 8-hour & concurrency bugs (`core/drive_auth.py:172-199,330-391`)**:
