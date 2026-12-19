@@ -1188,6 +1188,46 @@
     return cleaned || "default";
   }
 
+  let _thumbErrorBound = false;
+
+  function isSafeHttpsUrl(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return false;
+    try {
+      const parsed = new URL(text);
+      return parsed.protocol === "https:";
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function ensureThumbErrorListener() {
+    if (_thumbErrorBound || typeof document === "undefined") return;
+    _thumbErrorBound = true;
+    // Capture phase is required because <img> error events do not bubble.
+    document.addEventListener(
+      "error",
+      (event) => {
+        const target = event && event.target;
+        if (target && target.tagName === "IMG" && target.dataset.pdThumb === "1") {
+          onThumbError(target);
+        }
+      },
+      true
+    );
+  }
+
+  function cancelPendingProxyFetches() {
+    try {
+      const call = window.pywebview?.api?.gallery_cancel_pending?.();
+      if (call && typeof call.catch === "function") {
+        call.catch(() => {});
+      }
+    } catch (_err) {
+      // Ignore bridge teardown errors
+    }
+  }
+
   function buildProxyImageUrl(it, size = 400, accountEmail = "") {
     if (!it || !it.id) return "";
     const proxy = _state && _state.gallery_proxy;
@@ -1196,7 +1236,7 @@
       const ver = it.thumbnailVersion || it.modifiedTimeRaw || "";
       return `${proxy.base_url}/v1/${encodeURIComponent(proxy.token)}/img/${encodeURIComponent(acct)}/${encodeURIComponent(it.id)}?s=${Number(size) || 400}&v=${encodeURIComponent(ver)}`;
     }
-    return it.thumbnailLink || "";
+    return isSafeHttpsUrl(it.thumbnailLink) ? it.thumbnailLink : "";
   }
 
   function isImageLikeItem(it) {
@@ -1213,8 +1253,10 @@
     if (it.thumbnailLink || (it.from_cache && isImageLikeItem(it))) {
       const cls = isSmall ? "details-thumb" : "exp-thumb-img";
       const src = buildProxyImageUrl(it, 400, accountEmail);
-      // Omit crossorigin so no-CORS <img> loads succeed from file:// on WebView2 and WKWebView.
-      return `<img src="${escapeHtml(src)}" class="${cls}" data-file-id="${escapeHtml(it.id)}" data-account="${escapeHtml(accountEmail || "")}" data-small="${isSmall ? "1" : "0"}" draggable="false" loading="lazy" onerror="window.PhotoDriveHooks?.onThumbError?.(this)" />`;
+      if (src) {
+        // Omit crossorigin so no-CORS <img> loads succeed from file:// on WebView2 and WKWebView.
+        return `<img src="${escapeHtml(src)}" class="${cls}" data-pd-thumb="1" data-file-id="${escapeHtml(it.id)}" data-account="${escapeHtml(accountEmail || "")}" data-small="${isSmall ? "1" : "0"}" draggable="false" loading="lazy" referrerpolicy="no-referrer" />`;
+      }
     }
     return isSmall
       ? `<span class="pd-no-thumb pd-no-thumb-placeholder" style="font-size:16px;">📄</span>`
@@ -1785,6 +1827,7 @@
     if (_ctx && typeof _ctx.registerModal === "function") {
       _registeredModals.forEach((id) => _ctx.registerModal(id));
     }
+    ensureThumbErrorListener();
     ensureUndoToastEl();
     mountPixelCacheSettings();
     refreshPixelCacheStats();
@@ -1911,6 +1954,7 @@
     } else if (newEmail !== "__connected__") {
       _state.auth.email = String(newEmail);
     }
+    cancelPendingProxyFetches();
     // Keep _undoState intact across account switches so Undo restores on the originating account.
     if (_ctx?.getLightboxState?.()?.open) {
       _ctx?.closeStudioLightbox?.();
@@ -2121,7 +2165,7 @@
     });
   }
 
-  function abortLightboxPrefetch() {
+  function abortLightboxPrefetch(opts = null) {
     if (_lbPrefetchTimer) {
       clearTimeout(_lbPrefetchTimer);
       _lbPrefetchTimer = null;
@@ -2132,10 +2176,13 @@
       pre.src = "";
     }
     _lbPrefetchImgs = [];
+    if (!opts || opts.cancelBackend !== false) {
+      cancelPendingProxyFetches();
+    }
   }
 
   function scheduleLightboxPrefetch(seq) {
-    abortLightboxPrefetch();
+    abortLightboxPrefetch({ cancelBackend: false });
     const lb = _ctx?.getLightboxState?.();
     const items = lb?.items || [];
     if (items.length <= 1) return;

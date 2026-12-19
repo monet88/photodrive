@@ -269,8 +269,23 @@ def test_pixel_cache_singleflight_six_worker_cap_and_cancel_pending(tmp_path: Pa
             self.content = content
             self.headers = {"Content-Type": ctype}
 
+        def iter_content(self, chunk_size: int = 65536):
+            if self.content:
+                yield self.content
+
+        def close(self) -> None:
+            pass
+
     class _FakeSession:
-        def get(self, url: str, headers: dict[str, str] | None = None, timeout: int = 15, params: Any = None) -> _FakeResp:
+        def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            timeout: int = 15,
+            params: Any = None,
+            stream: bool = False,
+            allow_redirects: bool = True,
+        ) -> _FakeResp:
             nonlocal active_count, max_active
             with active_lock:
                 active_count += 1
@@ -288,7 +303,7 @@ def test_pixel_cache_singleflight_six_worker_cap_and_cancel_pending(tmp_path: Pa
     try:
         items = [
             {
-                "id": f"f-{i}",
+                "id": f"file-item-{i:04d}",
                 "thumbnailLink": f"https://lh3.googleusercontent.com/t-{i}=s220",
                 "modifiedTimeRaw": "2026-12-10T10:00:00Z",
             }
@@ -296,10 +311,13 @@ def test_pixel_cache_singleflight_six_worker_cap_and_cancel_pending(tmp_path: Pa
         ]
         server.register_items(items, account_email="user@example.com")
 
-        # 1. Singleflight: 8 concurrent requests for f-0 -> 1 upstream fetch
+        # 1. Singleflight: 8 concurrent requests for file-item-0000 -> 1 upstream fetch
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(
-                pool.map(lambda _: server.resolve_image("user@example.com", "f-0", "2026-12-10T10:00:00Z", 400), range(8))
+                pool.map(
+                    lambda _: server.resolve_image("user@example.com", "file-item-0000", "2026-12-10T10:00:00Z", 400),
+                    range(8),
+                )
             )
         assert all(st == 200 for st, _ in results)
         assert calls_by_url["https://lh3.googleusercontent.com/t-0=s400"] == 1
@@ -308,7 +326,9 @@ def test_pixel_cache_singleflight_six_worker_cap_and_cancel_pending(tmp_path: Pa
         with ThreadPoolExecutor(max_workers=11) as pool:
             res_many = list(
                 pool.map(
-                    lambda idx: server.resolve_image("user@example.com", f"f-{idx}", "2026-12-10T10:00:00Z", 400),
+                    lambda idx: server.resolve_image(
+                        "user@example.com", f"file-item-{idx:04d}", "2026-12-10T10:00:00Z", 400
+                    ),
                     range(1, 12),
                 )
             )
@@ -320,7 +340,7 @@ def test_pixel_cache_singleflight_six_worker_cap_and_cancel_pending(tmp_path: Pa
         server.register_items(
             [
                 {
-                    "id": "f-cancel",
+                    "id": "file-cancel-01",
                     "thumbnailLink": "https://lh3.googleusercontent.com/t-cancel=s220",
                     "modifiedTimeRaw": "2026-12-10T10:00:00Z",
                 }
@@ -331,7 +351,7 @@ def test_pixel_cache_singleflight_six_worker_cap_and_cancel_pending(tmp_path: Pa
         timer = threading.Timer(0.05, server.cancel_pending)
         timer.start()
         try:
-            st, _ = server.resolve_image("user@example.com", "f-cancel", "2026-12-10T10:00:00Z", 400)
+            st, _ = server.resolve_image("user@example.com", "file-cancel-01", "2026-12-10T10:00:00Z", 400)
         finally:
             timer.cancel()
         assert time.monotonic() - t0 < 1.0
@@ -356,6 +376,13 @@ def test_pixel_cache_resource_key_isolation_8h_expiry_hydration_and_negative_cac
             self.content = content
             self.headers = {"Content-Type": ctype}
 
+        def iter_content(self, chunk_size: int = 65536):
+            if self.content:
+                yield self.content
+
+        def close(self) -> None:
+            pass
+
     class _FakeSession:
         def get(
             self,
@@ -363,22 +390,24 @@ def test_pixel_cache_resource_key_isolation_8h_expiry_hydration_and_negative_cac
             headers: dict[str, str] | None = None,
             timeout: int = 15,
             params: dict[str, str] | None = None,
+            stream: bool = False,
+            allow_redirects: bool = True,
         ) -> _FakeResp:
             hdrs = dict(headers or {})
             requests_log.append((url, hdrs))
-            if url == "https://www.googleapis.com/drive/v3/files/exp-1":
+            if url == "https://www.googleapis.com/drive/v3/files/exp-0000001":
                 return _FakeResp(
                     200,
                     json.dumps({"thumbnailLink": "https://lh3.googleusercontent.com/fresh-1=s220"}).encode(),
                     "application/json",
                 )
-            if url == "https://www.googleapis.com/drive/v3/files/cached-jpg":
+            if url == "https://www.googleapis.com/drive/v3/files/cached-jpg-01":
                 return _FakeResp(
                     200,
                     json.dumps({"thumbnailLink": "https://lh3.googleusercontent.com/hydrated=s220"}).encode(),
                     "application/json",
                 )
-            if url == "https://www.googleapis.com/drive/v3/files/dead-1":
+            if url == "https://www.googleapis.com/drive/v3/files/dead-000001":
                 return _FakeResp(200, json.dumps({"thumbnailLink": ""}).encode(), "application/json")
             if "expired-1" in url:
                 return _FakeResp(403, b"expired url", "text/plain")
@@ -398,13 +427,13 @@ def test_pixel_cache_resource_key_isolation_8h_expiry_hydration_and_negative_cac
         server.register_items(
             [
                 {
-                    "id": "exp-1",
+                    "id": "exp-0000001",
                     "thumbnailLink": "https://lh3.googleusercontent.com/expired-1=s220",
                     "modifiedTimeRaw": "2026-12-10T10:00:00Z",
                     "resourceKey": "rk-exp",
                 },
                 {
-                    "id": "cached-jpg",
+                    "id": "cached-jpg-01",
                     "name": "DSC0001.JPG",
                     "mimeType": "image/jpeg",
                     "thumbnailLink": "",
@@ -413,7 +442,7 @@ def test_pixel_cache_resource_key_isolation_8h_expiry_hydration_and_negative_cac
                     "resourceKey": "rk-cache",
                 },
                 {
-                    "id": "dead-1",
+                    "id": "dead-000001",
                     "thumbnailLink": "https://lh3.googleusercontent.com/dead-link=s220",
                     "modifiedTimeRaw": "2026-12-10T10:00:00Z",
                     "resourceKey": "rk-dead",
@@ -423,24 +452,24 @@ def test_pixel_cache_resource_key_isolation_8h_expiry_hydration_and_negative_cac
         )
 
         # 1. 8-hour 403 expiry triggers single files.get (with ResourceKey) and recovers; CDN never gets ResourceKey
-        st, payload = server.resolve_image("user@example.com", "exp-1", "2026-12-10T10:00:00Z", 400)
+        st, payload = server.resolve_image("user@example.com", "exp-0000001", "2026-12-10T10:00:00Z", 400)
         assert st == 200 and payload is not None
         cdn_reqs = [h for u, h in requests_log if "googleusercontent.com" in u]
-        api_reqs = [(u, h) for u, h in requests_log if "googleapis.com/drive/v3/files/exp-1" in u]
+        api_reqs = [(u, h) for u, h in requests_log if "googleapis.com/drive/v3/files/exp-0000001" in u]
         assert len(api_reqs) == 1
-        assert api_reqs[0][1]["X-Goog-Drive-Resource-Keys"] == "exp-1/rk-exp"
+        assert api_reqs[0][1]["X-Goog-Drive-Resource-Keys"] == "exp-0000001/rk-exp"
         assert all("X-Goog-Drive-Resource-Keys" not in h for h in cdn_reqs)
 
         # 2. from_cache: True JPEG hydrates on miss
-        st2, payload2 = server.resolve_image("user@example.com", "cached-jpg", "2026-12-10T10:00:00Z", 400)
+        st2, payload2 = server.resolve_image("user@example.com", "cached-jpg-01", "2026-12-10T10:00:00Z", 400)
         assert st2 == 200 and payload2 is not None
 
         # 3. Confirmed missing after 410 + files.get -> negative-cached for ~30s -> repeated call makes 0 upstream requests
-        st3, _ = server.resolve_image("user@example.com", "dead-1", "2026-12-10T10:00:00Z", 400)
+        st3, _ = server.resolve_image("user@example.com", "dead-000001", "2026-12-10T10:00:00Z", 400)
         assert st3 == 404
-        assert server.get_thumb_status("dead-1", "user@example.com") == "no_thumb"
+        assert server.get_thumb_status("dead-000001", "user@example.com") == "no_thumb"
         count_before = len(requests_log)
-        st4, _ = server.resolve_image("user@example.com", "dead-1", "2026-12-10T10:00:00Z", 400)
+        st4, _ = server.resolve_image("user@example.com", "dead-000001", "2026-12-10T10:00:00Z", 400)
         assert st4 == 404
         assert len(requests_log) == count_before
     finally:
@@ -460,8 +489,23 @@ def test_pixel_cache_429_aimd_and_503_transient_status(tmp_path: Path) -> None:
             self.content = b'{"error": {"message": "Rate limit"}}'
             self.headers = headers or {}
 
+        def iter_content(self, chunk_size: int = 65536):
+            if self.content:
+                yield self.content
+
+        def close(self) -> None:
+            pass
+
     class _FakeSession:
-        def get(self, url: str, headers: dict[str, str] | None = None, timeout: int = 15, params: Any = None) -> _FakeResp:
+        def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            timeout: int = 15,
+            params: Any = None,
+            stream: bool = False,
+            allow_redirects: bool = True,
+        ) -> _FakeResp:
             return _FakeResp(429, {"Retry-After": "0.01"})
 
     server = PixelCacheServer(
@@ -475,7 +519,7 @@ def test_pixel_cache_429_aimd_and_503_transient_status(tmp_path: Path) -> None:
         server.register_items(
             [
                 {
-                    "id": "rate-1",
+                    "id": "rate-000001",
                     "thumbnailLink": "https://lh3.googleusercontent.com/rate-1=s220",
                     "modifiedTimeRaw": "2026-12-10T10:00:00Z",
                 }
@@ -483,14 +527,14 @@ def test_pixel_cache_429_aimd_and_503_transient_status(tmp_path: Path) -> None:
             account_email="user@example.com",
         )
         conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
-        conn.request("GET", f"/v1/{server.token}/img/user@example.com/rate-1?s=400")
+        conn.request("GET", f"/v1/{server.token}/img/user@example.com/rate-000001?s=400")
         resp = conn.getresponse()
         resp.read()
         conn.close()
 
         assert resp.status == 503
         assert resp.getheader("Cache-Control") == "no-store"
-        assert server.get_thumb_status("rate-1", "user@example.com") == "transient_error"
+        assert server.get_thumb_status("rate-000001", "user@example.com") == "transient_error"
         assert pacer.rate < 20.0
     finally:
         server.shutdown()
@@ -516,8 +560,23 @@ def test_seam3_503_transient_error_retry_tile_vs_no_thumb_placeholder(tmp_path: 
             self.content = content
             self.headers = {"Content-Type": ctype}
 
+        def iter_content(self, chunk_size: int = 65536):
+            if self.content:
+                yield self.content
+
+        def close(self) -> None:
+            pass
+
     class _FakeSession:
-        def get(self, url: str, headers: dict[str, str] | None = None, timeout: int = 15, params: Any = None) -> _FakeResp:
+        def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            timeout: int = 15,
+            params: Any = None,
+            stream: bool = False,
+            allow_redirects: bool = True,
+        ) -> _FakeResp:
             if should_recover["ok"]:
                 return _FakeResp(200, png_1x1, "image/png")
             return _FakeResp(503, b"unavailable", "text/plain")
@@ -530,7 +589,7 @@ def test_seam3_503_transient_error_retry_tile_vs_no_thumb_placeholder(tmp_path: 
     )
     items = [
         {
-            "id": "err-503",
+            "id": "err-503-item",
             "name": "flaky.jpg",
             "mimeType": "image/jpeg",
             "is_folder": False,
@@ -543,7 +602,7 @@ def test_seam3_503_transient_error_retry_tile_vs_no_thumb_placeholder(tmp_path: 
             "shared": False,
         },
         {
-            "id": "raw-missing",
+            "id": "raw-missing-01",
             "name": "shot.cr3",
             "mimeType": "image/x-canon-cr3",
             "is_folder": False,
@@ -576,7 +635,7 @@ def test_seam3_503_transient_error_retry_tile_vs_no_thumb_placeholder(tmp_path: 
         },
         "gallery_thumb_status": {
             "ok": True,
-            "file_id": "err-503",
+            "file_id": "err-503-item",
             "status": "transient_error",
         },
     }
@@ -584,20 +643,20 @@ def test_seam3_503_transient_error_retry_tile_vs_no_thumb_placeholder(tmp_path: 
     try:
         with PhotoDriveBrowserHarness(initial_state=state, api_responses=api_responses) as harness:
             page = harness.page
-            retry_btn = page.locator('.pd-thumb-retry-btn[data-file-id="err-503"]')
+            retry_btn = page.locator('.pd-thumb-retry-btn[data-file-id="err-503-item"]')
             retry_btn.wait_for(state="visible", timeout=10000)
 
             # Permanent RAW placeholder rendered without retry button
-            assert page.locator('.pd-thumb-retry-btn[data-file-id="raw-missing"]').count() == 0
+            assert page.locator('.pd-thumb-retry-btn[data-file-id="raw-missing-01"]').count() == 0
             assert page.locator('.pd-no-thumb-placeholder').count() >= 1
 
             # Flip upstream to recover, click retry button, and verify image loads cleanly
             should_recover["ok"] = True
             retry_btn.click()
-            img = page.locator('img[data-file-id="err-503"]')
+            img = page.locator('img[data-file-id="err-503-item"]')
             page.wait_for_function(
                 """() => {
-                    const el = document.querySelector('img[data-file-id="err-503"]');
+                    const el = document.querySelector('img[data-file-id="err-503-item"]');
                     return Boolean(el && el.complete && el.naturalWidth > 0 && el.src.includes('retry='));
                 }""",
                 timeout=10000,
@@ -735,3 +794,147 @@ def test_pacer_and_retry_edge_cases_capacity_cooldown_and_closed_stream():
     assert execute_with_retry(_flaky, policy=RetryPolicy(max_attempts=2, base_delay=0.0, max_delay=0.0, max_retry_after=1.5), sleep_fn=seen_delays.append) == "ok"
     assert seen_delays == [1.5]
     assert ErrorClass.TRANSIENT.value == "transient"
+
+
+def test_pixel_cache_purge_account_and_clear_cache_ordering(tmp_path: Path) -> None:
+    import main as app_main
+    from core.pixel_cache import PixelCacheServer, PixelCacheStore
+
+    auth = _fake_pixel_auth("acct-a@example.com", "tok-1")
+    store = PixelCacheStore(cache_dir=tmp_path, max_mb=150, auth=auth)
+    server = PixelCacheServer(store=store, auth=auth)
+    try:
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        store.put("acct-a@example.com", "file-acct-a01", "v1", 400, png, "image/png")
+        store.put("acct-b@example.com", "file-acct-b01", "v1", 400, png, "image/png")
+
+        # Persisted index tracks account_key
+        idx = json.loads((tmp_path / "index.json").read_text(encoding="utf-8"))
+        assert {e["account_key"] for e in idx["entries"]} == {"acct-a@example.com", "acct-b@example.com"}
+
+        # Empty email purge must be a safe no-op (never wipes active account)
+        stats_noop = server.purge_account("")
+        assert stats_noop["count"] == 2
+
+        # Purge account A leaves account B intact in memory and on disk
+        server.register_items(
+            [{"id": "file-acct-a01", "thumbnailLink": "https://lh3.googleusercontent.com/a=s220"}],
+            account_email="acct-a@example.com",
+        )
+        server.register_items(
+            [{"id": "file-acct-b01", "thumbnailLink": "https://lh3.googleusercontent.com/b=s220"}],
+            account_email="acct-b@example.com",
+        )
+        server._thumb_status[("acct-a@example.com", "file-acct-a01")] = "ok"
+        server._thumb_status[("acct-b@example.com", "file-acct-b01")] = "ok"
+        server._negative_cache[("acct-a@example.com", "file-acct-a01")] = time.monotonic() + 30.0
+        server._negative_cache[("acct-b@example.com", "file-acct-b01")] = time.monotonic() + 30.0
+
+        after_purge = server.purge_account("acct-a@example.com")
+        assert after_purge["count"] == 1
+        assert store.get("acct-a@example.com", "file-acct-a01", "v1", 400) is None
+        assert store.get("acct-b@example.com", "file-acct-b01", "v1", 400) is not None
+        assert ("acct-a@example.com", "file-acct-a01") not in server._items
+        assert ("acct-b@example.com", "file-acct-b01") in server._items
+        assert ("acct-a@example.com", "file-acct-a01") not in server._thumb_status
+        assert ("acct-b@example.com", "file-acct-b01") in server._thumb_status
+
+        # gallery_clear_pixel_cache cancels pending and resets status/negative caches before clearing disk
+        events: list[str] = []
+        orig_cancel = server.cancel_pending
+        orig_clear = store.clear
+
+        def _spy_cancel() -> None:
+            events.append("cancel")
+            orig_cancel()
+
+        def _spy_clear() -> dict[str, int]:
+            events.append(f"clear:status={len(server._thumb_status)}:neg={len(server._negative_cache)}")
+            return orig_clear()
+
+        server.cancel_pending = _spy_cancel  # type: ignore[method-assign]
+        store.clear = _spy_clear  # type: ignore[method-assign]
+
+        class _DummyBridge(app_main.GalleryBridgeMixin):
+            def __init__(self, px: PixelCacheServer) -> None:
+                self._pixel_cache = px
+
+        res = _DummyBridge(server).gallery_clear_pixel_cache()
+        assert res["ok"] is True and res["count"] == 0
+        assert events == ["cancel", "clear:status=0:neg=0"]
+    finally:
+        server.shutdown()
+
+
+def test_pixel_cache_future_timeout_shutdown_race_and_handler_bound(tmp_path: Path) -> None:
+    from core.pixel_cache import PixelCacheServer, PixelCacheStore
+
+    auth = _fake_pixel_auth("user@example.com", "tok-1")
+    store = PixelCacheStore(cache_dir=tmp_path, max_mb=150, auth=auth)
+    release = threading.Event()
+
+    class _SlowResp:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.content = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+            self.headers = {"Content-Type": "image/png"}
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield self.content
+
+        def close(self) -> None:
+            pass
+
+    class _SlowSession:
+        def get(self, url: str, **kwargs: Any) -> _SlowResp:
+            release.wait(timeout=2.0)
+            return _SlowResp()
+
+    server = PixelCacheServer(
+        store=store,
+        auth=auth,
+        session_factory=_SlowSession,
+        future_timeout=0.1,
+        max_concurrent_requests=2,
+    )
+    try:
+        server.register_items(
+            [{"id": "slow-item-001", "thumbnailLink": "https://lh3.googleusercontent.com/slow=s220"}],
+            account_email="user@example.com",
+        )
+        # 1. future.result timeout returns 503 promptly
+        t0 = time.monotonic()
+        st, payload = server.resolve_image("user@example.com", "slow-item-001", "", 400)
+        assert st == 503 and payload is None
+        assert time.monotonic() - t0 < 1.0
+
+        # 2. Saturated handler semaphore returns 503 + no-store cleanly
+        assert server._httpd._conn_sem.acquire(blocking=False)
+        assert server._httpd._conn_sem.acquire(blocking=False)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn.request("GET", f"/v1/{server.token}/img/user@example.com/slow-item-001?s=400")
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 503
+            assert resp.getheader("Cache-Control") == "no-store"
+            conn.close()
+        finally:
+            server._httpd._conn_sem.release()
+            server._httpd._conn_sem.release()
+    finally:
+        release.set()
+        server.shutdown()
+
+    # 3. submit() after shutdown() returns 503 cleanly instead of raising RuntimeError
+    server.register_items(
+        [{"id": "after-stop-001", "thumbnailLink": "https://lh3.googleusercontent.com/after=s220"}],
+        account_email="user@example.com",
+    )
+    st_after, payload_after = server.resolve_image("user@example.com", "after-stop-001", "", 400)
+    assert st_after == 503 and payload_after is None
+
+    # Also verify direct executor submit race bypassing _shutdown_event guard returns 503
+    server._shutdown_event.clear()
+    st_race, payload_race = server.resolve_image("user@example.com", "after-stop-001", "", 400)
+    assert st_race == 503 and payload_race is None

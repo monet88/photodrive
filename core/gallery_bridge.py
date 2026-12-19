@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import webview
 
 from core.config import save_settings
+from core.drive_parser import is_valid_drive_id
 from core.editor_handoff import (
     _SUBPROCESS_TIMEOUT_SEC,
     _is_link_or_reparse,
@@ -177,6 +178,8 @@ class GalleryBridgeMixin:
 
     def gallery_thumb_status(self, file_id: str, account_email: str = "") -> dict[str, Any]:
         """Return cached/last-observed thumbnail status for a Drive file."""
+        if not is_valid_drive_id(file_id):
+            return {"ok": False, "file_id": file_id, "status": "no_thumb", "error": "Invalid Drive file ID."}
         return {
             "ok": True,
             "file_id": file_id,
@@ -188,8 +191,8 @@ class GalleryBridgeMixin:
         return {"ok": True, **self._pixel_cache.store.stats()}
 
     def gallery_clear_pixel_cache(self) -> dict[str, Any]:
-        """Clear all cached thumbnails and Lightbox previews from disk."""
-        return {"ok": True, **self._pixel_cache.store.clear()}
+        """Cancel pending fetches, reset status/negative caches, and clear Pixel Cache from disk."""
+        return {"ok": True, **self._pixel_cache.clear_cache()}
 
     def gallery_choose_drivelink_exe(self) -> dict[str, Any]:
         """Prompt user to pick DriveLink.exe on Windows and persist drivelink_exe_path."""
