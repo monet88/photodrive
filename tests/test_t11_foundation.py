@@ -382,10 +382,11 @@ def test_browser_non_clobbering_settings_sync():
 
         save_calls = h.api_calls("save_user_settings")
         assert len(save_calls) == 2
-        for call in save_calls:
-            sent = call["args"][0]
-            assert sent["gallery_mode"] is True
-            assert sent["pixel_cache_max_mb"] == 185
+        # #clipWatchBtn sends a partial patch so unrelated settings are never clobbered.
+        assert save_calls[0]["args"][0] == {"clipboard_watch": True}
+        saved_modal = save_calls[1]["args"][0]
+        assert saved_modal["gallery_mode"] is True
+        assert saved_modal["pixel_cache_max_mb"] == 185
 
 
 @pytest.mark.browser
