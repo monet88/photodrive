@@ -13,10 +13,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GLOSSARY_PATH = REPO_ROOT / "GLOSSARY.md"
 USER_DOCS = (
     REPO_ROOT / "CHANGELOG.md",
+    REPO_ROOT / "HUONG_DAN.md",
     REPO_ROOT / "README.md",
     REPO_ROOT / "README_MAC.md",
+    REPO_ROOT / "docs" / "index.html",
     REPO_ROOT / "docs" / "mac-release-smoke-test.md",
 )
+STEP_TIMEOUT_SEC = 300
 JS_FILES = (
     REPO_ROOT / "ui" / "app.js",
     REPO_ROOT / "ui" / "gallery.js",
@@ -49,8 +52,9 @@ def check_glossary(
         print("glossary check: no _Avoid_ terms found in GLOSSARY.md", file=sys.stderr)
         return 1
 
+    ordered_terms = sorted(terms, key=len, reverse=True)
     pattern = re.compile(
-        r"\b(" + "|".join(re.escape(t) for t in terms) + r")\b",
+        r"(?<!\w)(" + "|".join(re.escape(t) for t in ordered_terms) + r")(?!\w)",
         re.IGNORECASE,
     )
     violations: list[str] = []
@@ -71,7 +75,7 @@ def check_glossary(
 
 
 def _resolve_tool(*candidates: str) -> str | None:
-    exe_dir = Path(sys.executable).resolve().parent
+    exe_dir = Path(sys.executable).absolute().parent
     for name in candidates:
         local = exe_dir / name
         if local.is_file():
@@ -83,9 +87,9 @@ def _resolve_tool(*candidates: str) -> str | None:
     return None
 
 
-def _run_step(label: str, cmd: list[str]) -> int:
+def _run_step(label: str, cmd: list[str], timeout: int = STEP_TIMEOUT_SEC) -> int:
     print(f"==> {label}: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, cwd=REPO_ROOT)
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, timeout=timeout)
     return proc.returncode
 
 

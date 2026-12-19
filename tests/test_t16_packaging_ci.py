@@ -422,6 +422,7 @@ def test_build_yml_gates_packaging_with_python_and_browser_tests():
     assert 'branches: ["**"]' not in top_header
     assert "promote_tag:" in top_header
     assert "mac_smoke_test_verified:" in top_header
+    assert "r2_only:" in top_header
 
     for pkg_job in ("build-windows", "build-macos-arm64", "build-macos-intel"):
         assert pkg_job in job_blocks
@@ -437,13 +438,17 @@ def test_build_yml_gates_packaging_with_python_and_browser_tests():
     assert "stage-draft-release" in job_blocks
     stage = job_blocks["stage-draft-release"]
     assert "needs: [build-windows, build-macos-arm64, build-macos-intel]" in stage
-    assert "publish_assets.py --draft" in stage
+    assert 'publish_assets.py --draft "dist-release/**/*"' in stage
 
     assert "promote-release" in job_blocks
     promote = job_blocks["promote-release"]
+    assert "github.ref == 'refs/heads/main'" in promote
+    assert "environment: production-release" in promote
     assert "inputs.promote_tag" in promote
     assert "inputs.mac_smoke_test_verified" in promote
+    assert "inputs.r2_only" in promote
     assert "publish_assets.py --promote" in promote
+    assert "publish_assets.py --r2-only" in promote
 
 
 def test_mac_release_smoke_test_gate_documented_and_linked():
@@ -521,10 +526,15 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
     monkeypatch.setenv("GITHUB_REPOSITORY", "monet88/photodrive")
     monkeypatch.setenv("GH_TOKEN", "fake-token")
     monkeypatch.setenv("TAG", "v1.0.0")
+    monkeypatch.setenv("R2_ACCOUNT_ID", "acct-test")
+    monkeypatch.setenv("R2_BUCKET", "bucket-test")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "ak-test")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "sk-test")
     monkeypatch.delenv("MAC_SMOKE_TEST_VERIFIED", raising=False)
     monkeypatch.delenv("EXPECTED_SHA256", raising=False)
 
     gh_calls: list[list[str]] = []
+    gh_timeouts: list[object] = []
     r2_calls: list[tuple[str, list[str]]] = []
     call_order: list[str] = []
     uploaded_checksums: list[str] = []
@@ -533,6 +543,7 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
 
     def fake_run(cmd, **kwargs):
         gh_calls.append(list(cmd))
+        gh_timeouts.append(kwargs.get("timeout"))
         if cmd[:3] == ["gh", "release", "view"]:
             if any("--json" in c for c in cmd) and "assets" in cmd[-1]:
                 payload = json.dumps({
@@ -665,6 +676,7 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
     # 4. --promote with confirmation + matching SHA-256 runs gh_edit BEFORE publish_r2
     monkeypatch.setattr(pub.subprocess, "run", fake_run)
     gh_calls.clear()
+    gh_timeouts.clear()
     call_order.clear()
     rc_prom = pub.main(["--promote", "--mac-smoke-test-verified", "--expected-sha256", expected_manifest_sha])
     assert rc_prom == 0
@@ -674,6 +686,109 @@ def test_publish_assets_draft_staging_and_mac_smoke_test_promotion_gate(
         ["DriveFlow-macOS-arm64.dmg", "DriveFlow-macOS-x86_64.dmg", "DriveFlow-Setup.exe", "DriveFlow.exe"],
     )]
     assert any(c[:3] == ["gh", "release", "edit"] and "--draft=false" in c for c in gh_calls)
+    assert gh_timeouts and all(isinstance(t, (int, float)) and t > 0 for t in gh_timeouts)
+
+    # 5. Missing R2 secrets fail fast BEFORE downloading or editing the GitHub Release
+    r2_calls.clear()
+    gh_calls.clear()
+    monkeypatch.delenv("R2_SECRET_ACCESS_KEY")
+    with pytest.raises(RuntimeError, match="R2_SECRET_ACCESS_KEY"):
+        pub.main(["--promote", "--mac-smoke-test-verified"])
+    assert gh_calls == []
+    assert r2_calls == []
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "sk-test")
+
+    # 6. Asset validation rejects extras, case mismatches, and zero-byte files
+    extra_file = tmp_path / "extra.zip"
+    extra_file.write_bytes(b"extra")
+    with pytest.raises(RuntimeError, match="unexpected asset"):
+        pub.main(["--draft", *(str(p) for p in staged_files), str(extra_file)])
+    with pytest.raises(RuntimeError, match="DriveFlow.exe"):
+        pub._validate_release_assets([
+            "DriveFlow-Setup.exe",
+            "driveflow.exe",
+            "DriveFlow-macOS-arm64.dmg",
+            "DriveFlow-macOS-x86_64.dmg",
+        ])
+    zero_dir = tmp_path / "zero"
+    zero_dir.mkdir()
+    zero_files = []
+    for p in staged_files:
+        zp = zero_dir / p.name
+        zp.write_bytes(b"" if p.name == "DriveFlow.exe" else p.read_bytes())
+        zero_files.append(zp)
+    with pytest.raises(RuntimeError, match="zero-byte"):
+        pub.main(["--draft", *(str(p) for p in zero_files)])
+
+    # 6b. --promote rejects zero-byte asset in release metadata before download
+    def fake_run_zero_meta(cmd, **kwargs):
+        if cmd[:3] == ["gh", "release", "view"]:
+            return MagicMock(
+                returncode=0,
+                stdout=json.dumps({
+                    "isDraft": True,
+                    "assets": [
+                        {"name": "DriveFlow-Setup.exe", "size": 10},
+                        {"name": "DriveFlow.exe", "size": 0},
+                        {"name": "DriveFlow-macOS-arm64.dmg", "size": 10},
+                        {"name": "DriveFlow-macOS-x86_64.dmg", "size": 10},
+                        {"name": "SHA256SUMS.txt", "size": 10},
+                    ],
+                }),
+            )
+        raise AssertionError(f"Unexpected gh call: {cmd}")
+
+    monkeypatch.setattr(pub.subprocess, "run", fake_run_zero_meta)
+    with pytest.raises(RuntimeError, match="zero-byte"):
+        pub.main(["--promote", "--mac-smoke-test-verified"])
+
+    # 7. --r2-only enforces ordering invariant (refuses Draft) and safely retries published release
+    monkeypatch.setattr(pub.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="still a Draft"):
+        pub.main(["--r2-only", "--mac-smoke-test-verified"])
+    assert r2_calls == []
+
+    def fake_run_published(cmd, **kwargs):
+        gh_calls.append(list(cmd))
+        if cmd[:3] == ["gh", "release", "view"]:
+            return MagicMock(
+                returncode=0,
+                stdout=json.dumps({
+                    "isDraft": False,
+                    "assets": [{"name": p.name} for p in staged_files] + [{"name": "SHA256SUMS.txt"}],
+                }),
+            )
+        if cmd[:3] == ["gh", "release", "download"]:
+            dl_dir = Path(cmd[cmd.index("--dir") + 1])
+            for p in staged_files:
+                (dl_dir / p.name).write_bytes(p.read_bytes())
+            (dl_dir / "SHA256SUMS.txt").write_bytes(checksums_bytes)
+            return MagicMock(returncode=0)
+        raise AssertionError(f"Unexpected gh call in --r2-only: {cmd}")
+
+    monkeypatch.setattr(pub.subprocess, "run", fake_run_published)
+    gh_calls.clear()
+    call_order.clear()
+    r2_calls.clear()
+    with pytest.raises(RuntimeError, match="mac-release-smoke-test.md"):
+        pub.main(["--r2-only"])
+    rc_retry = pub.main(["--r2-only", "--mac-smoke-test-verified", "--expected-sha256", expected_manifest_sha])
+    assert rc_retry == 0
+    assert call_order == ["publish_r2"]
+    assert not any(c[:3] == ["gh", "release", "edit"] for c in gh_calls)
+    assert len(r2_calls) == 1
+
+    # 8. _collect_files handles both dist-release/** and dist-release/**/* portably
+    dist_dir = tmp_path / "dist-release"
+    nested_dir = dist_dir / "sub"
+    nested_dir.mkdir(parents=True)
+    top_f = dist_dir / "top.exe"
+    nested_f = nested_dir / "nested.dmg"
+    top_f.write_bytes(b"a")
+    nested_f.write_bytes(b"b")
+    monkeypatch.chdir(tmp_path)
+    assert {p.name for p in pub._collect_files(["dist-release/**"])} == {"top.exe", "nested.dmg"}
+    assert {p.name for p in pub._collect_files(["dist-release/**/*"])} == {"top.exe", "nested.dmg"}
 
 
 def test_python_collection_isolated_from_playwright():
@@ -712,3 +827,136 @@ def test_glossary_avoid_terms_absent_from_user_docs():
         timeout=15,
     )
     assert proc.returncode == 0, f"Glossary check failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_worker_validates_version_and_malformed_uri_escapes():
+    import json
+    import subprocess
+
+    worker_uri = (REPO_ROOT / "worker" / "src" / "index.js").as_uri()
+    js_script = f"""
+import worker from {json.dumps(worker_uri)};
+
+async function runCase(method, pathAndQuery) {{
+  const counts = new Map();
+  const pending = [];
+  const env = {{
+    STATS: {{
+      async get(k) {{ return counts.has(k) ? String(counts.get(k)) : null; }},
+      async put(k, v) {{ counts.set(k, Number(v)); }},
+    }},
+  }};
+  const ctx = {{ waitUntil(p) {{ pending.push(p); }} }};
+  const req = new Request("https://dl.example.com" + pathAndQuery, {{ method }});
+  const res = await worker.fetch(req, env, ctx);
+  await Promise.all(pending);
+  return {{
+    status: res.status,
+    location: res.headers.get("Location"),
+    totalHits: Array.from(counts.values()).reduce((a, b) => a + b, 0),
+  }};
+}}
+
+const results = {{
+  malformedDl: await runCase("GET", "/dl/%E0%A4%A"),
+  malformedHit: await runCase("POST", "/hit/%E0%A4%A"),
+  badTraversal: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=../../evil"),
+  badSlash: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=v1.0.0/extra"),
+  badCrlf: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=v1.0.0%0d%0aSet-Cookie:a=1"),
+  badDotDot: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=v1.0.0-a..b"),
+  badPartial: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=v1"),
+  badCase: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=LATEST"),
+  badSpace: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=%20"),
+  okDefault: await runCase("GET", "/dl/DriveFlow-Setup.exe"),
+  okLatest: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=latest"),
+  okSemverV: await runCase("GET", "/dl/DriveFlow-Setup.exe?v=v1.2.3"),
+  okSemverPre: await runCase("GET", "/dl/DriveFlow-macOS-arm64.dmg?v=v1.2.3-beta.1"),
+  okHead: await runCase("HEAD", "/dl/DriveFlow-Setup.exe?v=v1.2.3"),
+}};
+console.log(JSON.stringify(results));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", js_script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"Worker script failed:\n{proc.stdout}\n{proc.stderr}"
+    data = json.loads(proc.stdout)
+
+    for key in (
+        "malformedDl",
+        "malformedHit",
+        "badTraversal",
+        "badSlash",
+        "badCrlf",
+        "badDotDot",
+        "badPartial",
+        "badCase",
+        "badSpace",
+    ):
+        assert data[key]["status"] in (400, 404), f"{key}: {data[key]}"
+        assert data[key]["totalHits"] == 0, f"{key} must not increment KV: {data[key]}"
+
+    assert data["okDefault"]["status"] == 302
+    assert data["okDefault"]["location"].endswith("/latest/DriveFlow-Setup.exe")
+    assert data["okDefault"]["totalHits"] == 1
+    assert data["okLatest"]["status"] == 302
+    assert data["okLatest"]["location"].endswith("/latest/DriveFlow-Setup.exe")
+    assert data["okSemverV"]["status"] == 302
+    assert data["okSemverV"]["location"].endswith("/v1.2.3/DriveFlow-Setup.exe")
+    assert data["okSemverPre"]["status"] == 302
+    assert data["okSemverPre"]["location"].endswith("/v1.2.3-beta.1/DriveFlow-macOS-arm64.dmg")
+    assert data["okHead"]["status"] == 302
+    assert data["okHead"]["totalHits"] == 0
+
+
+def test_check_runner_symlink_docs_regex_and_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import json
+    import sys
+
+    import scripts.check as check
+
+    # 1. pyrightconfig.json includes "scripts"
+    pyright_cfg = json.loads((REPO_ROOT / "pyrightconfig.json").read_text(encoding="utf-8"))
+    assert "scripts" in pyright_cfg["include"]
+
+    # 2. USER_DOCS includes HUONG_DAN.md and docs/index.html
+    rel_docs = {p.relative_to(REPO_ROOT).as_posix() for p in check.USER_DOCS}
+    assert "HUONG_DAN.md" in rel_docs
+    assert "docs/index.html" in rel_docs
+
+    # 3. _resolve_tool must not dereference sys.executable via Path.resolve()
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_py = venv_bin / "python"
+    fake_py.write_text("", encoding="utf-8")
+    fake_ruff = venv_bin / "ruff"
+    fake_ruff.write_text("", encoding="utf-8")
+    real_dir = tmp_path / "real_python"
+    real_dir.mkdir()
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+    monkeypatch.setattr(check.Path, "resolve", lambda _self: real_dir / "python3")
+    monkeypatch.setattr(check.shutil, "which", lambda _name: None)
+    assert check._resolve_tool("ruff") == str(fake_ruff)
+
+    # 4. Glossary regex catches non-word terms cleanly
+    glossary = tmp_path / "GLOSSARY.md"
+    glossary.write_text("_Avoid_: .dmg, C++\n", encoding="utf-8")
+    doc = tmp_path / "doc.md"
+    doc.write_text("Avoid using C++ and .dmg here.\n", encoding="utf-8")
+    monkeypatch.setattr(check, "REPO_ROOT", tmp_path)
+    assert check.check_glossary(glossary_path=glossary, doc_paths=(doc,)) == 1
+
+    # 5. _run_step passes an explicit positive timeout to subprocess.run
+    seen_timeouts: list[object] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr(check.subprocess, "run", fake_run)
+    assert check._run_step("noop", ["echo", "ok"]) == 0
+    assert seen_timeouts and isinstance(seen_timeouts[0], (int, float)) and seen_timeouts[0] > 0

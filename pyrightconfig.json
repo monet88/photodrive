@@ -2,7 +2,8 @@
   "include": [
     "core",
     "main.py",
-    "build"
+    "build",
+    "scripts"
   ],
   "exclude": [
     "core/transfer.py"
