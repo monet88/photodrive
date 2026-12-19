@@ -222,7 +222,12 @@ def load_settings() -> dict[str, Any]:
     return defaults
 
 
-def atomic_write_json(path: Path, data: Any, indent: int | None = 2) -> None:
+def atomic_write_json(
+    path: Path,
+    data: Any,
+    indent: int | None = 2,
+    mode: int | None = None,
+) -> None:
     """Write JSON data to path atomically via a same-directory temp file and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_file = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
@@ -232,9 +237,23 @@ def atomic_write_json(path: Path, data: Any, indent: int | None = 2) -> None:
     else:
         kwargs["indent"] = indent
     try:
-        with tmp_file.open("w", encoding="utf-8") as f:
-            json.dump(data, f, **kwargs)
-            f.flush()
+        if mode is not None and os.name == "posix":
+            fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            try:
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    fchmod(fd, mode)
+                f = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
+            with f:
+                json.dump(data, f, **kwargs)
+                f.flush()
+        else:
+            with tmp_file.open("w", encoding="utf-8") as f:
+                json.dump(data, f, **kwargs)
+                f.flush()
         os.replace(tmp_file, path)
     except Exception:
         tmp_file.unlink(missing_ok=True)

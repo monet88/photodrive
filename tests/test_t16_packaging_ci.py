@@ -32,7 +32,7 @@ def test_notifier_macos_escapes_backslashes_quotes_and_newlines(monkeypatch: pyt
 
     monkeypatch.setattr(notifier.threading, "Thread", SyncThread)
 
-    title = 'Folder "A\\B"\nDone'
+    title = '-e Folder "A\\B"\nDone'
     message = 'Saved C:\\Users\\test\\file "1".\r\nLine 2'
     notifier.notify_desktop(title, message)
 
@@ -41,12 +41,218 @@ def test_notifier_macos_escapes_backslashes_quotes_and_newlines(monkeypatch: pyt
     assert cmd[0] == "osascript"
     assert cmd[1] == "-e"
     script = cmd[2]
-    # No raw unescaped newlines inside AppleScript string
-    assert "\n" not in script
-    assert "\r" not in script
-    # Backslashes and quotes must be escaped
-    assert 'Folder \\"A\\\\B\\"\\nDone' in script
-    assert 'Saved C:\\\\Users\\\\test\\\\file \\"1\\".\\nLine 2' in script
+    # Static AppleScript with zero interpolation of title/message
+    assert "on run argv" in script
+    assert "item 1 of argv" in script
+    assert "item 2 of argv" in script
+    assert "end run" in script
+    assert "Folder" not in script
+    assert "Saved" not in script
+    assert cmd[3:] == ["--", title, message]
+
+
+def test_notifier_power_actions_set_timeout_and_discard_stdio(monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+    import core.notifier as notifier
+
+    recorded: list[tuple[str, str, list[str], dict]] = []
+
+    class SyncThread:
+        def __init__(self, target, daemon=True):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(notifier.threading, "Thread", SyncThread)
+
+    for system in ("Windows", "Darwin"):
+        for mode in ("shutdown", "sleep"):
+            monkeypatch.setattr(notifier.platform, "system", lambda s=system: s)
+
+            def fake_run(cmd, _s=system, _m=mode, **kwargs):
+                recorded.append((_s, _m, list(cmd), dict(kwargs)))
+                return MagicMock(returncode=0)
+
+            monkeypatch.setattr(notifier.subprocess, "run", fake_run)
+            notifier.trigger_power_action(mode)
+
+    assert len(recorded) == 4
+    for system, mode, _cmd, kwargs in recorded:
+        assert isinstance(kwargs.get("timeout"), (int, float)) and kwargs["timeout"] > 0, (
+            f"{system}/{mode} missing timeout"
+        )
+        assert kwargs.get("stdin") is subprocess.DEVNULL, f"{system}/{mode} stdin not discarded"
+        assert kwargs.get("stdout") is subprocess.DEVNULL, f"{system}/{mode} stdout not discarded"
+        assert kwargs.get("stderr") is subprocess.DEVNULL, f"{system}/{mode} stderr not discarded"
+
+
+def test_atomic_write_json_applies_posix_mode_and_unique_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import core.config as cfg
+
+    target = tmp_path / "secret.json"
+    opened: list[tuple[str, int, int]] = []
+    fchmod_calls: list[tuple[int, int]] = []
+    real_open = os.open
+
+    monkeypatch.setattr(cfg.os, "name", "posix")
+
+    def fake_open(path, flags, mode=0o777):
+        opened.append((str(path), flags, mode))
+        # On Windows strip POSIX-only flags if needed while preserving file creation
+        return real_open(path, flags, mode)
+
+    def fake_fchmod(fd, mode):
+        fchmod_calls.append((fd, mode))
+
+    monkeypatch.setattr(cfg.os, "open", fake_open)
+    monkeypatch.setattr(cfg.os, "fchmod", fake_fchmod, raising=False)
+
+    cfg.atomic_write_json(target, {"token": "abc"}, indent=2, mode=0o600)
+
+    assert target.exists()
+    assert len(opened) == 1
+    tmp_name, flags, mode = opened[0]
+    assert tmp_name.startswith(str(target) + ".tmp.")
+    assert tmp_name != str(target) + ".tmp"
+    assert flags & os.O_EXCL
+    assert mode == 0o600
+    assert len(fchmod_calls) == 1 and fchmod_calls[0][1] == 0o600
+
+
+def test_drive_auth_connect_oauth_isolation_timeout_and_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import json
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import WSGITimeoutError
+    from core import drive_auth
+
+    monkeypatch.setattr(drive_auth, "get_config_dir", lambda: tmp_path)
+    auth = drive_auth.DriveAuthManager(project_root=tmp_path)
+    auth.credentials_path.write_text('{"installed":{}}', encoding="utf-8")
+
+    # Seed two accounts: a (active) and b (secondary)
+    c_a = Credentials(token="tok_a", refresh_token="ref_a", client_id="id", client_secret="sec", token_uri="https://oauth2.googleapis.com/token")
+    c_b = Credentials(token="tok_b", refresh_token="ref_b", client_id="id", client_secret="sec", token_uri="https://oauth2.googleapis.com/token")
+    with auth._lock:
+        auth._active_email = "a@example.com"
+        auth._creds = c_a
+        auth._account_creds = {"a@example.com": c_a, "b@example.com": c_b}
+        auth._account_profiles = {
+            "a@example.com": {"email": "a@example.com", "name": "A"},
+            "b@example.com": {"email": "b@example.com", "name": "B"},
+        }
+        auth._account_order = ["a@example.com", "b@example.com"]
+        auth._save_token(c_a, email="a@example.com")
+        auth._save_token(c_b, email="b@example.com")
+        auth._save_accounts_index()
+
+    token_a_before = auth._account_token_path("a@example.com").read_text(encoding="utf-8")
+    root_token_before = auth.token_path.read_text(encoding="utf-8")
+
+    # 1. _save_token refuses empty email while an active account is set
+    c_new = Credentials(token="tok_new", refresh_token="ref_new", client_id="id", client_secret="sec", token_uri="https://oauth2.googleapis.com/token")
+    with pytest.raises(ValueError):
+        auth._save_token(c_new, email="")
+    assert auth._account_token_path("a@example.com").read_text(encoding="utf-8") == token_a_before
+    assert auth.token_path.read_text(encoding="utf-8") == root_token_before
+
+    # 2. connect_oauth passes finite timeout_seconds and surfaces clean error on timeout
+    recorded_kwargs: list[dict] = []
+
+    class _TimeoutFlow:
+        def run_local_server(self, **kwargs):
+            recorded_kwargs.append(kwargs)
+            raise WSGITimeoutError("Timed out")
+
+    monkeypatch.setattr(drive_auth.InstalledAppFlow, "from_client_secrets_file", lambda *_a, **_kw: _TimeoutFlow())
+    with pytest.raises(TimeoutError):
+        auth.connect_oauth()
+    assert len(recorded_kwargs) == 1
+    timeout_val = recorded_kwargs[0].get("timeout_seconds")
+    assert isinstance(timeout_val, (int, float)) and 0 < timeout_val <= 300
+
+    # 3. connect_oauth never overwrites active account if fetching user profile fails
+    class _OkFlow:
+        def run_local_server(self, **kwargs):
+            return c_new
+
+    monkeypatch.setattr(drive_auth.InstalledAppFlow, "from_client_secrets_file", lambda *_a, **_kw: _OkFlow())
+    monkeypatch.setattr(drive_auth, "build", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("profile boom")))
+    with pytest.raises(RuntimeError):
+        auth.connect_oauth()
+    assert auth.get_active_email() == "a@example.com"
+    assert auth._creds is c_a
+    assert auth._account_token_path("a@example.com").read_text(encoding="utf-8") == token_a_before
+    assert auth.token_path.read_text(encoding="utf-8") == root_token_before
+
+    # 4. Quarantining active revoked account updates active selection, order, profile, thread-local, and index
+    sentinel_tl = auth._thread_local
+    sentinel_tl.oauth_email = "a@example.com"
+    auth._quarantine_revoked("a@example.com")
+    assert auth.get_active_email() == "b@example.com"
+    assert auth._creds is c_b
+    assert "a@example.com" not in auth._account_creds
+    assert "a@example.com" not in auth._account_profiles
+    assert "a@example.com" not in auth._account_order
+    assert "a@example.com" in auth._revoked_accounts
+    assert auth._thread_local is not sentinel_tl
+    assert not auth._account_token_path("a@example.com").exists()
+    assert json.loads(auth.token_path.read_text(encoding="utf-8"))["token"] == "tok_b"
+    persisted = json.loads(auth.accounts_index_path.read_text(encoding="utf-8"))
+    assert persisted["active_email"] == "b@example.com"
+    assert [acc["email"] for acc in persisted["accounts"]] == ["b@example.com"]
+
+
+def test_updater_cleanup_refuses_symlink_dir_and_skips_symlink_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from core.updater import cleanup_old_installers
+
+    # 1. Symlinked target directory is refused (even if mocked via is_symlink for unprivileged Windows)
+    real_dir = tmp_path / "real_target"
+    real_dir.mkdir()
+    victim = real_dir / "DriveFlow-Setup-1.0.0.exe"
+    victim.write_bytes(b"keep-me")
+    link_dir = tmp_path / "DriveFlow-Update-Link"
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+        assert cleanup_old_installers(update_dir=link_dir) == 0
+    except OSError:
+        real_is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == real_dir else real_is_symlink(self))
+        assert cleanup_old_installers(update_dir=real_dir) == 0
+        monkeypatch.setattr(Path, "is_symlink", real_is_symlink)
+    assert victim.exists()
+
+    # 2. Symlink entry inside a real update dir is skipped while regular installer files are removed
+    upd_dir = tmp_path / "DriveFlow-Update"
+    upd_dir.mkdir()
+    outside = tmp_path / "outside.exe"
+    outside.write_bytes(b"outside")
+    regular = upd_dir / "DriveFlow-Setup-1.0.0.exe"
+    regular.write_bytes(b"old")
+    sym_entry = upd_dir / "DriveFlow-Setup-link.exe"
+    try:
+        sym_entry.symlink_to(outside)
+        removed = cleanup_old_installers(update_dir=upd_dir)
+        assert removed == 1
+        assert sym_entry.is_symlink()
+        assert outside.exists()
+        assert not regular.exists()
+    except OSError:
+        sym_entry.write_bytes(b"fake-link")
+        real_is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == sym_entry else real_is_symlink(self))
+        removed = cleanup_old_installers(update_dir=upd_dir)
+        assert removed == 1
+        assert sym_entry.exists()
+        assert outside.exists()
+        assert not regular.exists()
 
 
 def test_notifier_windows_uses_photodrive_app_user_model_id(monkeypatch: pytest.MonkeyPatch):
