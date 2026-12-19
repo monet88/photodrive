@@ -120,6 +120,9 @@
 
   function applyGalleryStateToDom() {
     const active = isGalleryActiveEffective();
+    if (!isGalleryVirtualized()) {
+      resetVirtualState();
+    }
     document.body.classList.toggle("pd-gallery-active", active);
     const expCard = document.getElementById("explorerCard");
     if (expCard) expCard.classList.toggle("pd-gallery-active", active);
@@ -179,6 +182,9 @@
       persistGalleryState({ gallery_mode: _galleryMode });
     }
     _ctx?.renderExplorerItems?.();
+    if (isGalleryActiveEffective()) {
+      _ctx?.pruneSelectionToVisible?.();
+    }
   }
 
   function mountGalleryControls(settings) {
@@ -266,7 +272,7 @@
     if (listEl && typeof ResizeObserver !== "undefined" && !listEl._pdResizeObserved) {
       listEl._pdResizeObserved = true;
       const ro = new ResizeObserver(() => {
-        if (isGalleryVirtualized() && _vState.items.length > 0) {
+        if (listEl.classList.contains("pd-virtualized") && isGalleryVirtualized() && _vState.items.length > 0) {
           const g = computeVirtualGridGeometry(listEl);
           const totalRows = Math.ceil(_vState.items.length / g.cols);
           const viewH = listEl.clientHeight || 400;
@@ -364,6 +370,12 @@
     return isGalleryActiveEffective() && _ctx?.getExpLayoutMode?.() !== "dual";
   }
 
+  function resetVirtualState() {
+    _vState.items = [];
+    _vState.startRow = -1;
+    _vState.endRow = -1;
+  }
+
   function clearDetachedTileImages(rootEl) {
     if (!rootEl) return;
     const imgs = rootEl.querySelectorAll("img");
@@ -450,9 +462,7 @@
   function renderVirtualizedGallery(listEl, items, opts = {}) {
     if (!listEl || !isGalleryVirtualized()) return false;
     if (!Array.isArray(items) || !items.length) {
-      _vState.items = [];
-      _vState.startRow = -1;
-      _vState.endRow = -1;
+      resetVirtualState();
       listEl.classList.remove("pd-virtualized");
       return false;
     }
@@ -495,6 +505,7 @@
     const sorted = _ctx?.getExpSortedCache?.() || [];
     if (!sorted.length) {
       clearDetachedTileImages(listEl);
+      resetVirtualState();
       listEl.classList.remove("pd-virtualized");
       listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
       return true;
@@ -503,16 +514,19 @@
   }
 
   function onVirtualGalleryScroll() {
-    if (!isGalleryVirtualized() || !_vState.items.length) return false;
     const listEl = document.getElementById("explorerList");
-    if (!listEl) return false;
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !isGalleryVirtualized() || !_vState.items.length) {
+      return false;
+    }
     paintVirtualWindow(listEl, _vState.items, null, false);
     return true;
   }
 
   function scrollVirtualGalleryToIndex(idx) {
     const listEl = document.getElementById("explorerList");
-    if (!listEl || !isGalleryVirtualized() || !_vState.items.length) return false;
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !isGalleryVirtualized() || !_vState.items.length) {
+      return false;
+    }
     const g = computeVirtualGridGeometry(listEl);
     const row = Math.floor(Math.max(0, idx) / g.cols);
     const rowTop = g.padTop + row * g.rowStride;
@@ -531,7 +545,9 @@
   function getFirstVisibleVirtualAnchor() {
     const listEl = document.getElementById("explorerList");
     const items = _vState.items;
-    if (!listEl || !items.length || !isGalleryVirtualized()) return null;
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !items.length || !isGalleryVirtualized()) {
+      return null;
+    }
     const g = computeVirtualGridGeometry(listEl);
     const scrollTop = Math.max(0, listEl.scrollTop || 0);
     const relTop = Math.max(0, scrollTop - g.padTop);
@@ -548,7 +564,9 @@
   function getVirtualItemsInViewportRect(left, top, right, bottom) {
     const listEl = document.getElementById("explorerList");
     const items = _vState.items;
-    if (!listEl || !items.length || !isGalleryVirtualized()) return [];
+    if (!listEl || !listEl.classList.contains("pd-virtualized") || !items.length || !isGalleryVirtualized()) {
+      return [];
+    }
     const listRect = listEl.getBoundingClientRect();
     const g = computeVirtualGridGeometry(listEl);
     const scrollTop = listEl.scrollTop || 0;
@@ -868,12 +886,18 @@
       } else {
         const card = listEl.querySelector(`.exp-item[data-id="${CSS.escape(id)}"]`);
         if (card) {
-          const nameEl = card.querySelector(".exp-item-name");
+          const nameEl = card.querySelector(".exp-item-name, .exp-name");
           if (nameEl) nameEl.textContent = newName;
-          card.title = newName;
+          const rawNameEl = card.querySelector(".pd-raw-meta-name");
+          if (rawNameEl) rawNameEl.textContent = newName;
+          const shareNote = updatedItem.shared ? "\n👥 Đang chia sẻ" : "";
+          card.title = (updatedItem.folder_path ? `${newName}\n📁 ${updatedItem.folder_path}` : newName) + shareNote;
         }
         listEl.scrollTop = prevTop;
       }
+    }
+    if (updatedItem.is_folder) {
+      _ctx.syncTreeAfterFolderChange?.();
     }
     return true;
   }
@@ -930,7 +954,7 @@
         if (isGalleryVirtualized()) {
           if (!sorted.length) {
             clearDetachedTileImages(listEl);
-            _vState.items = [];
+            resetVirtualState();
             listEl.classList.remove("pd-virtualized");
             listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
           } else {
@@ -989,13 +1013,17 @@
     if (!itemsToRestore.length) return false;
 
     let handled = false;
+    const matchedForLightbox = [];
     const dual = _ctx.getDualState?.();
-    if (_ctx.getExpLayoutMode?.() === "dual" && dual) {
+    const isDual = _ctx.getExpLayoutMode?.() === "dual" && Boolean(dual);
+    const lb = _ctx.getLightboxState?.();
+    const lbEmail = normalizeRawEmail(lb?.accountEmail || (isDual ? "" : _ctx.getLastAuthEmail?.()));
+    if (isDual) {
       let insertedAny = false;
       ["left", "right"].forEach((side) => {
         const st = dual[side];
         const stAcct = normalizeRawEmail(st?.email);
-        if (!st || (targetAcct && stAcct !== targetAcct)) return;
+        if (!st || !targetAcct || !stAcct || stAcct !== targetAcct) return;
         const cur = st.stack[st.stack.length - 1];
         const curId = cur?.id || "root";
         const matching = itemsToRestore.filter((it) => {
@@ -1004,19 +1032,25 @@
         });
         if (!matching.length) return;
         const existing = new Set(st.items.map((x) => x.id));
+        let sideInserted = false;
         for (const it of matching) {
           if (!existing.has(it.id)) {
             st.items.push(it);
             existing.add(it.id);
+            sideInserted = true;
             insertedAny = true;
           }
         }
-        if (insertedAny) _ctx.renderDualPaneInPlace?.(side);
+        if (sideInserted) _ctx.renderDualPaneInPlace?.(side);
+        if (lbEmail && stAcct === lbEmail) {
+          matchedForLightbox.push(...matching);
+        }
       });
-      handled = insertedAny;
+      if (!insertedAny) return false;
+      handled = true;
     } else {
       const activeEmail = normalizeRawEmail(_ctx.getLastAuthEmail?.());
-      if (targetAcct && activeEmail && targetAcct !== activeEmail) return false;
+      if (!targetAcct || !activeEmail || targetAcct !== activeEmail) return false;
       if (_ctx.getIsExpTrashView?.()) return false;
 
       const stack = _ctx.getExpStack?.() || [];
@@ -1026,6 +1060,7 @@
         return !meta?.parent_id || meta.parent_id === curFolderId;
       });
       if (!matching.length) return false;
+      matchedForLightbox.push(...matching);
 
       const listEl = document.getElementById("explorerList");
       const prevTop = listEl ? listEl.scrollTop : 0;
@@ -1084,17 +1119,21 @@
     }
 
     // Update open Lightbox if applicable (both single-pane and dual-pane)
-    const lb = _ctx.getLightboxState?.();
-    if (lb && lb.open && (!lb.accountEmail || !targetEmail || lb.accountEmail === targetEmail)) {
+    if (lb && lb.open && lbEmail && targetAcct && lbEmail === targetAcct && matchedForLightbox.length) {
       const lbExisting = new Set(lb.items.map((x) => x.id));
       const nextLb = [...lb.items];
-      for (const it of itemsToRestore) {
+      let lbAdded = false;
+      for (const it of matchedForLightbox) {
         if (!it.is_folder && isLightboxInspectable(it) && !lbExisting.has(it.id)) {
           nextLb.push(it);
+          lbExisting.add(it.id);
+          lbAdded = true;
         }
       }
-      _ctx.setLightboxItems?.(nextLb, lb.index);
-      _ctx.renderStudioLightboxCurrent?.();
+      if (lbAdded) {
+        _ctx.setLightboxItems?.(nextLb, lb.index);
+        _ctx.renderStudioLightboxCurrent?.();
+      }
     }
     return handled;
   }
@@ -1108,6 +1147,13 @@
     const entry = _undoState;
     _undoInFlight = true;
     dismissUndoToast();
+    const notifyRestore = (msg, kind = "info") => {
+      if (_undoState && _undoState !== entry) {
+        showToast(msg, kind);
+      } else {
+        showInfoToast(msg);
+      }
+    };
     try {
       const res = await window.pywebview?.api?.explorer_restore_many?.(entry.ids, entry.accountEmail);
       const restored = Array.isArray(res?.restored) ? res.restored : res?.ok ? entry.ids : [];
@@ -1121,13 +1167,13 @@
           const label = names.length <= 2 ? names.join(", ") : `${names[0]} và ${names.length - 1} mục khác`;
           const folderLabel = entry.items[0]?.parent_id === "root" ? "My Drive" : entry.items[0]?.parent_id || "Drive";
           const acctLabel = entry.accountEmail ? ` (${entry.accountEmail})` : "";
-          showInfoToast(`Đã khôi phục ${label} về ${folderLabel}${acctLabel}`);
+          notifyRestore(`Đã khôi phục ${label} về ${folderLabel}${acctLabel}`, "info");
         }
       } else if (res?.error) {
-        showInfoToast(`Không thể khôi phục: ${res.error}`);
+        notifyRestore(`Không thể khôi phục: ${res.error}`, "warn");
       }
     } catch (err) {
-      showInfoToast(`Không thể khôi phục: ${err?.message || err}`);
+      notifyRestore(`Không thể khôi phục: ${err?.message || err}`, "warn");
     } finally {
       _undoInFlight = false;
     }
@@ -1408,6 +1454,55 @@
   // --- Local Editor Handoff & Edit Cache ---
   let _activeHandoffId = "";
   let _editConflictAccountEmail = "";
+  let _editConflictPrevFocusEl = null;
+
+  function trapFocusInModal(modalEl, e) {
+    if (!modalEl || e.key !== "Tab") return;
+    const focusables = Array.from(
+      modalEl.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => {
+      if (el.closest(".hidden")) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== "none" && cs.visibility !== "hidden";
+    });
+    if (!focusables.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (!modalEl.contains(active) || active === modalEl) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    }
+  }
+
+  function closeEditConflictModal() {
+    _editConflictAccountEmail = "";
+    const modal = document.getElementById("pdEditConflictModal");
+    if (modal) modal.classList.add("hidden");
+    const prev = _editConflictPrevFocusEl;
+    _editConflictPrevFocusEl = null;
+    if (prev && prev.isConnected && typeof prev.focus === "function") {
+      prev.focus();
+    }
+  }
+
+  function focusEditConflictModal(modal) {
+    if (!modal) return;
+    if (!_editConflictPrevFocusEl) _editConflictPrevFocusEl = document.activeElement;
+    modal.tabIndex = -1;
+    modal.focus({ preventScroll: true });
+  }
 
   function ensureEditorProgressToast() {
     let el = document.getElementById("pdEditorProgressToast");
@@ -1496,15 +1591,15 @@
       </div>
     `;
     document.body.appendChild(modal);
-    document.getElementById("pdEditConflictCloseBtn")?.addEventListener("click", () => {
-      _editConflictAccountEmail = "";
-      modal.classList.add("hidden");
-    });
+    document.getElementById("pdEditConflictCloseBtn")?.addEventListener("click", closeEditConflictModal);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !modal.classList.contains("hidden")) {
+      if (modal.classList.contains("hidden")) return;
+      if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        modal.classList.add("hidden");
+        closeEditConflictModal();
+      } else if (e.key === "Tab") {
+        trapFocusInModal(modal, e);
       }
     }, { capture: true });
     return modal;
@@ -1517,10 +1612,7 @@
     const footerEl = document.getElementById("pdEditConflictFooter");
     if (!listEl || !descEl || !footerEl) return;
 
-    const closeModal = () => {
-      _editConflictAccountEmail = "";
-      modal.classList.add("hidden");
-    };
+    const closeModal = closeEditConflictModal;
     _editConflictAccountEmail = normalizeRawEmail(accountEmail);
     const titleEl = document.getElementById("pdEditConflictTitle");
     if (titleEl) titleEl.textContent = "Phát hiện chỉnh sửa cục bộ trong Edit Cache";
@@ -1597,6 +1689,7 @@
     }
 
     modal.classList.remove("hidden");
+    focusEditConflictModal(modal);
   }
 
   function openAbuseConfirmModal(warnings, items, resolvedAccountEmail, prevResolutions, handoffId) {
@@ -1607,10 +1700,7 @@
     const titleEl = document.getElementById("pdEditConflictTitle");
     if (!listEl || !descEl || !footerEl) return;
 
-    const closeModal = () => {
-      _editConflictAccountEmail = "";
-      modal.classList.add("hidden");
-    };
+    const closeModal = closeEditConflictModal;
     _editConflictAccountEmail = normalizeRawEmail(resolvedAccountEmail);
     if (titleEl) titleEl.textContent = "Cảnh báo bảo mật từ Google Drive";
     const names = warnings.map((w) => w.name || w.file_id).join(", ");
@@ -1631,6 +1721,7 @@
       openInEditor(items, resolvedAccountEmail, nextRes, handoffId);
     };
     modal.classList.remove("hidden");
+    focusEditConflictModal(modal);
   }
 
   async function openInEditor(items, accountEmail = "", resolutions = null, handoffId = "") {
@@ -2298,6 +2389,8 @@
     syncGalleryListClasses,
     syncSpecialViewState,
     isGalleryVirtualized,
+    resetVirtualState,
+    trapFocusInModal,
     getVirtualGridColumns,
     renderVirtualizedGallery,
     refreshVirtualGalleryInPlace,
