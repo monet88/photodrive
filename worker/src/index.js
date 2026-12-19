@@ -16,6 +16,16 @@ const ALLOWED = new Set([
   "DriveFlow-macOS-x86_64.dmg",
 ]);
 
+const VERSION_RE = /^(?:latest|v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
+
+function safeDecode(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function categorize(name) {
   if (name.endsWith(".exe")) return "win";
   if (name.includes("arm64")) return "mac_arm";
@@ -46,9 +56,17 @@ export default {
 
     // ── GET / HEAD /dl/:filename ───────────────────────
     if (path.startsWith("/dl/")) {
-      const filename = decodeURIComponent(path.slice(4));
+      const filename = safeDecode(path.slice(4));
+      if (filename === null) {
+        return new Response("Bad request", { status: 400 });
+      }
       if (!ALLOWED.has(filename)) {
         return new Response("Not found", { status: 404 });
+      }
+
+      const version = url.searchParams.get("v") || "latest";
+      if (!VERSION_RE.test(version)) {
+        return new Response("Invalid version", { status: 400 });
       }
 
       // Only count actual download starts (skip HEAD probes and non-zero Range resume/multi-stream chunks)
@@ -59,7 +77,6 @@ export default {
         ctx.waitUntil(incrementCounter(env, filename));
       }
 
-      const version = url.searchParams.get("v") || "latest";
       const target = `${R2_PUBLIC}/${version}/${filename}`;
       return new Response(null, {
         status: 302,
@@ -72,7 +89,10 @@ export default {
 
     // ── POST /hit/:filename ────────────────────────────
     if (path.startsWith("/hit/") && request.method === "POST") {
-      const filename = decodeURIComponent(path.slice(5));
+      const filename = safeDecode(path.slice(5));
+      if (filename === null) {
+        return new Response("Bad request", { status: 400, headers: CORS });
+      }
       if (!ALLOWED.has(filename)) {
         return new Response("Not found", { status: 404, headers: CORS });
       }
