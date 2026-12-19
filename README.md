@@ -8,9 +8,9 @@
 Giữ nguyên cấu trúc thư mục · Không chia file ZIP · Không sót file · Explorer 2 khung tải lên & quản lý trực quan
 
 <!-- Thống kê lượt tải tự động từ GitHub Releases -->
-[![Phiên bản mới nhất](https://img.shields.io/github/v/release/hoangdiep99/DriveFlow?style=for-the-badge&label=Phi%C3%AAn%20b%E1%BA%A3n&color=6366f1&cacheSeconds=300)](https://github.com/hoangdiep99/DriveFlow/releases/latest)
-[![Tổng lượt tải](https://img.shields.io/github/downloads/hoangdiep99/DriveFlow/total?style=for-the-badge&label=T%E1%BB%95ng%20l%C6%B0%E1%BB%A3t%20t%E1%BA%A3i&color=10b981&cacheSeconds=300)](https://github.com/hoangdiep99/DriveFlow/releases)
-[![Lượt tải bản mới nhất](https://img.shields.io/github/downloads/hoangdiep99/DriveFlow/latest/total?style=for-the-badge&label=B%E1%BA%A3n%20m%E1%BB%9Bi%20nh%E1%BA%A5t&color=38bdf8&cacheSeconds=300)](https://github.com/hoangdiep99/DriveFlow/releases/latest)
+[![Phiên bản mới nhất](https://img.shields.io/github/v/release/monet88/photodrive?style=for-the-badge&label=Phi%C3%AAn%20b%E1%BA%A3n&color=6366f1&cacheSeconds=300)](https://github.com/monet88/photodrive/releases/latest)
+[![Tổng lượt tải](https://img.shields.io/github/downloads/monet88/photodrive/total?style=for-the-badge&label=T%E1%BB%95ng%20l%C6%B0%E1%BB%A3t%20t%E1%BA%A3i&color=10b981&cacheSeconds=300)](https://github.com/monet88/photodrive/releases)
+[![Lượt tải bản mới nhất](https://img.shields.io/github/downloads/monet88/photodrive/latest/total?style=for-the-badge&label=B%E1%BA%A3n%20m%E1%BB%9Bi%20nh%E1%BA%A5t&color=38bdf8&cacheSeconds=300)](https://github.com/monet88/photodrive/releases/latest)
 
 </div>
 
@@ -20,11 +20,11 @@ Giữ nguyên cấu trúc thư mục · Không chia file ZIP · Không sót file
 
 | Hệ điều hành | File tải về | Lượt tải |
 | :--- | :--- | :---: |
-| **Windows 10 / 11 (64-bit)** | [⬇️ DriveFlow.exe](https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow.exe) | ![Windows Downloads](https://img.shields.io/github/downloads/hoangdiep99/DriveFlow/latest/DriveFlow.exe?style=flat-square&label=Windows&color=6366f1&cacheSeconds=300) |
-| **macOS Apple Silicon (M1/M2/M3/M4)** | [⬇️ DriveFlow-macOS-arm64.dmg](https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-macOS-arm64.dmg) | ![macOS ARM64 Downloads](https://img.shields.io/github/downloads/hoangdiep99/DriveFlow/latest/DriveFlow-macOS-arm64.dmg?style=flat-square&label=Mac%20M1-M4&color=38bdf8&cacheSeconds=300) |
-| **macOS Intel (x86_64)** | [⬇️ DriveFlow-macOS-x86_64.dmg](https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-macOS-x86_64.dmg) | ![macOS Intel Downloads](https://img.shields.io/github/downloads/hoangdiep99/DriveFlow/latest/DriveFlow-macOS-x86_64.dmg?style=flat-square&label=Mac%20Intel&color=8b5cf6&cacheSeconds=300) |
+| **Windows 10 / 11 (64-bit)** | [⬇️ DriveFlow.exe](https://github.com/monet88/photodrive/releases/latest/download/DriveFlow.exe) | ![Windows Downloads](https://img.shields.io/github/downloads/monet88/photodrive/latest/DriveFlow.exe?style=flat-square&label=Windows&color=6366f1&cacheSeconds=300) |
+| **macOS Apple Silicon (M1/M2/M3/M4)** | [⬇️ DriveFlow-macOS-arm64.dmg](https://github.com/monet88/photodrive/releases/latest/download/DriveFlow-macOS-arm64.dmg) | ![macOS ARM64 Downloads](https://img.shields.io/github/downloads/monet88/photodrive/latest/DriveFlow-macOS-arm64.dmg?style=flat-square&label=Mac%20M1-M4&color=38bdf8&cacheSeconds=300) |
+| **macOS Intel (x86_64)** | [⬇️ DriveFlow-macOS-x86_64.dmg](https://github.com/monet88/photodrive/releases/latest/download/DriveFlow-macOS-x86_64.dmg) | ![macOS Intel Downloads](https://img.shields.io/github/downloads/monet88/photodrive/latest/DriveFlow-macOS-x86_64.dmg?style=flat-square&label=Mac%20Intel&color=8b5cf6&cacheSeconds=300) |
 
-> Xem toàn bộ lịch sử phiên bản và lượt tải chi tiết từng file tại trang [Releases](https://github.com/hoangdiep99/DriveFlow/releases).
+> Xem toàn bộ lịch sử phiên bản và lượt tải chi tiết từng file tại trang [Releases](https://github.com/monet88/photodrive/releases).
 
 ---
 

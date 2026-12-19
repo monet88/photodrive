@@ -23,7 +23,6 @@ STEP_TIMEOUT_SEC = 300
 JS_FILES = (
     REPO_ROOT / "ui" / "app.js",
     REPO_ROOT / "ui" / "gallery.js",
-    REPO_ROOT / "worker" / "src" / "index.js",
 )
 
 

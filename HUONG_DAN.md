@@ -1,7 +1,7 @@
 # Hướng dẫn sử dụng nhanh DriveFlow
 
 **Trang tải chính thức (Windows & macOS — miễn phí 100%):**  
-https://hoangdiep99.github.io/DriveFlow/  
+https://github.com/monet88/photodrive/releases  
 **Liên hệ hỗ trợ (Facebook):** https://www.facebook.com/HoangdiepLN
 
 ---

@@ -18,11 +18,6 @@ on:
         required: false
         default: ""
         type: string
-      r2_only:
-        description: "Retry Cloudflare R2 upload only for an already-published release"
-        required: false
-        default: false
-        type: boolean
   pull_request:
   push:
     branches: ["main"]
@@ -44,7 +39,7 @@ jobs:
       - run: python -m pip install -r requirements.txt "ruff==0.15.18" pyright
       - run: ruff check .
       - run: pyright --pythonpath "$(which python)"
-      - run: node --check ui/app.js && node --check ui/gallery.js && node --check worker/src/index.js
+      - run: node --check ui/app.js && node --check ui/gallery.js
       - run: python scripts/check.py --glossary-only
 
   test-python:
@@ -189,21 +184,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Promote verified Draft Release to GitHub Releases & Cloudflare R2
+      - name: Promote verified Draft Release to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.promote_tag }}
           MAC_SMOKE_TEST_VERIFIED: ${{ inputs.mac_smoke_test_verified }}
           EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
-          R2_ONLY: ${{ inputs.r2_only }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          python -m pip install -q boto3
-          if [ "${R2_ONLY}" = "true" ]; then
-            python build/publish_assets.py --r2-only
-          else
-            python build/publish_assets.py --promote
-          fi
+        run: python build/publish_assets.py --promote

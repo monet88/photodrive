@@ -1,12 +1,10 @@
-"""Draft-gated publisher for GitHub Releases and Cloudflare R2.
+"""Draft-gated publisher for GitHub Releases.
 
 Two explicit modes enforce the mandatory 5-point real-Mac .dmg smoke-test gate
 (see docs/mac-release-smoke-test.md):
-  1. --draft   : Stage built platform assets into a GitHub Draft Release (no public
-                 release and no Cloudflare R2 upload).
-  2. --promote : Verify macOS smoke-test confirmation and asset completeness, upload
-                 the exact staged Draft assets to Cloudflare R2, and publish the
-                 GitHub Release (--draft=false).
+  1. --draft   : Stage built platform assets into a GitHub Draft Release (not published).
+  2. --promote : Verify macOS smoke-test confirmation, SHA-256 checksums, and asset
+                 completeness, then publish the GitHub Release (--draft=false).
 """
 
 from __future__ import annotations
@@ -59,28 +57,6 @@ def _require_non_empty_files(files: Sequence[Path]) -> None:
     zero_byte = [p.name for p in files if p.stat().st_size == 0]
     if zero_byte:
         raise RuntimeError(f"Refusing zero-byte release asset(s): {', '.join(sorted(zero_byte))}.")
-
-
-def _get_r2_config() -> tuple[str, str, str, str]:
-    account_id = os.environ.get("R2_ACCOUNT_ID", "").strip()
-    bucket = os.environ.get("R2_BUCKET", "").strip()
-    access_key = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
-    secret_key = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
-    missing = [
-        name
-        for name, val in (
-            ("R2_ACCOUNT_ID", account_id),
-            ("R2_BUCKET", bucket),
-            ("R2_ACCESS_KEY_ID", access_key),
-            ("R2_SECRET_ACCESS_KEY", secret_key),
-        )
-        if not val
-    ]
-    if missing:
-        raise RuntimeError(
-            f"Cloudflare R2 secrets missing ({', '.join(missing)}); refusing to edit/promote release."
-        )
-    return account_id, bucket, access_key, secret_key
 
 
 def _sha256_file(path: Path) -> str:
@@ -222,70 +198,11 @@ def _stage_github_draft_release(tag: str, files: list[Path]) -> None:
 VERSION_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
 
 
-def _publish_r2(tag: str, files: list[Path], *, update_latest: bool = True) -> None:
-    account_id, bucket, access_key, secret_key = _get_r2_config()
-
-    import boto3  # pyright: ignore[reportMissingImports]
-    from botocore.config import Config  # pyright: ignore[reportMissingImports]
-
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        region_name="auto",
-        config=Config(signature_version="s3v4"),
-    )
-
-    # Upload all immutable versioned objects first so a partial failure never mixes latest/.
-    for p in files:
-        ctype = "application/x-msdownload" if p.suffix.lower() == ".exe" else "application/octet-stream"
-        ver_key = f"{tag}/{p.name}"
-        s3.upload_file(
-            str(p), bucket, ver_key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=31536000"}
-        )
-        print(f"Uploaded to R2: {ver_key}")
-
-    if not update_latest:
-        print(f"Skipped R2 latest/ update for non-latest release {tag}.")
-        return
-
-    for p in files:
-        ctype = "application/x-msdownload" if p.suffix.lower() == ".exe" else "application/octet-stream"
-        lat_key = f"latest/{p.name}"
-        s3.upload_file(
-            str(p), bucket, lat_key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=300"}
-        )
-        print(f"Uploaded to R2: {lat_key}")
-
-    listed = s3.list_objects_v2(Bucket=bucket, Prefix=f"{tag}/")
-    assets = []
-    for obj in sorted(listed.get("Contents") or [], key=lambda x: x.get("Key", "")):
-        key = obj.get("Key", "")
-        name = key.split("/", 1)[-1]
-        if not name:
-            continue
-        assets.append({"name": name, "size": int(obj.get("Size") or 0)})
-
-    manifest = json.dumps({"tag": tag, "version": tag.lstrip("v"), "assets": assets}, ensure_ascii=False).encode(
-        "utf-8"
-    )
-    s3.put_object(
-        Bucket=bucket,
-        Key="latest/version.json",
-        Body=manifest,
-        ContentType="application/json; charset=utf-8",
-        CacheControl="no-cache, max-age=60",
-    )
-    print(f"Updated R2 manifest latest/version.json with {len(assets)} asset(s): {[a['name'] for a in assets]}")
-
-
 def _promote_release(
     tag: str,
     *,
     mac_smoke_test_verified: bool,
     expected_sha256: str = "",
-    r2_only: bool = False,
 ) -> None:
     if not mac_smoke_test_verified:
         raise RuntimeError(
@@ -298,11 +215,9 @@ def _promote_release(
     token = os.environ.get("GH_TOKEN", "").strip()
     if not repo or not token:
         raise RuntimeError("GITHUB_REPOSITORY and GH_TOKEN are required to promote a release.")
-    # Fail fast before mutating the GitHub Release so missing R2 secrets never strand a promotion.
-    _get_r2_config()
 
     view_res = subprocess.run(
-        ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft,assets,isLatest"],
+        ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft,assets"],
         capture_output=True,
         text=True,
         timeout=GH_TIMEOUT_SEC,
@@ -311,15 +226,8 @@ def _promote_release(
         raise RuntimeError(f"GitHub Release {tag} not found (exit {view_res.returncode}).")
 
     meta = json.loads(view_res.stdout or "{}")
-    if r2_only:
-        if meta.get("isDraft") is not False:
-            raise RuntimeError(
-                f"Release {tag} is still a Draft; refusing --r2-only before GitHub Release is published."
-            )
-    elif meta.get("isDraft") is not True:
-        raise RuntimeError(
-            f"Release {tag} is already published (not a Draft); refusing to re-promote and overwrite R2 latest/."
-        )
+    if meta.get("isDraft") is not True:
+        raise RuntimeError(f"Release {tag} is already published (not a Draft); refusing to re-promote.")
     raw_assets = [a for a in (meta.get("assets") or []) if a.get("name")]
     asset_names = [str(a["name"]) for a in raw_assets]
     if CHECKSUMS_FILENAME not in asset_names:
@@ -339,22 +247,16 @@ def _promote_release(
         )
         if dl_res.returncode != 0:
             raise RuntimeError(f"gh release download failed with exit code {dl_res.returncode}")
-        binary_files = _verify_checksums(Path(tmp_dir), expected_manifest_sha256=expected_sha256)
+        _verify_checksums(Path(tmp_dir), expected_manifest_sha256=expected_sha256)
 
-        if not r2_only:
-            # Publish GitHub Release before updating R2 latest/ so failed gh edit never strands R2 ahead of Draft.
-            pub_res = subprocess.run(
-                ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"],
-                check=False,
-                timeout=GH_TIMEOUT_SEC,
-            )
-            if pub_res.returncode != 0:
-                raise RuntimeError(f"gh release edit --draft=false failed with exit code {pub_res.returncode}")
-        _publish_r2(tag, binary_files, update_latest=(not r2_only or bool(meta.get("isLatest", True))))
-    if r2_only:
-        print(f"Retried Cloudflare R2 upload for published release {tag}.")
-    else:
-        print(f"Promoted release {tag} live on GitHub Releases and Cloudflare R2.")
+        pub_res = subprocess.run(
+            ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"],
+            check=False,
+            timeout=GH_TIMEOUT_SEC,
+        )
+        if pub_res.returncode != 0:
+            raise RuntimeError(f"gh release edit --draft=false failed with exit code {pub_res.returncode}")
+    print(f"Promoted release {tag} live on GitHub Releases.")
 
 
 def _collect_files(patterns: Sequence[str]) -> list[Path]:
@@ -387,17 +289,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument(
         "--draft",
         action="store_true",
-        help="Stage built files into a GitHub Draft Release without publishing to R2 (default).",
+        help="Stage built files into a GitHub Draft Release (default).",
     )
     mode.add_argument(
         "--promote",
         action="store_true",
-        help="Promote a verified Draft GitHub Release live and upload assets to Cloudflare R2.",
-    )
-    mode.add_argument(
-        "--r2-only",
-        action="store_true",
-        help="Retry Cloudflare R2 upload for an already-published (non-Draft) verified release.",
+        help="Promote a verified Draft GitHub Release live.",
     )
     parser.add_argument(
         "--mac-smoke-test-verified",
@@ -414,12 +311,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     tag = (os.environ.get("TAG") or os.environ.get("GITHUB_REF_NAME") or "").strip()
     if not VERSION_TAG_RE.fullmatch(tag):
-        if args.promote or args.r2_only:
+        if args.promote:
             raise RuntimeError(f"Invalid release tag {tag!r}: promotion requires strict semver 'vX.Y.Z[-pre]'.")
         print(f"Not a version tag ({tag!r}) — skipping publish.")
         return 0
 
-    if args.promote or args.r2_only:
+    if args.promote:
         verified = args.mac_smoke_test_verified or (
             os.environ.get("MAC_SMOKE_TEST_VERIFIED", "").strip().lower() == "true"
         )
@@ -428,7 +325,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             tag,
             mac_smoke_test_verified=verified,
             expected_sha256=expected_sha,
-            r2_only=args.r2_only,
         )
         return 0
 
