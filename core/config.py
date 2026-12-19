@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -148,6 +149,68 @@ def sanitize_filename(name: str, fallback: str = "untitled") -> str:
     return cleaned
 
 
+def _coerce_int_clamped(val: Any, lo: int, hi: int, default: int) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_float_nonneg(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(0.0, parsed)
+
+
+_BOOL_USER_SETTINGS = (
+    "auto_copy_share_link",
+    "hide_legacy_cross_copy_controls",
+    "auto_start_minimized",
+    "clipboard_watch",
+    "notify_on_done",
+    "minimize_to_tray",
+    "auto_resume_on_startup",
+    "export_google_docs",
+    "verify_md5",
+    "gallery_mode",
+)
+
+
+def coerce_user_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    """Validate and coerce known settings keys present in patch without touching unrelated keys."""
+    cleaned = dict(patch or {})
+    if "pixel_cache_max_mb" in cleaned:
+        cleaned["pixel_cache_max_mb"] = _coerce_int_clamped(cleaned["pixel_cache_max_mb"], 100, 200, 150)
+    if "gallery_thumb_size" in cleaned:
+        cleaned["gallery_thumb_size"] = _coerce_int_clamped(cleaned["gallery_thumb_size"], 140, 320, 200)
+    if "lb_slideshow_sec" in cleaned:
+        sec = _coerce_int_clamped(cleaned["lb_slideshow_sec"], 2, 10, 3)
+        cleaned["lb_slideshow_sec"] = sec if sec in (2, 3, 5, 10) else 3
+    if "custom_workers" in cleaned:
+        cleaned["custom_workers"] = _coerce_int_clamped(cleaned["custom_workers"], 1, 16, 6)
+    if "upload_workers" in cleaned:
+        cleaned["upload_workers"] = _coerce_int_clamped(cleaned["upload_workers"], 1, 12, 4)
+    if "reserve_bandwidth_pct" in cleaned:
+        cleaned["reserve_bandwidth_pct"] = _coerce_int_clamped(cleaned["reserve_bandwidth_pct"], 0, 60, 20)
+    if "max_speed_mbps" in cleaned:
+        cleaned["max_speed_mbps"] = _coerce_float_nonneg(cleaned["max_speed_mbps"], 0.0)
+    if "local_editor_mode" in cleaned:
+        mode = cleaned["local_editor_mode"]
+        cleaned["local_editor_mode"] = mode if mode in ("default", "path", "bundle_id") else "default"
+    for key in _BOOL_USER_SETTINGS:
+        if key in cleaned:
+            cleaned[key] = bool(cleaned[key])
+    return cleaned
+
+
 def load_settings() -> dict[str, Any]:
     """Load persisted settings from disk."""
     cfg_file = get_config_dir() / "settings.json"
@@ -169,7 +232,7 @@ def load_settings() -> dict[str, Any]:
         "clipboard_watch": True,
         "notify_on_done": True,
         "minimize_to_tray": True,
-        "auto_start_minimized": True,
+        "auto_start_minimized": False,
         "auto_resume_on_startup": True,
         "auto_shutdown_mode": "off",  # "off" | "sleep" | "shutdown"
         "window_width": 1160,
@@ -211,10 +274,19 @@ def load_settings() -> dict[str, Any]:
                 defaults["upload_conflict_ask_init"] = True
         except Exception:
             pass
-    try:
-        defaults["pixel_cache_max_mb"] = max(100, min(200, int(defaults.get("pixel_cache_max_mb", 150) or 150)))
-    except (TypeError, ValueError):
-        defaults["pixel_cache_max_mb"] = 150
+    numeric_defaults = {
+        k: defaults[k]
+        for k in (
+            "pixel_cache_max_mb",
+            "gallery_thumb_size",
+            "lb_slideshow_sec",
+            "custom_workers",
+            "upload_workers",
+            "reserve_bandwidth_pct",
+            "max_speed_mbps",
+        )
+    }
+    defaults.update(coerce_user_settings(numeric_defaults))
     if not defaults.get("download_dir"):
         defaults["download_dir"] = str(get_default_download_dir())
     if not isinstance(defaults.get("recent_dirs"), list) or not defaults["recent_dirs"]:

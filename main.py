@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import webbrowser
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -24,8 +25,15 @@ from PIL import Image
 from webview.dom import DOMEventHandler
 
 from core.autostart import is_autostart_enabled, set_autostart
-from core.cleaner import DriveCleaner
-from core.config import APP_NAME, APP_VERSION, get_config_dir, load_settings, save_settings
+from core.cleaner import DriveCleaner, analyze_drive_items
+from core.config import (
+    APP_NAME,
+    APP_VERSION,
+    coerce_user_settings,
+    get_config_dir,
+    load_settings,
+    save_settings,
+)
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
@@ -119,29 +127,62 @@ class AppBridge(GalleryBridgeMixin):
         self._instance_sock = sock
 
     def _close_instance_socket(self) -> None:
-        if self._instance_sock is not None:
+        sock = self._instance_sock
+        if sock is not None:
+            owned_port: Optional[int] = None
             try:
-                self._instance_sock.close()
+                owned_port = int(sock.getsockname()[1])
+            except Exception:
+                owned_port = None
+            try:
+                sock.close()
             except Exception:
                 pass
             self._instance_sock = None
+            if owned_port is not None:
+                port_file = get_config_dir() / _SINGLE_INSTANCE_FILE
+                try:
+                    if int(port_file.read_text(encoding="utf-8").strip()) == owned_port:
+                        port_file.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
 
     def shutdown(self) -> None:
-        """Stop Pixel Cache, cancel active handoffs, flush timers/histories, and release socket."""
+        """Stop active workers/loads/handoffs, flush timers/histories, and release socket."""
         if getattr(self, "_shutdown_done", False):
             return
         self._shutdown_done = True
         try:
+            self._cancel_single_pane_load()
+        except Exception:
+            pass
+        try:
+            self._cleaner.cancel_scan()
+        except Exception:
+            pass
+        try:
             self._editor_handoff.cancel()
         except Exception:
             pass
+        for mgr, active_statuses in (
+            (self._manager, ("queued", "scanning", "downloading")),
+            (self._uploader, ("queued", "preparing", "uploading")),
+            (self._transfer, ("queued", "preparing", "running")),
+        ):
+            try:
+                for job in mgr.get_all_jobs():
+                    if isinstance(job, dict) and job.get("status") in active_statuses and job.get("job_id"):
+                        mgr.pause_job(str(job["job_id"]))
+            except Exception:
+                pass
         try:
             with self._save_lock:
                 pending_timer = self._save_timer
                 self._save_timer = None
-                if pending_timer is not None:
-                    pending_timer.cancel()
-                    save_settings(dict(self._settings))
+                snapshot = dict(self._settings)
+            if pending_timer is not None:
+                pending_timer.cancel()
+                save_settings(snapshot)
         except Exception:
             pass
         try:
@@ -172,8 +213,10 @@ class AppBridge(GalleryBridgeMixin):
             if power_mode in ("sleep", "shutdown"):
                 trigger_power_action(power_mode)
                 # Reset to off after triggering once
-                self._settings["auto_shutdown_mode"] = "off"
-                save_settings(self._settings)
+                with self._save_lock:
+                    self._settings["auto_shutdown_mode"] = "off"
+                    snapshot = dict(self._settings)
+                save_settings(snapshot)
 
         if event_type == "upload_auto_shared" and isinstance(payload, dict) and payload.get("ok") and payload.get("text"):
             try:
@@ -263,34 +306,44 @@ class AppBridge(GalleryBridgeMixin):
             self._window, "folder", directory=self._settings.get("download_dir", "")
         )
         if chosen:
-            self._settings["download_dir"] = chosen
-            recents = self._push_recent_dir(chosen)
-            save_settings(self._settings)
+            with self._save_lock:
+                self._settings["download_dir"] = chosen
+                recents = list(self._push_recent_dir(chosen))
+                snapshot = dict(self._settings)
+            save_settings(snapshot)
             return {"ok": True, "path": chosen, "recent_dirs": recents}
         return {"ok": False}
 
     def select_recent_dir(self, path: str) -> dict[str, Any]:
         if not path:
             return {"ok": False}
-        self._settings["download_dir"] = path
-        recents = self._push_recent_dir(path)
-        save_settings(self._settings)
+        with self._save_lock:
+            self._settings["download_dir"] = path
+            recents = list(self._push_recent_dir(path))
+            snapshot = dict(self._settings)
+        save_settings(snapshot)
         return {"ok": True, "path": path, "recent_dirs": recents}
 
     def set_speed_mode(self, mode: str) -> None:
         if mode in ("auto", "standard", "fast", "max", "custom"):
-            self._settings["speed_mode"] = mode
-            save_settings(self._settings)
-            self._manager.set_tuning(
-                int(self._settings.get("custom_workers", 6) or 6),
-                int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
-                speed_mode=mode,
-            )
+            with self._save_lock:
+                self._settings["speed_mode"] = mode
+                custom_w = int(self._settings.get("custom_workers", 6) or 6)
+                reserve_pct = int(
+                    self._settings.get("reserve_bandwidth_pct", 20)
+                    if self._settings.get("reserve_bandwidth_pct") is not None
+                    else 20
+                )
+                snapshot = dict(self._settings)
+            save_settings(snapshot)
+            self._manager.set_tuning(custom_w, reserve_pct, speed_mode=mode)
 
     def set_auto_shutdown(self, mode: str) -> None:
         if mode in ("off", "sleep", "shutdown"):
-            self._settings["auto_shutdown_mode"] = mode
-            save_settings(self._settings)
+            with self._save_lock:
+                self._settings["auto_shutdown_mode"] = mode
+                snapshot = dict(self._settings)
+            save_settings(snapshot)
 
     def hide_to_tray(self) -> None:
         self._save_window_geometry()
@@ -300,11 +353,17 @@ class AppBridge(GalleryBridgeMixin):
             else:
                 self._window.hide()
 
+    def _flush_scheduled_save(self) -> None:
+        with self._save_lock:
+            self._save_timer = None
+            snapshot = dict(self._settings)
+        save_settings(snapshot)
+
     def _schedule_save_settings(self) -> None:
         with self._save_lock:
             if self._save_timer is not None:
                 self._save_timer.cancel()
-            self._save_timer = threading.Timer(0.4, lambda: save_settings(self._settings))
+            self._save_timer = threading.Timer(0.4, self._flush_scheduled_save)
             self._save_timer.daemon = True
             self._save_timer.start()
 
@@ -317,12 +376,14 @@ class AppBridge(GalleryBridgeMixin):
             x = int(self._window.x)
             y = int(self._window.y)
             if w >= 600 and h >= 450:
-                self._settings["window_width"] = w
-                self._settings["window_height"] = h
-                if x > -2000 and y > -2000:
-                    self._settings["window_x"] = x
-                    self._settings["window_y"] = y
-                save_settings(self._settings)
+                with self._save_lock:
+                    self._settings["window_width"] = w
+                    self._settings["window_height"] = h
+                    if x > -2000 and y > -2000:
+                        self._settings["window_x"] = x
+                        self._settings["window_y"] = y
+                    snapshot = dict(self._settings)
+                save_settings(snapshot)
         except Exception:
             pass
 
@@ -346,76 +407,93 @@ class AppBridge(GalleryBridgeMixin):
             "gallery_media_filter",
             "lb_slideshow_sec",
         }
-        changed = False
-        for k, v in (patch or {}).items():
-            if k not in allowed:
-                continue
-            if k == "gallery_mode":
-                v = bool(v)
-            elif k == "gallery_thumb_size":
-                try:
-                    v = max(140, min(320, int(v)))
-                except (TypeError, ValueError):
-                    v = 200
-            elif k == "gallery_fit_mode":
-                v = v if v in ("contain", "cover") else "contain"
-            elif k == "gallery_media_filter":
-                v = v if v in ("all", "photos", "raw", "video") else "all"
-            elif k == "lb_slideshow_sec":
-                try:
-                    sec = int(v)
-                except (TypeError, ValueError):
-                    sec = 3
-                v = sec if sec in (2, 3, 5, 10) else 3
-            self._settings[k] = v
-            changed = True
-        if changed:
-            save_settings(self._settings)
+        snapshot: Optional[dict[str, Any]] = None
+        with self._save_lock:
+            changed = False
+            for k, v in (patch or {}).items():
+                if k not in allowed:
+                    continue
+                if k == "gallery_mode":
+                    v = bool(v)
+                elif k == "gallery_thumb_size":
+                    try:
+                        v = max(140, min(320, int(v)))
+                    except (TypeError, ValueError):
+                        v = 200
+                elif k == "gallery_fit_mode":
+                    v = v if v in ("contain", "cover") else "contain"
+                elif k == "gallery_media_filter":
+                    v = v if v in ("all", "photos", "raw", "video") else "all"
+                elif k == "lb_slideshow_sec":
+                    try:
+                        sec = int(v)
+                    except (TypeError, ValueError):
+                        sec = 3
+                    v = sec if sec in (2, 3, 5, 10) else 3
+                self._settings[k] = v
+                changed = True
+            if changed:
+                snapshot = dict(self._settings)
+        if snapshot is not None:
+            save_settings(snapshot)
         return {"ok": True}
 
     def save_user_settings(self, new_settings: dict[str, Any]) -> dict[str, Any]:
-        cleaned = dict(new_settings or {})
-        if "pixel_cache_max_mb" in cleaned:
-            try:
-                cleaned["pixel_cache_max_mb"] = max(100, min(200, int(cleaned["pixel_cache_max_mb"])))
-            except (TypeError, ValueError):
-                cleaned["pixel_cache_max_mb"] = 150
-        if "gallery_thumb_size" in cleaned:
-            try:
-                cleaned["gallery_thumb_size"] = max(140, min(320, int(cleaned["gallery_thumb_size"])))
-            except (TypeError, ValueError):
-                cleaned["gallery_thumb_size"] = 200
-        if "local_editor_mode" in cleaned:
-            mode = cleaned["local_editor_mode"]
-            cleaned["local_editor_mode"] = mode if mode in ("default", "path", "bundle_id") else "default"
-        if "auto_copy_share_link" in cleaned:
-            cleaned["auto_copy_share_link"] = bool(cleaned["auto_copy_share_link"])
-            self._auto_copy_share_next = cleaned["auto_copy_share_link"]
-        if "hide_legacy_cross_copy_controls" in cleaned:
-            cleaned["hide_legacy_cross_copy_controls"] = bool(cleaned["hide_legacy_cross_copy_controls"])
+        cleaned = coerce_user_settings(new_settings or {})
+        lock = getattr(self, "_save_lock", None) or nullcontext()
         if "edit_cache_dir" in cleaned or "download_dir" in cleaned:
-            eff_edit = str(cleaned.get("edit_cache_dir", self._settings.get("edit_cache_dir", "")) or "").strip()
-            eff_dl = str(cleaned.get("download_dir", self._settings.get("download_dir", "")) or "").strip()
+            with lock:
+                eff_edit = str(cleaned.get("edit_cache_dir", self._settings.get("edit_cache_dir", "")) or "").strip()
+                eff_dl = str(cleaned.get("download_dir", self._settings.get("download_dir", "")) or "").strip()
             if eff_edit:
                 from core.editor_handoff import validate_edit_cache_dir
 
                 ok, err = validate_edit_cache_dir(eff_edit, eff_dl)
                 if not ok:
                     return {"ok": False, "error": err}
-        self._settings.update(cleaned)
-        save_settings(self._settings)
-        max_mbps = float(self._settings.get("max_speed_mbps", 0) or 0)
-        self._manager.set_speed_limit_mbps(max_mbps)
-        self._uploader.set_speed_limit_mbps(max_mbps)
-        self._uploader.set_upload_workers(int(self._settings.get("upload_workers", 4) or 4))
-        self._manager.set_tuning(
-            int(self._settings.get("custom_workers", 6) or 6),
-            int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
-            speed_mode=self._settings.get("speed_mode", "auto"),
-        )
-        set_autostart(bool(self._settings.get("auto_start_minimized", False)))
-        if "pixel_cache_max_mb" in cleaned:
-            self._pixel_cache.store.set_max_mb(self._settings["pixel_cache_max_mb"])
+        with lock:
+            prev = dict(self._settings)
+            auto_share_changed = (
+                "auto_copy_share_link" in cleaned
+                and bool(prev.get("auto_copy_share_link", True)) != cleaned["auto_copy_share_link"]
+            )
+            autostart_changed = (
+                "auto_start_minimized" in cleaned
+                and bool(prev.get("auto_start_minimized", False)) != cleaned["auto_start_minimized"]
+            )
+            speed_changed = "max_speed_mbps" in cleaned and prev.get("max_speed_mbps") != cleaned["max_speed_mbps"]
+            upload_workers_changed = (
+                "upload_workers" in cleaned and prev.get("upload_workers") != cleaned["upload_workers"]
+            )
+            tuning_changed = any(
+                k in cleaned and prev.get(k) != cleaned[k]
+                for k in ("custom_workers", "reserve_bandwidth_pct", "speed_mode")
+            )
+            pixel_cache_changed = (
+                "pixel_cache_max_mb" in cleaned and prev.get("pixel_cache_max_mb") != cleaned["pixel_cache_max_mb"]
+            )
+            self._settings.update(cleaned)
+            if auto_share_changed:
+                self._auto_copy_share_next = cleaned["auto_copy_share_link"]
+            snapshot = dict(self._settings)
+        save_settings(snapshot)
+        if speed_changed:
+            max_mbps = float(snapshot.get("max_speed_mbps", 0) or 0)
+            self._manager.set_speed_limit_mbps(max_mbps)
+            self._uploader.set_speed_limit_mbps(max_mbps)
+        if upload_workers_changed:
+            self._uploader.set_upload_workers(int(snapshot.get("upload_workers", 4) or 4))
+        if tuning_changed:
+            reserve_raw = snapshot.get("reserve_bandwidth_pct", 20)
+            self._manager.set_tuning(
+                int(snapshot.get("custom_workers", 6) or 6),
+                int(reserve_raw if reserve_raw is not None else 20),
+                speed_mode=snapshot.get("speed_mode", "auto"),
+            )
+        if autostart_changed:
+            set_autostart(bool(snapshot.get("auto_start_minimized", False)))
+        if pixel_cache_changed:
+            self._pixel_cache.store.set_max_mb(snapshot["pixel_cache_max_mb"])
         return {"ok": True}
 
     def export_logs(self) -> dict[str, Any]:
@@ -466,15 +544,21 @@ class AppBridge(GalleryBridgeMixin):
         )
         return {"ok": True, "count": len(targets)}
 
-    def preview_link(self, raw_text: str) -> dict[str, Any]:
+    def preview_link(self, raw_text: str, account_email: str = "") -> dict[str, Any]:
         targets = parse_links(raw_text)
         if not targets:
             return {"ok": False, "error": "Không tìm thấy link Google Drive hợp lệ."}
+        resolved_email = self._resolve_account_email(account_email)
         dest = self._settings.get("download_dir") or ""
         export_docs = bool(self._settings.get("export_google_docs", True))
         try:
             scans = [
-                self._manager.scan_preview(t, dest_root=dest, export_google_docs=export_docs)
+                self._manager.scan_preview(
+                    t,
+                    dest_root=dest,
+                    export_google_docs=export_docs,
+                    account_email=resolved_email,
+                )
                 for t in targets
             ]
             if len(scans) == 1:
@@ -541,7 +625,9 @@ class AppBridge(GalleryBridgeMixin):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def enqueue_filtered(self, url: str, selected_ids: list[str] | None = None) -> dict[str, Any]:
+    def enqueue_filtered(
+        self, url: str, selected_ids: list[str] | None = None, account_email: str = ""
+    ) -> dict[str, Any]:
         targets = parse_links(url)
         if not targets:
             single = parse_single_link(url)
@@ -551,6 +637,7 @@ class AppBridge(GalleryBridgeMixin):
         dest = self._settings.get("download_dir") or ""
         if not dest:
             return {"ok": False, "error": "Vui lòng chọn thư mục lưu trước khi tải."}
+        resolved_email = self._resolve_account_email(account_email)
         self._manager.enqueue(
             targets=targets,
             dest_root=dest,
@@ -560,6 +647,7 @@ class AppBridge(GalleryBridgeMixin):
             verify_md5=bool(self._settings.get("verify_md5", True)),
             notify_on_done=bool(self._settings.get("notify_on_done", True)),
             selected_ids=set(selected_ids) if selected_ids is not None else None,
+            account_email=resolved_email,
         )
         return {"ok": True, "count": len(targets)}
 
@@ -602,9 +690,31 @@ class AppBridge(GalleryBridgeMixin):
         if system == "Windows":
             os.startfile(str(target))  # type: ignore[attr-defined]
         elif system == "Darwin":
-            subprocess.Popen(["open", str(target)])
+            try:
+                subprocess.run(
+                    ["open", "--", str(target)],
+                    shell=False,
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         else:
-            subprocess.Popen(["xdg-open", str(target)])
+            try:
+                subprocess.run(
+                    ["xdg-open", str(target)],
+                    shell=False,
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass
 
     def import_credentials(self) -> dict[str, Any]:
         if not self._window:
@@ -619,9 +729,25 @@ class AppBridge(GalleryBridgeMixin):
             return {"ok": True, "auth": payload}
         return {"ok": False}
 
+    def _reset_account_context(self) -> None:
+        """Cancel account-scoped loads/handoffs and reset current folder and OS drop target."""
+        self._cancel_single_pane_load()
+        try:
+            self._cleaner.cancel_scan()
+        except Exception:
+            pass
+        try:
+            self._editor_handoff.cancel()
+        except Exception:
+            pass
+        self._current_exp_folder_id = "root"
+        self._current_exp_folder_name = "My Drive"
+        self._os_drop_target = {}
+
     def connect_oauth(self) -> dict[str, Any]:
         try:
             self._auth.connect_oauth()
+            self._reset_account_context()
             self._cleaner.switch_account(self._auth.get_active_email())
             payload = self._auth_payload()
             self._emit_to_ui("auth", payload)
@@ -649,9 +775,8 @@ class AppBridge(GalleryBridgeMixin):
 
     def switch_google_account(self, email: str) -> dict[str, Any]:
         try:
-            self._cancel_single_pane_load()
             self._auth.switch_account(email)
-            self._cleaner.cancel_scan()
+            self._reset_account_context()
             self._cleaner.switch_account(self._auth.get_active_email())
             payload = self._auth_payload()
             self._emit_to_ui("auth", payload)
@@ -661,12 +786,16 @@ class AppBridge(GalleryBridgeMixin):
 
     def remove_google_account(self, email: str = "") -> dict[str, Any]:
         try:
-            self._cancel_single_pane_load()
-            self._cleaner.cancel_scan()
-            target_email = (email or self._auth.get_active_email() or "").strip().lower()
-            was_active = not email or target_email == (self._auth.get_active_email() or "").strip().lower()
-            self._clear_undo_stash_for_account(target_email)
+            raw_email = (email or "").strip()
+            active_before = self._active_email_norm()
+            target_email = raw_email.lower() or active_before
+            was_active = not raw_email or target_email == active_before
             self._auth.remove_account(email)
+            self._reset_account_context()
+            self._clear_undo_stash_for_account(target_email)
+            if target_email:
+                self._account_root_ids.pop(target_email, None)
+                self._pixel_cache.purge_account(target_email)
             new_active = self._auth.get_active_email()
             if was_active:
                 self._cleaner.switch_account(new_active)
@@ -703,6 +832,9 @@ class AppBridge(GalleryBridgeMixin):
         try:
             target = parse_single_link(folder_id) if "drive.google.com" in folder_id else None
             fid = target.item_id if target else (folder_id or "root")
+            raw_acct = (account_email or "").strip()
+            resolved_email = self._resolve_account_email(raw_acct)
+            is_active_account = not resolved_email or resolved_email == self._active_email_norm()
 
             if stream_pages and int(load_seq or 0) > 0:
                 seq = int(load_seq)
@@ -719,13 +851,13 @@ class AppBridge(GalleryBridgeMixin):
                 def _on_page(page_items: list[dict[str, Any]], page_index: int, done: bool) -> None:
                     if cancel_ev.is_set() or seq != self._single_pane_load_seq:
                         return
-                    self._pixel_cache.register_items(page_items, account_email=account_email)
+                    self._pixel_cache.register_items(page_items, account_email=resolved_email)
                     self._emit_to_ui(
                         "explorer_list_page",
                         {
                             "load_seq": seq,
                             "folder_id": fid,
-                            "account_email": account_email,
+                            "account_email": resolved_email,
                             "page_index": page_index,
                             "items": page_items,
                             "done": done,
@@ -735,22 +867,22 @@ class AppBridge(GalleryBridgeMixin):
                 data = self._explorer.list_folder(
                     fid,
                     search_query,
-                    account_email=account_email,
+                    account_email=resolved_email,
                     on_page=_on_page,
                     cancel_event=cancel_ev,
                 )
                 if cancel_ev.is_set() or data.get("cancelled") or seq != self._single_pane_load_seq:
                     return {"ok": False, "cancelled": True, "load_seq": seq}
-                if not account_email or account_email.strip().lower() == (self._auth.get_active_email() or "").strip().lower():
+                if is_active_account:
                     self._current_exp_folder_id = data["folder_id"]
                     self._current_exp_folder_name = data["folder_name"]
                 return {"ok": True, "data": data, "load_seq": seq, "streamed": True}
 
-            if not account_email:
+            if not raw_acct:
                 self._pixel_cache.cancel_pending()
-            data = self._explorer.list_folder(fid, search_query, account_email=account_email)
-            self._pixel_cache.register_items(data.get("items", []), account_email=account_email)
-            if not account_email or account_email.strip().lower() == (self._auth.get_active_email() or "").strip().lower():
+            data = self._explorer.list_folder(fid, search_query, account_email=resolved_email)
+            self._pixel_cache.register_items(data.get("items", []), account_email=resolved_email)
+            if is_active_account:
                 self._current_exp_folder_id = data["folder_id"]
                 self._current_exp_folder_name = data["folder_name"]
             return {"ok": True, "data": data}
@@ -798,11 +930,12 @@ class AppBridge(GalleryBridgeMixin):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_search_cached(self, query: str = "") -> dict[str, Any]:
+    def explorer_search_cached(self, query: str = "", account_email: str = "") -> dict[str, Any]:
         try:
+            resolved_email = self._resolve_account_email(account_email)
             self._cancel_single_pane_load()
-            res = self._cleaner.search_cached_items(query)
-            self._pixel_cache.register_items(res.get("items", []))
+            res = self._cleaner.search_cached_items(query, account_email=resolved_email)
+            self._pixel_cache.register_items(res.get("items", []), account_email=resolved_email)
             return {"ok": True, "data": res}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -897,8 +1030,10 @@ class AppBridge(GalleryBridgeMixin):
         if not valid:
             return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
         if remember:
-            self._settings["upload_conflict_mode"] = chosen
-            save_settings(self._settings)
+            with self._save_lock:
+                self._settings["upload_conflict_mode"] = chosen
+                snapshot = dict(self._settings)
+            save_settings(snapshot)
         effective_account = account_email or self._auth.get_active_email() or ""
         effective_auto_share = (
             self._auto_copy_share_next if auto_copy_share_link is None else bool(auto_copy_share_link)
@@ -920,8 +1055,11 @@ class AppBridge(GalleryBridgeMixin):
             if not name.strip():
                 return {"ok": False, "error": "Tên thư mục không được trống."}
             pid = parent_id or "root"
-            created = self._explorer.create_folder(pid, name.strip(), account_email=account_email)
-            if not account_email or account_email == self._auth.get_active_email():
+            resolved_email = self._resolve_account_email(account_email)
+            created = self._explorer.create_folder(pid, name.strip(), account_email=resolved_email)
+            if resolved_email:
+                self._cleaner.sync_cache_add_folder(created, pid, account_email=resolved_email)
+            elif not self._active_email_norm():
                 self._cleaner.sync_cache_add_folder(created, pid)
             folder_item = {
                 "id": created["id"],
@@ -954,17 +1092,26 @@ class AppBridge(GalleryBridgeMixin):
 
     def explorer_rename(self, file_id: str, new_name: str, account_email: str = "") -> dict[str, Any]:
         try:
-            self._explorer.rename_item(file_id, new_name, account_email=account_email)
-            if not account_email or account_email == self._auth.get_active_email():
+            resolved_email = self._resolve_account_email(account_email)
+            self._explorer.rename_item(file_id, new_name, account_email=resolved_email)
+            if resolved_email:
+                self._cleaner.sync_cache_rename(file_id, new_name.strip(), account_email=resolved_email)
+            elif not self._active_email_norm():
                 self._cleaner.sync_cache_rename(file_id, new_name.strip())
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def _active_email_norm(self) -> str:
+        auth = getattr(self, "_auth", None)
+        if auth is None:
+            return ""
+        return (auth.get_active_email() or "").strip().lower()
+
     def _resolve_account_email(self, account_email: str = "") -> str:
-        email = (account_email or "").strip()
+        email = (account_email or "").strip().lower()
         if not email:
-            email = (self._auth.get_active_email() or "").strip()
+            email = self._active_email_norm()
         return email
 
     def _get_account_root_id(self, account_email: str) -> str:
@@ -1160,36 +1307,40 @@ class AppBridge(GalleryBridgeMixin):
         return {"ok": True, "async": True}
 
     def explorer_paste_drive_items(
-        self, mode: str, item_ids: list[str], target_folder_id: str
+        self, mode: str, item_ids: list[str], target_folder_id: str, account_email: str = ""
     ) -> dict[str, Any]:
         ids = [x for x in (item_ids or []) if x]
         if not ids:
             return {"ok": False}
+        resolved_email = self._resolve_account_email(account_email)
 
         def _run() -> None:
             verb = "Đang di chuyển" if mode == "cut" else "Đang sao chép"
-            self._emit_to_ui("explorer_op", {"busy": True, "message": f"{verb} {len(ids)} mục..."})
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": True, "message": f"{verb} {len(ids)} mục...", "account_email": resolved_email},
+            )
             err_msg = ""
             moved_ok: list[str] = []
             for idx, fid in enumerate(ids, 1):
                 try:
                     if mode == "cut":
-                        self._explorer.move_item(fid, target_folder_id or "root")
+                        self._explorer.move_item(fid, target_folder_id or "root", account_email=resolved_email)
                         moved_ok.append(fid)
                     else:
-                        self._explorer.copy_item(fid, target_folder_id or "root")
+                        self._explorer.copy_item(fid, target_folder_id or "root", account_email=resolved_email)
                     if len(ids) > 1:
                         self._emit_to_ui(
                             "explorer_op",
-                            {"busy": True, "message": f"{verb} {idx}/{len(ids)} mục..."},
+                            {"busy": True, "message": f"{verb} {idx}/{len(ids)} mục...", "account_email": resolved_email},
                         )
                 except Exception as exc:
                     err_msg = str(exc)
             if mode == "cut" and moved_ok:
-                self._cleaner.sync_cache_move(moved_ok, target_folder_id or "root")
+                self._cleaner.sync_cache_move(moved_ok, target_folder_id or "root", account_email=resolved_email)
             self._emit_to_ui(
                 "explorer_op",
-                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+                {"busy": False, "done": True, "refresh": True, "error": err_msg, "account_email": resolved_email},
             )
 
         threading.Thread(target=_run, daemon=True).start()
@@ -1200,8 +1351,10 @@ class AppBridge(GalleryBridgeMixin):
         folder_id: str = "",
         folder_name: str = "",
         auto_copy_share_link: Optional[bool] = None,
+        account_email: str = "",
     ) -> dict[str, Any]:
         """Read copied files/folders from Windows Explorer (CF_HDROP) or macOS Finder (NSPasteboard) and upload them."""
+        resolved_email = self._resolve_account_email(account_email)
         system = platform.system()
         if system == "Darwin":
             try:
@@ -1214,6 +1367,7 @@ class AppBridge(GalleryBridgeMixin):
                         list(paths),
                         folder_id,
                         folder_name,
+                        account_email=resolved_email,
                         auto_copy_share_link=auto_copy_share_link,
                     )
                 return {"ok": False, "error": "Clipboard không có file/thư mục."}
@@ -1238,6 +1392,7 @@ class AppBridge(GalleryBridgeMixin):
                     paths,
                     folder_id,
                     folder_name,
+                    account_email=resolved_email,
                     auto_copy_share_link=auto_copy_share_link,
                 )
             return {"ok": False}
@@ -1368,50 +1523,126 @@ class AppBridge(GalleryBridgeMixin):
             **({"error": err_msg} if err_msg else {}),
         }
 
+    def _sync_cleaner_empty_trash(self, resolved_email: str) -> None:
+        """Clear trashed quota in the matching account's Cleaner cache without calling Drive API again."""
+        try:
+            cleaner = self._cleaner
+            matches_active, target_email = cleaner._matches_active_account(resolved_email)
+            if matches_active:
+                cleaner._ensure_cache_loaded()
+                with cleaner._lock:
+                    if cleaner._quota_info:
+                        tr = int(cleaner._quota_info.get("usageInDriveTrash") or 0)
+                        ut = int(cleaner._quota_info.get("usage") or 0)
+                        cleaner._quota_info["usageInDriveTrash"] = 0
+                        cleaner._quota_info["usage"] = max(0, ut - tr)
+                    if cleaner._raw_items:
+                        cleaner._last_result = analyze_drive_items(
+                            cleaner._raw_items, quota_info=cleaner._quota_info, root_id=cleaner._root_id
+                        )
+                    updated_res = cleaner._last_result
+                    snap_items = list(cleaner._raw_items)
+                    snap_quota = dict(cleaner._quota_info)
+                    snap_root = cleaner._root_id
+                    snap_token = cleaner._change_token
+                if updated_res:
+                    cleaner._save_cache(
+                        snap_items,
+                        snap_quota,
+                        snap_root,
+                        updated_res,
+                        change_token=snap_token,
+                        account_email=target_email,
+                    )
+                return
+            if cleaner._explicit_cache_path:
+                return
+            target_path = cleaner._resolve_account_cache_path(target_email, allow_migrate=False)
+
+            def _clear_trash_quota(data: dict[str, Any]) -> tuple[bool, None]:
+                quota = dict(data.get("quota_info") or {})
+                if not quota:
+                    return False, None
+                tr = int(quota.get("usageInDriveTrash") or 0)
+                ut = int(quota.get("usage") or 0)
+                quota["usageInDriveTrash"] = 0
+                quota["usage"] = max(0, ut - tr)
+                data["quota_info"] = quota
+                raw = list(data.get("raw_items") or [])
+                if raw:
+                    data["result"] = analyze_drive_items(raw, quota_info=quota, root_id=data.get("root_id"))
+                return True, None
+
+            cleaner._update_account_cache_file(target_path, target_email, _clear_trash_quota)
+        except Exception:
+            pass
+
     def explorer_delete_permanent_many(self, file_ids: list[str], account_email: str = "") -> dict[str, Any]:
         ids = [x for x in (file_ids or []) if x]
         if not ids:
             return {"ok": False}
-        resolved_email = (account_email or self._auth.get_active_email() or "").strip()
+        resolved_email = self._resolve_account_email(account_email)
         self._clear_undo_stash_for_account(resolved_email, ids)
-        self._emit_to_ui("explorer_permanent_delete", {"action": "delete_permanent_many"})
+        self._emit_to_ui(
+            "explorer_permanent_delete",
+            {"action": "delete_permanent_many", "account_email": resolved_email, "file_ids": ids},
+        )
 
         def _run() -> None:
-            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang xoá vĩnh viễn {len(ids)} mục..."})
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": True, "message": f"Đang xoá vĩnh viễn {len(ids)} mục...", "account_email": resolved_email},
+            )
             err_msg = ""
+            deleted_ok: list[str] = []
             for idx, fid in enumerate(ids, 1):
                 try:
                     self._explorer.delete_permanently(fid, account_email=resolved_email)
+                    deleted_ok.append(fid)
                     if len(ids) > 1:
                         self._emit_to_ui(
                             "explorer_op",
-                            {"busy": True, "message": f"Đang xoá vĩnh viễn {idx}/{len(ids)} mục..."},
+                            {
+                                "busy": True,
+                                "message": f"Đang xoá vĩnh viễn {idx}/{len(ids)} mục...",
+                                "account_email": resolved_email,
+                            },
                         )
                 except Exception as exc:
                     err_msg = str(exc)
+            if deleted_ok:
+                self._cleaner.sync_cache_trash(deleted_ok, account_email=resolved_email)
             self._emit_to_ui(
                 "explorer_op",
-                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+                {"busy": False, "done": True, "refresh": True, "error": err_msg, "account_email": resolved_email},
             )
 
         threading.Thread(target=_run, daemon=True).start()
         return {"ok": True, "async": True}
 
     def explorer_empty_trash(self, account_email: str = "") -> dict[str, Any]:
-        resolved_email = (account_email or self._auth.get_active_email() or "").strip()
+        resolved_email = self._resolve_account_email(account_email)
         self._clear_undo_stash_for_account(resolved_email)
-        self._emit_to_ui("explorer_permanent_delete", {"action": "explorer_empty_trash"})
+        self._emit_to_ui(
+            "explorer_permanent_delete",
+            {"action": "explorer_empty_trash", "account_email": resolved_email, "file_ids": []},
+        )
 
         def _run() -> None:
-            self._emit_to_ui("explorer_op", {"busy": True, "message": "Đang dọn sạch thùng rác..."})
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": True, "message": "Đang dọn sạch thùng rác...", "account_email": resolved_email},
+            )
             err_msg = ""
             try:
                 self._explorer.empty_trash(account_email=resolved_email)
             except Exception as exc:
                 err_msg = str(exc)
+            if not err_msg:
+                self._sync_cleaner_empty_trash(resolved_email)
             self._emit_to_ui(
                 "explorer_op",
-                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+                {"busy": False, "done": True, "refresh": True, "error": err_msg, "account_email": resolved_email},
             )
 
         threading.Thread(target=_run, daemon=True).start()
@@ -1686,6 +1917,18 @@ def _acquire_single_instance(on_wake: Any) -> socket.socket | None:
     return srv
 
 
+def _parse_start_minimized(argv: list[str] | None = None, system: str | None = None) -> tuple[bool, bool]:
+    """Return (start_hidden, start_minimized_window) for login-launch CLI flags."""
+    args = sys.argv if argv is None else argv
+    sys_name = platform.system() if system is None else system
+    requested = "--minimized" in args or "--autostart" in args
+    if not requested:
+        return False, False
+    if sys_name == "Darwin":
+        return False, True
+    return True, False
+
+
 def main() -> None:
     window_ref: list[webview.Window] = []
 
@@ -1701,103 +1944,103 @@ def main() -> None:
     if instance_sock is None:
         return
 
-    start_minimized = (
-        ("--minimized" in sys.argv or "--autostart" in sys.argv)
-        and platform.system() != "Darwin"
-    )
+    start_hidden, start_minimized_window = _parse_start_minimized()
 
     bridge = AppBridge()
     bridge._set_instance_socket(instance_sock)
-    ui_path = get_resource_base() / "ui" / "index.html"
-    win_w = max(840, int(bridge._settings.get("window_width") or 1160))
-    win_h = max(640, int(bridge._settings.get("window_height") or 800))
-    win_x = bridge._settings.get("window_x")
-    win_y = bridge._settings.get("window_y")
+    try:
+        ui_path = get_resource_base() / "ui" / "index.html"
+        win_w = max(840, int(bridge._settings.get("window_width") or 1160))
+        win_h = max(640, int(bridge._settings.get("window_height") or 800))
+        win_x = bridge._settings.get("window_x")
+        win_y = bridge._settings.get("window_y")
 
-    create_kwargs: dict[str, Any] = {
-        "title": f"{APP_NAME} {APP_VERSION}",
-        "url": ui_path.as_uri(),
-        "js_api": bridge,
-        "width": win_w,
-        "height": win_h,
-        "min_size": (840, 640),
-        "background_color": "#0b0d17",
-        "hidden": start_minimized,
-    }
-    if isinstance(win_x, int) and isinstance(win_y, int) and win_x >= -100 and win_y >= -100:
-        create_kwargs["x"] = win_x
-        create_kwargs["y"] = win_y
+        create_kwargs: dict[str, Any] = {
+            "title": f"{APP_NAME} {APP_VERSION}",
+            "url": ui_path.as_uri(),
+            "js_api": bridge,
+            "width": win_w,
+            "height": win_h,
+            "min_size": (840, 640),
+            "background_color": "#0b0d17",
+            "hidden": start_hidden,
+            "minimized": start_minimized_window,
+        }
+        if isinstance(win_x, int) and isinstance(win_y, int) and win_x >= -100 and win_y >= -100:
+            create_kwargs["x"] = win_x
+            create_kwargs["y"] = win_y
 
-    window = webview.create_window(**create_kwargs)
-    if window is None:
-        raise RuntimeError("Failed to create application window.")
-    window_ref.append(window)
-    bridge._set_window(window)
+        window = webview.create_window(**create_kwargs)
+        if window is None:
+            raise RuntimeError("Failed to create application window.")
+        window_ref.append(window)
+        bridge._set_window(window)
 
-    def on_closing() -> bool:
-        bridge._manager.flush_history()
-        bridge._uploader.flush_history()
-        bridge._transfer.flush_history()
-        bridge._save_window_geometry()
-        if (
-            platform.system() != "Darwin"
-            and not bridge._force_quit
-            and bridge._settings.get("minimize_to_tray", True)
-        ):
-            window.hide()
-            return False
-        if bridge._tray:
-            try:
-                bridge._tray.stop()
-            except Exception:
-                pass
-        bridge.shutdown()
-        return True
-
-    def on_resized(width: int, height: int) -> None:
-        if width >= 600 and height >= 450:
-            bridge._settings["window_width"] = int(width)
-            bridge._settings["window_height"] = int(height)
-            bridge._schedule_save_settings()
-
-    def on_moved(x: int, y: int) -> None:
-        if x > -2000 and y > -2000:
-            bridge._settings["window_x"] = int(x)
-            bridge._settings["window_y"] = int(y)
-            bridge._schedule_save_settings()
-
-    def on_loaded() -> None:
-        def on_dragover(e) -> None:
-            pass
-
-        def on_drop(e) -> None:
-            files = (e.get("dataTransfer") or {}).get("files") or []
-            paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
-            if paths:
-                bridge._handle_os_drop(paths)
-
-        try:
-            window.dom.document.events.dragover += DOMEventHandler(on_dragover, True, True)  # pyright: ignore[reportOperatorIssue]
-            window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)  # pyright: ignore[reportOperatorIssue]
-        except Exception:
-            pass
-
-        def _auto_resume_once() -> None:
-            time.sleep(1.5)
-            if not bridge._force_quit:
+        def on_closing() -> bool:
+            bridge._manager.flush_history()
+            bridge._uploader.flush_history()
+            bridge._transfer.flush_history()
+            bridge._save_window_geometry()
+            if (
+                platform.system() != "Darwin"
+                and not bridge._force_quit
+                and bridge._settings.get("minimize_to_tray", True)
+            ):
+                window.hide()
+                return False
+            if bridge._tray:
                 try:
-                    bridge.resume_interrupted_jobs()
+                    bridge._tray.stop()
                 except Exception:
                     pass
+            bridge.shutdown()
+            return True
 
-        threading.Thread(target=_auto_resume_once, daemon=True).start()
+        def on_resized(width: int, height: int) -> None:
+            if width >= 600 and height >= 450:
+                with bridge._save_lock:
+                    bridge._settings["window_width"] = int(width)
+                    bridge._settings["window_height"] = int(height)
+                bridge._schedule_save_settings()
 
-    window.events.loaded += on_loaded
-    window.events.resized += on_resized
-    window.events.moved += on_moved
-    window.events.closing += on_closing
-    _setup_tray(bridge, window)
-    try:
+        def on_moved(x: int, y: int) -> None:
+            if x > -2000 and y > -2000:
+                with bridge._save_lock:
+                    bridge._settings["window_x"] = int(x)
+                    bridge._settings["window_y"] = int(y)
+                bridge._schedule_save_settings()
+
+        def on_loaded() -> None:
+            def on_dragover(e) -> None:
+                pass
+
+            def on_drop(e) -> None:
+                files = (e.get("dataTransfer") or {}).get("files") or []
+                paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
+                if paths:
+                    bridge._handle_os_drop(paths)
+
+            try:
+                window.dom.document.events.dragover += DOMEventHandler(on_dragover, True, True)  # pyright: ignore[reportOperatorIssue]
+                window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)  # pyright: ignore[reportOperatorIssue]
+            except Exception:
+                pass
+
+            def _auto_resume_once() -> None:
+                time.sleep(1.5)
+                if not bridge._force_quit:
+                    try:
+                        bridge.resume_interrupted_jobs()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_auto_resume_once, daemon=True).start()
+
+        window.events.loaded += on_loaded
+        window.events.resized += on_resized
+        window.events.moved += on_moved
+        window.events.closing += on_closing
+        _setup_tray(bridge, window)
         webview.start(debug=False)
     finally:
         bridge.shutdown()
