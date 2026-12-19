@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any, Callable
 import webview
 
 from core.config import save_settings
-from core.editor_handoff import detect_windows_editors
+from core.editor_handoff import (
+    _SUBPROCESS_TIMEOUT_SEC,
+    _is_link_or_reparse,
+    _reap_process,
+    detect_windows_editors,
+)
 
 if TYPE_CHECKING:
     from core.editor_handoff import EditorHandoffManager
@@ -270,7 +275,12 @@ class GalleryBridgeMixin:
     def gallery_choose_editor(self) -> dict[str, Any]:
         """Pick a local photo editor executable/app and persist local_editor_path."""
         system = platform.system()
-        file_types = ("Executable (*.exe)",) if system == "Windows" else ("Application (*.app)",)
+        if system == "Windows":
+            file_types = ("Executable (*.exe)",)
+        elif system == "Darwin":
+            file_types = ("Application (*.app)",)
+        else:
+            file_types = ("AppImage (*.AppImage)", "All files (*.*)")
         picked = open_single_file_dialog(
             getattr(self, "_window", None),
             "open",
@@ -305,27 +315,52 @@ class GalleryBridgeMixin:
             with lock:
                 settings["edit_cache_dir"] = picked
                 save_settings(dict(settings))
-        return {"ok": True, **self._editor_handoff.stats()}
+        stats = self._editor_handoff.stats()
+        return {"ok": stats.get("ok", True), **stats}
 
     def gallery_open_edit_cache_dir(self) -> dict[str, Any]:
         """Open the Edit Cache root directory in the OS file manager."""
-        root = self._editor_handoff.resolve_cache_root()
+        try:
+            root = self._editor_handoff.resolve_cache_root()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if _is_link_or_reparse(root) or not root.is_dir():
+            return {"ok": False, "error": "Thư mục Edit Cache không hợp lệ."}
         try:
             system = platform.system()
             if system == "Windows":
                 os.startfile(str(root))  # type: ignore[attr-defined]
             elif system == "Darwin":
-                subprocess.run(["open", str(root)], shell=False, check=False)
+                res = subprocess.run(
+                    ["open", "--", str(root)],
+                    shell=False,
+                    check=False,
+                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+                )
+                if getattr(res, "returncode", 1) != 0:
+                    return {"ok": False, "error": "Không thể mở thư mục Edit Cache trên macOS."}
             else:
-                subprocess.Popen(["xdg-open", str(root)], shell=False, close_fds=True)
+                proc = subprocess.Popen(
+                    ["xdg-open", str(root)],
+                    shell=False,
+                    close_fds=True,
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                _reap_process(proc)
             return {"ok": True, "path": str(root)}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "Quá thời gian chờ mở thư mục Edit Cache."}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def gallery_clear_edit_cache(self) -> dict[str, Any]:
-        """Clear all files and index entries inside Edit Cache."""
-        return self._editor_handoff.clear()
+    def gallery_clear_edit_cache(self, account_email: str = "") -> dict[str, Any]:
+        """Clear files and index entries inside Edit Cache (optionally scoped by account)."""
+        return self._editor_handoff.clear(account_email=account_email)
 
-    def gallery_edit_cache_stats(self) -> dict[str, Any]:
+    def gallery_edit_cache_stats(self, account_email: str = "") -> dict[str, Any]:
         """Return Edit Cache directory path, file count, and disk usage."""
-        return {"ok": True, **self._editor_handoff.stats()}
+        stats = self._editor_handoff.stats(account_email=account_email)
+        return {"ok": stats.get("ok", True), **stats}
