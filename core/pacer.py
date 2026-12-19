@@ -39,6 +39,7 @@ class TokenBucket:
         if rate <= 0:
             raise ValueError("rate must be > 0")
         self._rate = float(rate)
+        self._has_custom_capacity = capacity is not None
         self._capacity = float(capacity) if capacity is not None else max(1.0, float(rate))
         self._tokens = self._capacity
         self._last_refill = time.monotonic()
@@ -55,9 +56,17 @@ class TokenBucket:
         with self._lock:
             self._refill_locked(time.monotonic())
             self._rate = float(rate)
-            self._capacity = max(1.0, self._rate)
-            if self._tokens > self._capacity:
-                self._tokens = self._capacity
+            if not self._has_custom_capacity:
+                self._capacity = max(1.0, self._rate)
+                if self._tokens > self._capacity:
+                    self._tokens = self._capacity
+
+    def drain(self, refill_from: float | None = None) -> None:
+        """Drop accumulated tokens and prevent refill until ``refill_from``."""
+        with self._lock:
+            self._tokens = 0.0
+            target = time.monotonic() if refill_from is None else refill_from
+            self._last_refill = max(self._last_refill, target)
 
     def _refill_locked(self, now: float) -> None:
         elapsed = max(0.0, now - self._last_refill)
@@ -81,6 +90,8 @@ class TokenBucket:
                     return True
                 deficit = needed - self._tokens
                 wait_sec = deficit / self._rate
+                if self._last_refill > now:
+                    wait_sec += self._last_refill - now
             if not _interruptible_sleep(wait_sec, stop_event):
                 return False
 
@@ -135,6 +146,12 @@ class AdaptivePacer:
                 continue
             if not self._bucket.acquire(tokens=tokens, stop_event=stop_event):
                 return False
+            break
+
+        # Token already charged; wait out any cooldown triggered during acquire without re-charging.
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
             with self._state_lock:
                 post_remaining = self._cooldown_until - time.monotonic()
             if post_remaining <= 0:
@@ -165,6 +182,8 @@ class AdaptivePacer:
             if retry_after is not None and retry_after > 0:
                 capped = min(float(retry_after), self.max_cooldown)
                 self._cooldown_until = max(self._cooldown_until, time.monotonic() + capped)
+            refill_from = max(time.monotonic(), self._cooldown_until)
+            self._bucket.drain(refill_from=refill_from)
             return self._current_rate
 
 
