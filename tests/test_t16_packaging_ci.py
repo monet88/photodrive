@@ -814,3 +814,62 @@ def test_check_runner_symlink_docs_regex_and_timeouts(
     monkeypatch.setattr(check.subprocess, "run", fake_run)
     assert check._run_step("noop", ["echo", "ok"]) == 0
     assert seen_timeouts and isinstance(seen_timeouts[0], (int, float)) and seen_timeouts[0] > 0
+
+
+def test_macos_one_line_installer_and_homebrew_cask():
+    import shutil
+    import subprocess
+
+    install_sh = REPO_ROOT / "install.sh"
+    assert install_sh.is_file()
+    raw_bytes = install_sh.read_bytes()
+    assert b"\r\n" not in raw_bytes, "install.sh must use LF line endings"
+    sh_text = raw_bytes.decode("utf-8")
+    for required in (
+        'REPO="monet88/photodrive"',
+        "DriveFlow-macOS-${MAC_ARCH}.dmg",
+        "hdiutil attach -nobrowse -noautoopen -mountpoint",
+        'ditto "${MOUNT_POINT}/${APP_BUNDLE}" "$TARGET_APP"',
+        'xattr -cr "$TARGET_APP"',
+    ):
+        assert required in sh_text
+
+    bash_bin = shutil.which("bash")
+    if bash_bin:
+        proc = subprocess.run([bash_bin, "-n"], input=raw_bytes, capture_output=True, timeout=10)
+        assert proc.returncode == 0, f"bash -n failed:\n{proc.stderr.decode('utf-8', errors='replace')}"
+        if __import__("platform").system() == "Darwin":
+            dry = subprocess.run(
+                [bash_bin, str(install_sh), "--dry-run"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert dry.returncode == 0, f"install.sh --dry-run failed:\n{dry.stderr}"
+            assert "[DRY-RUN] ditto" in dry.stdout
+            assert "[DRY-RUN] xattr -cr /Applications/DriveFlow.app" in dry.stdout
+
+    cask_rb = REPO_ROOT / "Casks" / "driveflow.rb"
+    assert cask_rb.is_file()
+    cask_text = cask_rb.read_text(encoding="utf-8")
+    for required in (
+        'cask "driveflow" do',
+        'arch arm: "arm64", intel: "x86_64"',
+        "version :latest",
+        "sha256 :no_check",
+        'url "https://github.com/monet88/photodrive/releases/latest/download/DriveFlow-macOS-#{arch}.dmg"',
+        'app "DriveFlow.app"',
+        "postflight_steps do",
+        'run "/usr/bin/xattr"',
+        '"com.apple.quarantine", "{{appdir}}/DriveFlow.app"',
+    ):
+        assert required in cask_text
+
+
+def test_credentials_import_ui_hidden_when_bundled():
+    html = (REPO_ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+    js = (REPO_ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+    assert 'class="btn-secondary btn-sm hidden" id="importCredsBtn"' in html
+    assert 'class="cred-hint hidden" id="credStatusHint"' in html
+    assert 'importCredsBtn.classList.toggle("hidden", hasCreds)' in js
+    assert 'credHint.classList.toggle("hidden", hasCreds)' in js

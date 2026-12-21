@@ -4,7 +4,7 @@ Every macOS `.dmg` release candidate (`DriveFlow-macOS-arm64.dmg` / `DriveFlow-m
 
 ## 1. Ad-Hoc `.app` Launch, ATS Keys & Dynamic Version
 
-- Mount the `.dmg`, drag `DriveFlow.app` to `/Applications`, and launch (right-click -> **Open** or `xattr -cr /Applications/DriveFlow.app` on first ad-hoc launch).
+- Mount the `.dmg`, drag `DriveFlow.app` to `/Applications`, and launch (on macOS 15+ Sequoia/Tahoe ad-hoc launch: click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -cr /Applications/DriveFlow.app`).
 - Verify `Info.plist` inside `DriveFlow.app/Contents/Info.plist`:
   - `CFBundleShortVersionString` matches `core/config.py` `APP_VERSION` (not a stale hardcoded version).
   - `NSAppTransportSecurity` has `NSAllowsLocalNetworking = true` and `NSExceptionDomains["127.0.0.1"].NSExceptionAllowsInsecureHTTPLoads = true`.

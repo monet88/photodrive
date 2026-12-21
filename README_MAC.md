@@ -18,7 +18,8 @@ Vì Apple yêu cầu đóng gói `.app`/`.dmg` trên môi trường macOS, bạn
    - `dist/DriveFlow.app`
    - `dist/DriveFlow-macOS-arm64.dmg` (Apple Silicon M1–M4) hoặc `dist/DriveFlow-macOS-x86_64.dmg` (Mac Intel)
    - Mở `.dmg` và kéo **DriveFlow.app** vào thư mục **Applications**.
-   - Nếu macOS báo *"unidentified developer"* lần đầu mở: chuột phải vào `DriveFlow.app` → **Open** (hoặc chạy `xattr -cr /Applications/DriveFlow.app`).
+   - Nếu mở thủ công trên macOS 15+ bị Gatekeeper chặn: bấm **Xong** → vào **Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Mở dù sao (Open Anyway)**, hoặc chạy `xattr -cr /Applications/DriveFlow.app`.
+   - Người dùng cuối có thể cài 1 lệnh (tự xóa quarantine): `curl -fsSL https://raw.githubusercontent.com/monet88/photodrive/main/install.sh | bash` hoặc `brew tap monet88/photodrive https://github.com/monet88/photodrive && brew install --cask driveflow`.
 
 ## Cách 2: Không cần máy Mac — Build tự động bằng GitHub Actions (miễn phí)
 1. Đẩy thư mục dự án lên một **Private Repository** trên GitHub (nhớ đặt Private vì có file `credentials.json`).

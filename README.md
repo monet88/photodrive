@@ -26,6 +26,19 @@ Giữ nguyên cấu trúc thư mục · Không chia file ZIP · Không sót file
 
 > Xem toàn bộ lịch sử phiên bản và lượt tải chi tiết từng file tại trang [Releases](https://github.com/monet88/photodrive/releases).
 
+### 🍎 Cài đặt nhanh trên macOS (khuyên dùng — mở thẳng không bị Gatekeeper chặn)
+
+**Cách 1 — Lệnh cài 1 dòng (tự chọn chip Apple Silicon / Intel và xóa cờ quarantine):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/monet88/photodrive/main/install.sh | bash
+```
+
+**Cách 2 — Homebrew:**
+```bash
+brew tap monet88/photodrive https://github.com/monet88/photodrive
+brew install --cask driveflow
+```
+
 ---
 
 ## ✨ Tính năng nổi bật
@@ -51,12 +64,12 @@ Giữ nguyên cấu trúc thư mục · Không chia file ZIP · Không sót file
 Khi bấm **Kết nối Google Drive** trong mục **Tuỳ chọn**, nếu trình duyệt hiện cảnh báo *"Google chưa xác minh ứng dụng này"*, bạn làm theo đúng 3 bước sau (chỉ cần làm **1 lần duy nhất**, các lần mở sau app tự động kết nối):
 
 1. Bấm **Nâng cao** (*Advanced*).
-2. Bấm **Đi tới DriveMaster Pro (không an toàn)**.
+2. Bấm **Đi tới DriveFlow (không an toàn)**.
 3. Bấm **Tiếp tục** (*Continue*) để cấp quyền cho DriveFlow.
 
 ![Hướng dẫn đăng nhập Google Drive 3 bước](assets/huong_dan_dang_nhap.png)
 
-> **Lưu ý trên macOS khi mở app lần đầu:** Kéo `DriveFlow.app` từ file `.dmg` vào thư mục **Applications**. Nếu macOS cảnh báo nhà phát triển chưa xác minh, bấm chuột phải vào `DriveFlow.app` → chọn **Open** (hoặc mở Terminal chạy `xattr -cr /Applications/DriveFlow.app`).
+> **Nếu cài thủ công từ file `.dmg` trên macOS 15+ (Sequoia/Tahoe):** Kéo `DriveFlow.app` vào thư mục **Applications** trước khi mở. Nếu macOS hiện bảng không mở được app, bấm **Xong** → vào **Cài đặt hệ thống (System Settings) → Quyền riêng tư & Bảo mật (Privacy & Security)** → kéo xuống mục **Bảo mật** bấm **Mở dù sao (Open Anyway)**, hoặc chạy `xattr -cr /Applications/DriveFlow.app` trong Terminal.
 
 ---
 
@@ -85,3 +98,9 @@ python main.py
 - Đóng gói Windows: chạy `build\build_win.bat` → xuất ra `dist\DriveFlow.exe`.
 - Đóng gói macOS: chạy `./build/build_mac.sh` → xuất ra `dist/DriveFlow.app` và `dist/DriveFlow-macOS-<arch>.dmg` (xem thêm [README_MAC.md](README_MAC.md)).
 - Chạy unit tests: `python -m pytest -v`.
+
+---
+
+## Privacy
+
+DriveFlow chạy hoàn toàn cục bộ trên máy tính của bạn và kết nối trực tiếp tới Google Drive API bằng tài khoản bạn ủy quyền. Ứng dụng không thu thập, phân tích hay gửi dữ liệu Drive hoặc OAuth token về bất kỳ máy chủ trung gian nào; token đăng nhập chỉ được lưu cục bộ trong thư mục cấu hình của hệ điều hành và có thể thu hồi bất cứ lúc nào từ cài đặt tài khoản Google của bạn.

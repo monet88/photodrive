@@ -526,6 +526,7 @@ function renderAuthStatus(auth, opts = {}) {
   const text = $("authStatusText");
   const connectBtn = $("connectOauthBtn");
   const disconnectBtn = $("disconnectOauthBtn");
+  const importCredsBtn = $("importCredsBtn");
   const oauthDesc = $("oauthDesc");
   const credHint = $("credStatusHint");
 
@@ -551,9 +552,14 @@ function renderAuthStatus(auth, opts = {}) {
   }
 
   if (auth.has_credentials !== undefined) {
-    credHint.textContent = auth.has_credentials
-      ? "✓ Đã có file credentials.json sẵn sàng."
-      : "Chưa có credentials.json — bấm 'Chọn credentials.json...' để nạp.";
+    const hasCreds = Boolean(auth.has_credentials);
+    if (importCredsBtn) importCredsBtn.classList.toggle("hidden", hasCreds);
+    if (credHint) {
+      credHint.classList.toggle("hidden", hasCreds);
+      credHint.textContent = hasCreds
+        ? ""
+        : "Chưa có credentials.json — bấm 'Chọn credentials.json...' để nạp.";
+    }
   }
 }
 

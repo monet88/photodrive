@@ -72,7 +72,17 @@ if command -v hdiutil >/dev/null 2>&1; then
   mkdir -p "$DMG_STAGE"
   cp -R "dist/DriveFlow.app" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "DriveFlow" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  # GitHub Actions macOS runners occasionally hit transient "Resource busy" during DMG creation
+  for attempt in 1 2 3; do
+    rm -f "$DMG_OUT"
+    if hdiutil create -volname "DriveFlow" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"; then
+      break
+    fi
+    if [ "$attempt" -eq 3 ]; then
+      exit 1
+    fi
+    sleep 3
+  done
   rm -rf "$DMG_STAGE"
   echo "==> DMG ready: $DMG_OUT"
 fi

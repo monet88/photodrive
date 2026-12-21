@@ -7,10 +7,15 @@ https://github.com/monet88/photodrive/releases
 
 ## 1. Cài đặt & Đăng nhập lần đầu
 - **Windows:** Tải **`DriveFlow-Setup.exe`** → bấm **Next → Install**. Bộ cài tự tạo lối tắt ngoài màn hình nền và bật sẵn chế độ chạy ẩn cùng Windows (dưới khay hệ thống).
-- **macOS:** Tải file `.dmg` đúng chip (**M1–M4** chọn `arm64`, máy cũ chọn `x86_64`) → kéo **DriveFlow** vào **Applications**. *(Nếu macOS báo chặn lần đầu, bấm chuột phải vào app → chọn **Open**).*
+- **macOS (khuyên dùng — 1 lệnh, không bị Gatekeeper chặn):** Mở Terminal và chạy:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/monet88/photodrive/main/install.sh | bash
+  ```
+  Hoặc cài qua Homebrew: `brew tap monet88/photodrive https://github.com/monet88/photodrive && brew install --cask driveflow`.
+  *(Nếu tải file `.dmg` thủ công: chọn `arm64` cho M1–M4 hoặc `x86_64` cho Intel → kéo **DriveFlow** vào **Applications**. Khi macOS 15+ chặn mở lần đầu, bấm **Xong** → **Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Mở dù sao**, hoặc chạy `xattr -cr /Applications/DriveFlow.app`.)*
 - **Kết nối Google Drive (chỉ làm 1 lần duy nhất):**
   1. Bấm nút **Chế độ Link công khai** (góc trên bên phải) → **Kết nối Google Drive**.
-  2. Chọn tài khoản Gmail. Khi hiện màn hình Google chưa xác minh, bấm **Nâng cao (Advanced)** → **Đi tới DriveMaster Pro (không an toàn)** → **Tiếp tục**.
+  2. Chọn tài khoản Gmail. Khi hiện màn hình Google chưa xác minh, bấm **Nâng cao (Advanced)** → **Đi tới DriveFlow (không an toàn)** → **Tiếp tục**.
   3. Từ các lần sau app tự đăng nhập — tải/up được cả file riêng tư và thư mục hàng nghìn ảnh không sót file.
 
 ---

@@ -841,7 +841,7 @@
           <h3>1️⃣ Cài đặt &amp; Khởi động</h3>
           <ul class="usage-list">
             <li><strong>Windows:</strong> Chạy <code>DriveFlow-Setup.exe</code> → <strong>Next → Install</strong> (hoặc mở thẳng file Portable <code>DriveFlow.exe</code> nếu muốn chạy ngay không cần cài đặt).</li>
-            <li><strong>macOS:</strong> Mở file <code>.dmg</code> đúng chip (M1–M4 chọn <code>arm64</code>, máy cũ chọn <code>x86_64</code>) rồi kéo <strong>DriveFlow</strong> vào <strong>Applications</strong>.</li>
+            <li><strong>macOS (khuyên dùng):</strong> Mở Terminal chạy <code>curl -fsSL https://raw.githubusercontent.com/monet88/photodrive/main/install.sh | bash</code> (tự nhận chip M1–M4 / Intel và cài sẵn vào <strong>Applications</strong> không bị chặn Gatekeeper), hoặc tải thủ công file <code>.dmg</code> đúng chip rồi kéo <strong>DriveFlow</strong> vào <strong>Applications</strong>.</li>
             <li><strong>Cập nhật 1 chạm (Win):</strong> Khi có bản mới, bấm <strong>⚡ Cập nhật ngay</strong> trên thanh thông báo — app tự tải, đóng bản cũ, cài đặt và mở lại.</li>
           </ul>
         </div>
@@ -879,12 +879,12 @@
         <div class="guide-sub-heading">🔐 Hướng dẫn đăng nhập Google Drive lần đầu (3 bước)</div>
         <div class="steps-row">
           <div class="step-pill"><strong>Bước 1:</strong> Bấm <b>Kết nối Google Drive</b>, khi hiện cảnh báo Google chưa xác minh thì bấm <b>Nâng cao</b>.</div>
-          <div class="step-pill"><strong>Bước 2:</strong> Bấm <b>Đi tới DriveMaster Pro (không an toàn)</b>.</div>
+          <div class="step-pill"><strong>Bước 2:</strong> Bấm <b>Đi tới DriveFlow (không an toàn)</b>.</div>
           <div class="step-pill"><strong>Bước 3:</strong> Bấm <b>Tiếp tục</b> để hoàn tất cấp quyền Google Drive (chỉ cần làm 1 lần).</div>
         </div>
         <img src="assets/huong_dan_dang_nhap.png" alt="Hướng dẫn đăng nhập 3 bước" class="guide-img" id="guideImg" />
         <div class="mac-note">
-          <strong>Lưu ý cho người dùng macOS:</strong> Kéo <code>DriveFlow.app</code> từ file <code>.dmg</code> vào thư mục <b>Applications</b>. Nếu lần đầu mở macOS báo nhà phát triển chưa xác minh, bấm chuột phải vào app → chọn <b>Open</b> (hoặc chạy <code>xattr -cr /Applications/DriveFlow.app</code> trong Terminal).
+          <strong>Lưu ý cho người dùng macOS:</strong> Nên cài qua lệnh 1 dòng <code>curl -fsSL https://raw.githubusercontent.com/monet88/photodrive/main/install.sh | bash</code> hoặc Homebrew (<code>brew tap monet88/photodrive https://github.com/monet88/photodrive &amp;&amp; brew install --cask driveflow</code>) để mở thẳng không bị chặn. Nếu tải thủ công file <code>.dmg</code>: kéo <code>DriveFlow.app</code> vào <b>Applications</b>; khi macOS 15+ hiện bảng cảnh báo thì bấm <b>Xong</b> → vào <b>Cài đặt hệ thống → Quyền riêng tư &amp; Bảo mật → Mở dù sao</b> (hoặc chạy <code>xattr -cr /Applications/DriveFlow.app</code>).
         </div>
       </div>
     </section>
